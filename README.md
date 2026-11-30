@@ -49,3 +49,21 @@ npm test
 工作台端到端测试需要在 127.0.0.1 打开本地端口。测试使用临时数据库与 Git 工程，覆盖旧库迁移、方案升版、过期审批、越界拒收、已登记命令、组合联调、插单暂停与恢复、发布包校验。
 
 首版交付边界是本地发布包导出。线上部署和客服系统接入需要实际项目环境。Claude 与 DeepSeek 的真实模型执行需要相应凭据和可用的供应商配置。
+
+
+## 岗位分析怎样结束一轮工作
+
+从项目主聊天或看板请成员编制方案，或在项目会议中请测试成员独立设计场景。一次分析固定模型、岗位版本、任务类型、可见资料和已批准承诺。编制方案还会登记工单版本、工程、可引用的命令与场景。独立测试只接收已批准承诺。
+
+每次实际启动执行器前，调度器在 SQLite 中登记轮次与提示词摘要。方案和独立场景返回后，内核检查 JSON 契约和引用。第一轮出现可修正的结构或引用错误时，调度器用同一模型、同一份任务包和具体错误再派一次，每轮使用独立目录。第二次仍失败会进入负责人待办。收到明确的业务问题会立即请求确认。执行器错误、资料授权失效或退出状态不明都会停止自动重试。普通文字分析直接交负责人阅读。历史任务按创建时的协议完成。
+
+主聊天的“成员分析”可查看逐轮结果。负责人在审批待办中答复，系统重新核对权限，建立关联的新分析。独立测试需先更新批准承诺，复跑时仍只读承诺。采纳方案会进入既有的 Spec 审批流程，正式开工和发布分别使用自己的门禁。格式检查通过只表示结构与引用有效，业务完整性由独立测试、评审和负责人确认。
+
+### 实现参考
+
+- 参考 DSH 把 persona 按作用域加入提示词、在步骤边界交付输入的做法。岗位、任务契约与项目资料的组织，以及项目交接提示均由同栈定义。[Persona](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/preset/persona/src/index.ts) · [Agent Loop](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/core/agent-loop/src/agent.ts)
+- 参考 OpenCode 按可用工具组织提示词、在步数边界约束后续调用的机制。同栈由 SQLite 判定是否重新派工，当前结构化交付最多两轮。[System Prompt](https://github.com/anomalyco/opencode/blob/194a2a5684a4b9d341aa827b8ffad29cd3d4960d/packages/core/src/session/system-prompt.ts) · [Session Runner](https://github.com/anomalyco/opencode/blob/194a2a5684a4b9d341aa827b8ffad29cd3d4960d/packages/core/src/session/runner/llm.ts)
+
+- Multica 将项目阶段关联到办理人和随工单下发的指令。同栈的“请成员审查”以所点方案的 ID 和摘要派给选定成员，过期卡与迟到意见都不能替代当前版本。[项目工作流](https://github.com/multica-ai/multica/blob/cdd784abad7ceb1bd26be07998358fb58266fb4a/server/internal/issueworkflow/issueworkflow.go)
+- DeerFlow 的恢复逻辑沿原检查点寻找中断。同栈用父子分析 ID 关联提问、人工答复和新分析，自动修正维持同一份冻结上下文。进程状态不明时沿用现有的人工核查流程。[恢复与中断引用](https://github.com/bytedance/deer-flow/blob/83f1776cb11f88bad568ad06c597bf9e2c685d16/backend/app/gateway/checkpoint_lineage.py)
+- OpenWork 根据推理回执区分凭据留存与模型可用状态。同栈的岗位卡显示本地可执行版本、凭据环境变量和受限执行环境的检测结果，实际调用结果在项目运行记录查看。[凭据状态与依据](https://github.com/different-ai/openwork/blob/ccc812fb4348b62985ccd6db01b2490ca83e3aac/docs/features/provider-credential-status/README.md)

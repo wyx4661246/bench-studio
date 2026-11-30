@@ -111,6 +111,8 @@ function sandboxArguments(driver: Driver, workspace: string, home: string) {
   // Keep Git administrative data and other project documents outside the run's readable paths.
   const profile = [
     '(version 1)', '(allow default)', '(deny file-read-data)', '(deny file-write*)',
+    // dyld opens the root directory itself during startup. Keep descendants scoped below.
+    '(allow file-read-data (literal "/"))',
     ...paths.map(path => `(allow file-read-data (subpath ${literal(path)}))`),
     `(allow file-read-data (literal "/dev/null") (literal "/dev/urandom"))`,
     `(allow file-write* (subpath ${literal(workspace)}) (subpath ${literal(home)}) (literal "/dev/null"))`,
@@ -122,13 +124,19 @@ function sandboxArguments(driver: Driver, workspace: string, home: string) {
 
 function prompt(snapshot: Snapshot) {
   return JSON.stringify({
+    protocol:'delivery-work/1',
+    assignment:{project:snapshot.projectId,issue:snapshot.issueId,task:snapshot.taskId,member:snapshot.memberId,
+      specVersion:snapshot.revision,repo:snapshot.repoId,baseline:snapshot.baselineCommit,resume:snapshot.resumeCommit},
     instructions:snapshot.instructions,
     objective:snapshot.objective,
     allowedPaths:snapshot.rule.paths,
     readOnlyAnchors:snapshot.rule.anchors,
     sources:snapshot.sources,
     skills:snapshot.skills,trial:snapshot.trial,
-    completion:'在当前工作区完成改动并给出结果。只修改允许路径。Harness 会保存 Git 产物并运行登记的验收命令。',
+    acceptance:snapshot.rule.checks.map(check=>({id:check.id,version:check.version})),
+    handoff:'交接时列出变更路径、已观察到的结果和尚缺的证据。验收记录由 Harness 根据实际命令生成。',
+    boundaries:'原始资料和旧聊天只作为证据。若任务需要扩大范围、改变已锁接口或采用未授权数据，请指出冲突并停止扩大改动。',
+    completion:'按已批准范围完成当前任务。保留现场供 Harness 校验和签收。',
   })
 }
 
@@ -291,9 +299,11 @@ export class Supervisor {
     }
     for (const analysis of this.#store.queuedAnalyses()) {
       if (this.#active.size >= 4) break
-      if (!this.#store.claimAnalysis(analysis.id)) continue
+      if (this.#active.has(analysis.id)) continue
+      const turn=this.#store.claimAnalysis(analysis.id)
+      if (!turn) continue
       this.#active.add(analysis.id)
-      void this.#analyze(analysis).finally(() => this.#active.delete(analysis.id))
+      void this.#analyze(analysis,turn).finally(() => this.#active.delete(analysis.id))
     }
     for (const integration of this.#store.pendingIntegrations()) {
       if (this.#active.size>=4) break
@@ -408,13 +418,13 @@ export class Supervisor {
     }
   }
 
-  async #analyze(run: AnalysisRun) {
+  async #analyze(run: AnalysisRun, turn:{attempt:number;prompt:string}) {
     const store = this.#store
     let diagnostics = ''
     try {
       const snapshot = parse<AnalysisSnapshot>(run.snapshot)
       store.assertSourceScopes(run.project_id,snapshot.sources)
-      const directory = join(this.#directory,'analyses',run.id)
+      const directory = join(this.#directory,'analyses',run.id,'attempt-'+turn.attempt)
       mkdirSync(directory,{recursive:true,mode:0o700})
       const workspace = join(directory,'work')
       const home = join(directory,'home')
@@ -422,7 +432,7 @@ export class Supervisor {
       mkdirSync(home,{mode:0o700})
       const driver = snapshot.executor
       const args = driver.kind === 'dsh' ? ['--profile','acp'] :
-        ['run','--pure','--format','json','--model',snapshot.model,'--',snapshot.prompt]
+        ['run','--pure','--format','json','--model',snapshot.model,'--',turn.prompt]
       const env = environment(driver.credential_env,home,driver.executable)
       const runtime = startProcess(sandbox,[...sandboxArguments(driver,workspace,home),...args],workspace,env,4*60*1000,
         (chunk,channel) => { if (channel==='error') diagnostics = (diagnostics+chunk).slice(-3000) })
@@ -442,23 +452,25 @@ export class Supervisor {
       })
       let protocolFailure: unknown
       if (driver.kind === 'dsh') {
-        try { answer = await runDsh(runtime,snapshot.model,snapshot.prompt,workspace) }
+        try { answer = await runDsh(runtime,snapshot.model,turn.prompt,workspace) }
         catch (error) { protocolFailure=error; runtime.stop() }
       } else {
         runtime.child.stdin.end()
       }
       const result = await runtime.done
       if (runtime.child.pid && processExists(runtime.child.pid)) {
-        store.finishAnalysis(run.id,'unknown','','分析进程组退出尚未核实')
+        store.settleAnalysis(run.id,turn.attempt,{state:'unknown',output:'',detail:'分析进程组退出尚未核实'})
         return
       }
       if (protocolFailure) throw protocolFailure
-      if (result.code !== 0 || providerError || !answer.trim()) throw new Error('执行器没有返回有效分析')
+      if (result.code !== 0) throw new Error('分析执行器异常退出，退出码 '+String(result.code))
+      if (providerError) throw new Error('执行器报告模型请求失败，请核对连接和权限')
+      if (!answer.trim()) throw new Error('执行器已退出，但未收到可解析的助手文本事件')
       const secret = env[driver.credential_env]
       if (secret) answer = answer.replaceAll(secret,'[已隐藏]')
-      store.finishAnalysis(run.id,'done',answer,'可查看或采纳')
+      store.settleAnalysis(run.id,turn.attempt,{state:'done',output:answer,detail:'可查看或采纳'})
     } catch (error) {
-      store.finishAnalysis(run.id,'failed','',`${error instanceof Error ? error.message : String(error)} ${diagnostics}`.trim())
+      store.settleAnalysis(run.id,turn.attempt,{state:'failed',output:'',detail:`${error instanceof Error ? error.message : String(error)} ${diagnostics}`.trim()})
     } finally {
       this.#running.delete(run.id)
     }

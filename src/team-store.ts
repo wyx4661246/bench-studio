@@ -6,6 +6,7 @@ import { readGitBytes } from './project-store.ts'
 import { absolutePath, choice, id, ids, integer, list, object, parse, relativePath, sha, text } from './contracts.ts'
 import type { Check, Command, Input, Rule, Spec } from './contracts.ts'
 import { planningSkills } from './presets.ts'
+import { analysisPacket, analysisProtocol, correctionPacket, maxAnalysisAttempts, reviewAnalysis } from './analysis-loop.ts'
 import type { AnalysisKind } from './presets.ts'
 
 type Executor = { kind: 'opencode' | 'dsh'; executable: string; credential_env: string; version: string; probe: string }
@@ -22,7 +23,7 @@ export type WorkRun = {
   resume_commit: string | null; detail: string;
 }
 export type { Snapshot }
-export type AnalysisSnapshot = { executor: Executor; model: string; roleVersion: number; prompt: string; issueId: string | null; sources: {id:string;digest:string}[] }
+export type AnalysisSnapshot = { protocol?:string; reviewTarget?:{id:string;digest:string}; issueRevision?:number; executor: Executor; model: string; roleVersion: number; prompt: string; issueId: string | null; sources: {id:string;digest:string}[] }
 export type AnalysisRun = { id: string; project_id: string; member_id: string; kind: AnalysisKind; state: string; snapshot: string; output: string }
 
 
@@ -91,6 +92,7 @@ export class TeamStore extends CompanyStore {
         case 'decideMeeting': return this.#decideMeeting(projectId, args)
         case 'scenario': return this.#scenario(projectId, args)
         case 'ask': return this.#ask(projectId,args)
+        case 'answerAnalysis': return this.#answerAnalysis(projectId,args)
         case 'adoptAnalysis': return this.#adoptAnalysis(projectId,args)
         case 'operationsPlan': return this.#operationsPlan(projectId,args)
         case 'feedback': return this.#feedback(projectId,args)
@@ -701,7 +703,22 @@ export class TeamStore extends CompanyStore {
     return { id:key,clarification:!commitmentId }
   }
 
-  #ask(projectId: string, a: Input) {
+  #answerAnalysis(projectId:string,a:Input) {
+    const key=id(a.id)
+    const run=this.db.prepare(`SELECT r.* FROM analysis_runs r JOIN analysis_attempts t ON t.run_id=r.id
+      WHERE r.id=? AND r.project_id=? AND t.outcome IN ('clarify','exhausted') AND r.state IN ('done','failed')`).get(key,projectId)
+    if (!run) throw new Error('此轮没有待处理的问题')
+    if (this.db.prepare('SELECT 1 FROM analysis_followups WHERE parent_id=?').get(key)) throw new Error('该问题已由下一次运行接手')
+    const previous=parse<AnalysisSnapshot>(run.snapshot)
+    const answer=text(a.answer,'负责人答复',4000)
+    const next=this.#ask(projectId,{kind:run.kind,memberId:run.member_id,issueId:previous.issueId,sources:previous.sources.map(s=>s.id)},
+      run.kind==='independent'?undefined:{question:String(run.detail),answer})
+    this.db.prepare('INSERT INTO analysis_followups VALUES (?,?,?)').run(key,next.id,answer)
+    this.#post(projectId,{body:'已答复成员问题：'+answer,memberId:run.member_id})
+    return next
+  }
+
+  #ask(projectId: string, a: Input, clarification?:{question:string;answer:string}) {
     const kind = choice(a.kind,Object.keys(planningSkills) as AnalysisKind[])
     const memberId = id(a.memberId)
     const member = this.db.prepare(`SELECT r.instructions,r.version AS role_version,r.model,r.skills,e.*,cb.role_id AS company_role,c.used,c.capacity FROM members m
@@ -717,6 +734,7 @@ export class TeamStore extends CompanyStore {
       AND c.version=(SELECT max(v.version) FROM commitments v WHERE v.project_id=c.project_id AND v.id=c.id)
       ORDER BY c.id LIMIT 40`).all(projectId)
     const context: Input = { commitments }
+    if (clarification) context.ownerClarification=clarification
     let issueId: string | null = null
     if (kind === 'kickoff') {
       context.goal = text(a.goal,'项目原始目标',6000)
@@ -752,13 +770,17 @@ export class TeamStore extends CompanyStore {
     } else {
       issueId = id(a.issueId)
       const issue = this.#issue(projectId,issueId)
-      context.issue = { title:issue.title,body:issue.origin_message_id ?
+      context.issue = { revision:issue.current_revision,title:issue.title,body:issue.origin_message_id ?
         this.db.prepare('SELECT body FROM messages WHERE id=? AND project_id=?').get(issue.origin_message_id,projectId)?.body : null }
       if (kind === 'plan') {
         context.repos = this.listRepositories(projectId).map(repo=>({ id:repo.repoId,baseline:repo.baselineCommit }))
+        context.scenarioIds = this.db.prepare(`SELECT s.id FROM test_scenarios s WHERE s.project_id=? AND s.commitment_version=
+          (SELECT max(c.version) FROM commitments c WHERE c.project_id=s.project_id AND c.id=s.commitment_id) ORDER BY s.rowid DESC LIMIT 80`).all(projectId).map(s=>s.id)
         context.commands = this.db.prepare('SELECT repo_id,id,version,args FROM repo_commands WHERE project_id=? ORDER BY version DESC LIMIT 80').all(projectId)
       } else {
-        const spec = this.db.prepare('SELECT id,content FROM proposals WHERE project_id=? AND issue_id=? ORDER BY ordinal DESC LIMIT 1').get(projectId,issueId)
+        const spec = this.db.prepare('SELECT id,ordinal,digest,status,content FROM proposals WHERE project_id=? AND issue_id=? ORDER BY ordinal DESC LIMIT 1').get(projectId,issueId)
+        if (kind==='review' && a.proposalId && (spec?.id!==a.proposalId || spec?.digest!==a.digest || spec?.status!=='pending'))
+          throw new Error('这张评审卡已失效，请打开当前待审方案')
         if (!spec) throw new Error('请先提交待审方案')
         context.proposal = spec
         context.scenarios = this.db.prepare('SELECT * FROM test_scenarios WHERE project_id=? ORDER BY rowid DESC LIMIT 40').all(projectId)
@@ -772,7 +794,9 @@ export class TeamStore extends CompanyStore {
       executor:{ kind:member.kind as Executor['kind'],executable:String(member.executable),
         credential_env:String(member.credential_env),version:String(member.version),probe:String(member.probe) },
       model:String(member.model),roleVersion:Number(member.role_version),issueId,sources:sources.map(({id,digest})=>({id,digest})),
-      prompt:JSON.stringify({ instructions:planningSkills[kind].instructions, role:String(member.instructions), context }),
+      reviewTarget:kind==='review'?{id:String(object(context.proposal).id),digest:String(object(context.proposal).digest)}:undefined,
+      protocol:analysisProtocol,issueRevision:kind==='plan'?Number(object(context.issue).revision):undefined,
+      prompt:analysisPacket(kind,String(member.instructions),context),
     }
     if (snapshot.prompt.length > 80000) throw new Error('分析资料过长，请缩小范围')
     this.db.prepare("INSERT INTO analysis_runs(id,project_id,member_id,kind,state,snapshot) VALUES (?,?,?,?,'queued',?)")
@@ -786,6 +810,15 @@ export class TeamStore extends CompanyStore {
     if (!run) throw new Error('分析尚未完成')
     const data = object(a.content)
     const snapshot = parse<AnalysisSnapshot>(run.snapshot)
+    if (snapshot.protocol===analysisProtocol) {
+      const attempt=this.db.prepare('SELECT outcome FROM analysis_attempts WHERE run_id=? ORDER BY attempt DESC LIMIT 1').get(key)
+      if (attempt?.outcome!=='accepted') throw new Error('此分析尚未通过交付检查')
+      this.assertSourceScopes(projectId,snapshot.sources)
+      if (snapshot.issueRevision!==undefined && snapshot.issueId && this.#issue(projectId,snapshot.issueId).current_revision!==snapshot.issueRevision)
+        throw new Error('工单方案已升版，请重新编制')
+      const review=reviewAnalysis(run.kind as AnalysisKind,snapshot.prompt,JSON.stringify(data))
+      if (review.action!=='accept') throw new Error(review.detail)
+    }
     if (run.kind === 'plan' && snapshot.issueId) return this.#proposeSpec(projectId,{ ...data,issueId:snapshot.issueId })
     if (run.kind === 'independent') {
       return { scenarios:list(data.scenarios,30).map(value=> {
@@ -856,12 +889,49 @@ export class TeamStore extends CompanyStore {
   }
 
   claimAnalysis(key: string) {
-    return this.db.prepare("UPDATE analysis_runs SET state='running' WHERE id=? AND state='queued'").run(key).changes === 1
+    return this.transaction(()=>{
+      const run=this.db.prepare("SELECT snapshot FROM analysis_runs WHERE id=? AND state='queued'").get(key)
+      if (!run) return null
+      const snapshot=parse<AnalysisSnapshot>(run.snapshot)
+      const last=this.db.prepare('SELECT attempt,outcome,detail FROM analysis_attempts WHERE run_id=? ORDER BY attempt DESC LIMIT 1').get(key)
+      const attempt=Number(last?.attempt??0)+1
+      if (last && (last.outcome!=='correct' || attempt>maxAnalysisAttempts)) throw new Error('分析轮次状态不一致')
+      const prompt=last?correctionPacket(snapshot.prompt,String(last.detail)):snapshot.prompt
+      this.db.prepare("INSERT INTO analysis_attempts(run_id,attempt,prompt_digest,outcome) VALUES (?,?,?,'running')").run(key,attempt,sha(prompt))
+      this.db.prepare("UPDATE analysis_runs SET state='running',child_pid=NULL,detail=? WHERE id=?").run('正在执行第 '+attempt+' 轮',key)
+      return {attempt,prompt}
+    })
   }
 
-  finishAnalysis(key: string, state: string, output: string, detail: string) {
-    this.db.prepare("UPDATE analysis_runs SET state=?,output=?,detail=? WHERE id=? AND state='running'")
-      .run(state,output.slice(0,65000),detail,key)
+  settleAnalysis(key:string, attempt:number, result:{state:'done'|'failed'|'unknown'; output:string; detail:string}) {
+    return this.transaction(()=>{
+      const run=this.db.prepare(`SELECT r.* FROM analysis_runs r JOIN analysis_attempts a ON a.run_id=r.id
+        WHERE r.id=? AND r.state='running' AND a.attempt=? AND a.outcome='running'`).get(key,attempt)
+      if (!run) return false
+      const snap=parse<AnalysisSnapshot>(run.snapshot)
+      let state:string=result.state, outcome=state==='done'?'accepted':state, detail=result.detail
+      const output=result.output.slice(0,65000)
+      if (state==='done') {
+        this.assertSourceScopes(String(run.project_id),snap.sources)
+        if (snap.reviewTarget && !this.db.prepare("SELECT 1 FROM proposals WHERE project_id=? AND id=? AND digest=? AND status='pending'")
+          .get(String(run.project_id),snap.reviewTarget.id,snap.reviewTarget.digest)) throw new Error('原评审目标已变化，本轮意见不能用于下一版方案')
+        if (snap.protocol===analysisProtocol) {
+          const review=reviewAnalysis(run.kind as AnalysisKind,snap.prompt,output)
+          detail=review.detail
+          if (review.action==='correct') {
+            const retry=attempt<maxAnalysisAttempts
+            state=retry?'queued':'failed'
+            outcome=retry?'correct':'exhausted'
+            if (!retry) detail='两轮交付检查均未通过。'+detail
+          } else if (review.action==='clarify') {
+            outcome='clarify'
+          }
+        }
+      }
+      this.db.prepare('UPDATE analysis_attempts SET outcome=?,detail=? WHERE run_id=? AND attempt=?').run(outcome,detail,key,attempt)
+      this.db.prepare("UPDATE analysis_runs SET state=?,detail=?,output=?,child_pid=CASE WHEN ?='unknown' THEN child_pid ELSE NULL END WHERE id=?").run(state,detail,output,state,key)
+      return true
+    })
   }
 
   analysisPid(key: string, pid: number | undefined) {
@@ -920,6 +990,13 @@ export class TeamStore extends CompanyStore {
       commitments:rows('SELECT * FROM commitments WHERE project_id=? ORDER BY id,version DESC'),
       scenarios:rows('SELECT * FROM test_scenarios WHERE project_id=? ORDER BY rowid DESC'),
       analyses:rows('SELECT id,member_id,kind,state,output,detail,created_at FROM analysis_runs WHERE project_id=? ORDER BY rowid DESC LIMIT 50'),
+      analysisFollowups:rows(`SELECT f.parent_id,f.child_id FROM analysis_followups f JOIN analysis_runs r ON r.id=f.parent_id
+        WHERE r.project_id=? ORDER BY f.rowid DESC LIMIT 100`),
+      analysisQuestions:rows(`SELECT r.id,r.kind,r.member_id,r.detail FROM analysis_runs r JOIN analysis_attempts a ON a.run_id=r.id
+        LEFT JOIN analysis_followups f ON f.parent_id=r.id WHERE r.project_id=? AND a.outcome IN ('clarify','exhausted')
+        AND f.parent_id IS NULL ORDER BY r.rowid DESC`),
+      analysisAttempts:rows(`SELECT a.run_id,a.attempt,a.prompt_digest,a.outcome,a.detail FROM analysis_attempts a
+        WHERE a.run_id IN (SELECT id FROM analysis_runs WHERE project_id=? ORDER BY rowid DESC LIMIT 50) ORDER BY a.run_id,a.attempt`),
       operations:rows('SELECT * FROM operations_plans WHERE project_id=? ORDER BY id'),
       feedback:rows('SELECT * FROM feedback WHERE project_id=? ORDER BY rowid DESC LIMIT 100'),
       notices,cursor,
@@ -983,6 +1060,7 @@ export class TeamStore extends CompanyStore {
   recoverRuns() {
     this.transaction(() => {
       this.db.prepare("UPDATE integration_checks SET state='failed',output='服务重启，未取得联调完成证据。重新联调将使用新的工作区。' WHERE state='running'").run()
+      this.db.prepare("UPDATE analysis_attempts SET outcome='unknown',detail='服务重启，原进程待核查' WHERE outcome='running'").run()
       this.db.prepare("UPDATE analysis_runs SET state='unknown',detail='服务重启，原分析进程待核查' WHERE state='running'").run()
       const rows = this.db.prepare("SELECT id FROM work_runs WHERE status IN ('preparing','running','stopping')").all()
       for (const row of rows) {

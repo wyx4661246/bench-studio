@@ -58,7 +58,7 @@ async function api(path, body) {
 const scoped = (path,extra={}) => '/api/' + path + '?' + new URLSearchParams({project:selected,...extra})
 function announce(message) { byId('announcement').textContent = message }
 function pendingCount() {
-  return board ? board.proposals.filter(x => x.status === 'pending').length +
+  return board ? board.analysisQuestions.length + board.proposals.filter(x => x.status === 'pending').length +
     board.interrupts.filter(x => x.status === 'pending').length + board.releases.filter(x => x.state === 'pending').length : 0
 }
 
@@ -132,7 +132,7 @@ function chat() {
   <input name="title" aria-label="工单标题" placeholder="工单标题" hidden><button type="submit">发送</button></div></form>`
   const notices = board.notices.map(x => item(status(x.kind),p(x.body),button('详情','runDetails',x.run_id))).join('')
   const activeRuns = board.runs.filter(row => ['queued','preparing','running','stopping','unknown'].includes(row.status))
-  const brief = block('返回简报',pendingCount() ? `<p>有 ${pendingCount()} 项待审批。</p><button data-page="approvals">查看待办</button>` : '<p class="muted">当前没有待审批事项。</p>')
+  const brief = block('返回简报',pendingCount() ? `<p>有 ${pendingCount()} 项待你处理。</p><button data-page="approvals">查看待办</button>` : '<p class="muted">当前没有待处理事项。</p>')
     + block('正在处理',activeRuns.map(x=>item(task(x.task_id)?.title ?? '运行',tag(x.status),button('详情','runDetails',x.id))).join('') || empty('没有活动运行。'))
     + analysisView()
     + block('离开期间',notices || empty('没有新进展。'),notices ? button('标记已读','seen',String(board.notices[0].seq)) : '')
@@ -156,12 +156,13 @@ function boardView() {
 
 function approvals() {
   const specs = board.proposals.map(x => item(issue(x.issue_id)?.title ?? '方案',`${tag(x.status)} ${small(`提案 v${x.ordinal}`)}${p(JSON.parse(x.content).description)}${details('结构化契约与摘要',x.digest+'\n'+pretty(JSON.parse(x.content)))}${x.reason ? p(x.reason) : ''}`,
-    x.status==='pending' ? button('请成员审查','ask',x.issue_id,'review')+button('批准','approveSpec',x.id)+button('退回','rejectSpec',x.id) : '')).join('')
+    x.status==='pending' ? button('请成员审查','ask',x.id,'review')+button('批准','approveSpec',x.id)+button('退回','rejectSpec',x.id) : '')).join('')
   const interrupts = board.interrupts.map(x=>item(issue(x.issue_id)?.title ?? '客诉插单',tag(x.status)+p(x.reason)+small(`被暂停任务 · ${task(run(x.run_id)?.task_id)?.title ?? x.run_id}`),
     x.status==='pending' ? button('批准插单','approveInterrupt',x.id)+button('拒绝','rejectInterrupt',x.id) : '')).join('')
   const releases = board.releases.map(x => item('本地发布包',tag(x.state)+details('发布清单',pretty(JSON.parse(x.manifest)))+(x.receipt ? pre(x.receipt) : ''),
     x.state==='pending' ? button('批准导出','approveRelease',x.id)+button('拒绝','rejectRelease',x.id) : '')).join('')
-  return block('方案',specs || empty('暂无方案审批。')) + block('客诉插单',interrupts || empty('暂无插单申请。')) + block('组合联调',board.integrations.map(x=>item('联调回执',tag(x.state)+details('候选组合与命令',x.manifest+'\n'+x.command)+(x.output?pre(x.output):''))).join('') || empty('多工程发布组合需取得联调回执。'))
+  const questions=board.analysisQuestions.map(q=>item(memberName(q.member_id)+' · '+analysisKinds[q.kind],p(q.detail),button('答复并重开分析','answerAnalysis',q.id))).join('')
+  return (questions?block('成员等你确认',questions):'')+block('方案',specs || empty('暂无方案审批。')) + block('客诉插单',interrupts || empty('暂无插单申请。')) + block('组合联调',board.integrations.map(x=>item('联调回执',tag(x.state)+details('候选组合与命令',x.manifest+'\n'+x.command)+(x.output?pre(x.output):''))).join('') || empty('多工程发布组合需取得联调回执。'))
     + block('发布包',releases || empty('暂无发布申请。'))
 }
 
@@ -201,10 +202,15 @@ function runsView() {
   }).join('') || empty('还没有运行。从需求看板批准方案、拆分任务，然后派工。'),button('运行组合联调','integration')+button('申请发布包','release'))
 }
 
+const analysisOutcomes={running:'执行中',accepted:'待审阅',clarify:'待你澄清',correct:'已退回自行修正',exhausted:'修正仍未通过',unknown:'等待进程核查',failed:'执行失败'}
+const attemptsOf=id=>(board.analysisAttempts??[]).filter(a=>a.run_id===id)
 function analysisView() {
   if (!board.analyses.length) return ''
-  return block('成员分析',board.analyses.map(x=>item(analysisKinds[x.kind],tag(x.state)+small(' '+memberName(x.member_id))+p(x.detail),
-    x.state==='done' ? button('查看结果','analysis',x.id) : x.state==='unknown' ? button('核查退出','analysisExit',x.id) : '')).join(''))
+  return block('成员分析',board.analyses.map(x=>{
+    const turns=attemptsOf(x.id), last=turns.at(-1)
+    return item(analysisKinds[x.kind],tag(x.state)+small(' '+memberName(x.member_id)+(last?' · 第 '+last.attempt+' 轮 · '+analysisOutcomes[last.outcome]:''))+p(x.detail),
+      button('查看过程与结果','analysis',x.id)+(x.state==='unknown'?button('核查退出','analysisExit',x.id):''))
+  }).join(''))
 }
 
 function meetings() {
@@ -274,17 +280,24 @@ async function actionForm(form,key,extra) {
       field('memberId','执行成员',select(available.map(x=>[x.id,x.name]))),
       ...(['kickoff','rubric','quote'].includes(extra) ? [field('goal','原始目标或核查要求',area())] : []),
       ...(extra === 'independent' ? [] : [field('sources','已授权给模型的资料 ID，一行一个',optional(lines()))]),
-    ],{kind:extra,...(key?{[extra==='engineering' ? 'repoId' : extra==='acceptance' ? 'runId' : 'issueId']:key}:{})},extra === 'independent' ? '任务包只包含已批准的首发承诺。' : '选中的成员将用已配置的模型生成可审查的建议。')
+    ],{kind:extra,...(extra==='review'?{proposalId:key,digest:row(board.proposals,key).digest,issueId:row(board.proposals,key).issue_id}:key?{[extra==='engineering' ? 'repoId' : extra==='acceptance' ? 'runId' : 'issueId']:key}:{})},extra === 'independent' ? '任务包只包含已批准的首发承诺。' : '选中的成员将用已配置的模型生成可审查的建议。')
     }
     case 'analysis': {
       const x=row(board.analyses,key)
-      return openDetail(analysisKinds[x.kind],tag(x.state)+pre(x.output)+
-        (['plan','independent'].includes(x.kind) ? button('检查并采纳','adoptAnalysis',key) : ''))
+      const turns=attemptsOf(key), latest=turns.at(-1)
+      const trace=turns.map(a=>details('第 '+a.attempt+' 轮 · '+analysisOutcomes[a.outcome],a.detail+'\n提示词摘要 '+a.prompt_digest)).join('')
+      return openDetail(analysisKinds[x.kind],tag(x.state)+trace+board.analysisFollowups.filter(f=>f.child_id===key||f.parent_id===key).map(f=>p((f.child_id===key?'来源分析 · '+f.parent_id:'答复后的分析 · '+f.child_id))).join('')+p(x.detail)+pre(x.output)+(board.analysisQuestions.some(q=>q.id===x.id)?button('答复并重开分析','answerAnalysis',x.id):'')+
+        (x.state==='done' && (!latest || latest.outcome==='accepted') && ['plan','independent'].includes(x.kind) ? button('检查并采纳','adoptAnalysis',key) : ''))
     }
     case 'adoptAnalysis': {
       const x=row(board.analyses,key)
       const content=x.output.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'')
       return openForm('检查并采纳建议','adoptAnalysis',[field('content','结构化建议',data(content))],{id:key},'方案会进入审批。未关联承诺的场景记为待澄清。')
+    }
+    case 'answerAnalysis': {
+      const q=row(board.analysisQuestions,key)
+      return openForm('答复 '+memberName(q.member_id),'answerAnalysis',[field('answer','处理意见',area())],{id:key},
+        q.detail+(q.kind==='independent'?'。复跑只读取已批准承诺，新增业务范围请先在项目会议中确认。':'。系统用当前工单与已授权资料重新派给原成员。'))
     }
     case 'analysisExit': return openForm('核查分析进程','analysisExit',[],{id:key})
     case 'feedback': return openForm('登记试用反馈','feedback',[
@@ -566,7 +579,7 @@ readRoute()
 refresh().catch(error=>announce(error.message))
 
 setInterval(() => {
-  if (selected && !dialog.open && (page==='runs' || page==='approvals')) {
+  if (selected && !dialog.open && (page==='runs' || page==='approvals' || page==='chat' && !byId('compose')?.value && !byId('view').contains(document.activeElement))) {
     refresh().catch(error=>announce(error.message))
   }
 },4000)

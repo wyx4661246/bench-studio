@@ -7,15 +7,16 @@ export const planningSkills = {
   plan: {
     title:'方案编制',
     instructions:`先定位需求来源和已批准首发承诺，明确用户、入口、数据归属和范围。列出工程依赖、状态恢复与失败行为。
+从用户、入口、身份与权限、数据归属、异常恢复这五个方向逐项核对原始需求。写明已覆盖的行为、依据和待确认的取舍。例如“主管审批”应能追到登录身份、部门关系和服务端授权。
 用给出的仓库和已登记命令编制方案。每个工程要列可写路径、锁定文件、验收命令及版本。
 最终仅返回 JSON 对象，包含 description 字符串、rules 数组与 scenarios 数组。
 rule 包含 repoId、paths、anchors（文件路径数组）和 checks（id 与 version 数组）。
-材料不足时在 description 标明待澄清，留空缺失的引用。`,
+scenarios 仅列任务包已有的独立场景 ID，可为空。如果材料不足以落实工程或验收命令，使用交付协议的 questions 提问。`,
   },
   independent: {
     title:'独立测试设计',
     instructions:`从已批准承诺推演用户旅程。检查入口、身份、数据归属、断点恢复、失败处理，分别给出可观察的预期和失败条件。
-仅返回 JSON 对象，包含 scenarios 数组。每项含 commitmentId 与 body。推测超出承诺时将 commitmentId 置空。`,
+仅返回 JSON 对象，包含 scenarios 数组。每项含 commitmentId 与 body。未知身份、跨用户操作或跨部门操作应检查拒绝结果与业务数据是否保持原状。推测超出承诺时将 commitmentId 置空。`,
   },
   review: {
     title:'方案漏项审查',

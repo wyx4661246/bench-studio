@@ -5,6 +5,13 @@ export function companyInterface({e,button,block,empty,tag,small,item,p,field,op
   const roleOf = (office,employee) => office.roles.find(r=>r.id===employee.role_id)
   const skillName = (office,key) => office.skills.find(s=>s.id===key)?.title ?? key
   const adapterName = kind => kind === 'dsh' ? 'DeepSeek Harness' : 'OpenCode'
+  function executorEvidence(role) {
+    if (!role.probe) return ''
+    const check=JSON.parse(role.probe)
+    const credential=check.credentialAvailable===undefined?'未检测':check.credentialAvailable?'已读取引用':'缺少环境变量'
+    const isolation=check.isolatedRunAvailable===undefined?'未检测':check.isolatedRunAvailable?'可用':'不可用'
+    return small('本地检测 · 凭据 '+credential+' / 受限执行 '+isolation)+small('模型调用结果见项目执行记录')
+  }
   const choices = (name,label,options,selected=[]) => `<fieldset><legend>${e(label)}</legend><div class="choice-list">${options.map(([key,title])=>
     `<label><input type="checkbox" name="${e(name)}" value="${e(key)}"${selected.includes(key)?' checked':''}><span>${e(title)}</span></label>`).join('')}</div></fieldset>`
 
@@ -21,7 +28,7 @@ export function companyInterface({e,button,block,empty,tag,small,item,p,field,op
     if (page==='roles') return block('工作室岗位',`<div class="role-grid">${roles.map(role=>`<article class="role-card">
       <header><h3>${e(role.title)}</h3>${tag('v'+role.version)}</header>${p(role.instructions)}
       <div class="chips">${JSON.parse(role.skills).map(k=>tag(skillName(office,k))).join('')}</div>
-      ${small(adapterName(role.adapter)+' · '+role.model)}${small(role.executor_version ? '已登记 '+role.executor_version : '待连接执行器')}
+      ${small(adapterName(role.adapter)+' · '+role.model)}${small(role.executor_version ? '已登记 '+role.executor_version : '待连接执行器')}${executorEvidence(role)}
       <div class="row">${button('编辑预设','companyRole',role.id)}${button('连接执行器','companyConnection',role.id)}</div>
       </article>`).join('')}</div>`,button('新增岗位','companyRole'))
     if (page==='employees') return block('工作室员工',employees.map(emp=>{

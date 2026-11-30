@@ -130,7 +130,11 @@ export class ProjectStore {
         }
         if (version === 4) {
           this.db.exec(readFileSync(new URL('./migrations/005-company.sql', import.meta.url), 'utf8'))
-        } else if (version !== 5) {
+          version = 5
+        }
+        if (version === 5) {
+          this.db.exec(readFileSync(new URL('./migrations/006-analysis-attempts.sql', import.meta.url),'utf8'))
+        } else if (version !== 6) {
           throw new Error('Unsupported project database version')
         }
       })

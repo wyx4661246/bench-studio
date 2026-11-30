@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="harness-session" content="__HARNESS_SESSION_TOKEN__">
+  <title>Harness 工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="mark" aria-hidden="true">H</span><span>Harness<small>Agent 工作台</small></span></div>
+    <div class="workspace-identity"><span id="workspace-name"></span><button class="secondary" data-form="companyName" aria-label="工作室设置">设置</button></div>
+    <nav aria-label="工作室导航" id="navigation"></nav>
+    <div class="local"><span></span> 本机工作区</div>
+  </aside>
+  <main>
+    <header class="top"><div><p id="project-name">工作室</p><h1 id="page-title">工作室总览</h1></div><button class="secondary" data-action="refresh">刷新</button></header>
+    <div id="announcement" role="status" aria-live="polite"></div>
+    <div id="view"></div>
+  </main>
+  <dialog id="dialog"><div id="dialog-view"></div></dialog>
+</body>
+</html>

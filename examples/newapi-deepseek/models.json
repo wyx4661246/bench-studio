@@ -1,0 +1,18 @@
+{
+  "baseURL": "https://api.shuaiapi.com/v1",
+  "credentialEnv": "SHUAI_DEEPSEEK_API_KEY",
+  "textModels": [
+    "deepseek-flash",
+    "deepseek-v4-flash",
+    "deepseek-v4-pro",
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017"
+  ],
+  "otherCatalogModels": [
+    "deepseek-asr",
+    "deepseek-fetch",
+    "deepseek-ocr",
+    "deepseek-search",
+    "deepseek-tts"
+  ]
+}

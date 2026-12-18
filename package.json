@@ -1,7 +1,7 @@
 {
   "name": "agent-team-harness",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.44.0",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.22.2 <23"
@@ -13,7 +13,7 @@
     "package": "electron-forge make"
   },
   "main": "desktop/main.mjs",
-  "productName": "Harness Workbench",
+  "productName": "Bench",
   "devDependencies": {
     "@electron-forge/cli": "7.11.1",
     "@electron-forge/maker-zip": "7.11.1",

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 type Approval = {
@@ -105,13 +106,17 @@ function toProject(row: Record<string, unknown>): Project {
 
 export class ProjectStore {
   protected db: DatabaseSync
+  protected readonly storageDir: string
 
   constructor(path: string) {
+    this.storageDir = path === ':memory:' ? join(tmpdir(), 'bench-inmem-vault') : dirname(resolve(path))
     this.db = new DatabaseSync(path)
     try {
-      this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
+      this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
+      const startVersion = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
+      if (startVersion < 23) this.db.exec('PRAGMA foreign_keys = OFF;')
       this.transaction(() => {
-        let version = this.db.prepare('PRAGMA user_version').get()?.user_version
+        let version = startVersion
         if (version === 0) {
           this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'))
           version = 1
@@ -134,10 +139,115 @@ export class ProjectStore {
         }
         if (version === 5) {
           this.db.exec(readFileSync(new URL('./migrations/006-analysis-attempts.sql', import.meta.url),'utf8'))
-        } else if (version !== 6) {
+          version = 6
+        }
+        if (version === 6) {
+          this.db.exec(readFileSync(new URL('./migrations/007-studio-conversations.sql', import.meta.url),'utf8'))
+          version = 7
+        }
+        if (version === 7) {
+          this.db.exec(readFileSync(new URL('./migrations/008-chat-replies.sql', import.meta.url),'utf8'))
+          version = 8
+        }
+        if (version === 8) {
+          this.db.exec(readFileSync(new URL('./migrations/009-v3-core-pipeline.sql', import.meta.url),'utf8'))
+          version = 9
+        }
+        if (version === 9) {
+          this.db.exec(readFileSync(new URL('./migrations/010-streaming-and-usage.sql', import.meta.url),'utf8'))
+          version = 10
+        }
+        if (version === 10) {
+          this.db.exec(readFileSync(new URL('./migrations/011-os-and-mcp.sql', import.meta.url),'utf8'))
+          version = 11
+        }
+        if (version === 11) {
+          this.db.exec(readFileSync(new URL('./migrations/012-quality-gates.sql', import.meta.url),'utf8'))
+          version = 12
+        }
+        if (version === 12) {
+          this.db.exec(readFileSync(new URL('./migrations/013-stage-artifacts-and-milestones.sql', import.meta.url),'utf8'))
+          version = 13
+        }
+        if (version === 13) {
+          this.db.exec(readFileSync(new URL('./migrations/014-stage-gates-and-reviews.sql', import.meta.url),'utf8'))
+          version = 14
+        }
+        if (version === 14) {
+          this.db.exec(readFileSync(new URL('./migrations/015-project-constitution.sql', import.meta.url),'utf8'))
+          version = 15
+        }
+        if (version === 15) {
+          this.db.exec(readFileSync(new URL('./migrations/016-ui-designer-role.sql', import.meta.url),'utf8'))
+          version = 16
+        }
+        if (version === 16) {
+          this.db.exec(readFileSync(new URL('./migrations/017-person-agent-memory.sql', import.meta.url),'utf8'))
+          version = 17
+        }
+        if (version === 17) {
+          this.db.exec(readFileSync(new URL('./migrations/018-proactive-agents.sql', import.meta.url),'utf8'))
+          version = 18
+        }
+        if (version === 18) {
+          this.db.exec(readFileSync(new URL('./migrations/019-agent-handoffs.sql', import.meta.url),'utf8'))
+          version = 19
+        }
+        if (version === 19) {
+          this.db.exec(readFileSync(new URL('./migrations/020-prototypes-and-delegation.sql', import.meta.url),'utf8'))
+          version = 20
+        }
+        if (version === 20) {
+          this.db.exec(readFileSync(new URL('./migrations/021-owner-profile-and-reflections.sql', import.meta.url),'utf8'))
+          version = 21
+        }
+        if (version === 21) {
+          this.db.exec(readFileSync(new URL('./migrations/022-autonomy-and-employee-scope.sql', import.meta.url),'utf8'))
+          version = 22
+        }
+        if (version === 22) {
+          this.db.exec(readFileSync(new URL('./migrations/023-scale-profile-and-specialists.sql', import.meta.url),'utf8'))
+          version = 23
+        }
+        if (version === 23) {
+          this.db.exec(readFileSync(new URL('./migrations/024-prd-clarification-sessions.sql', import.meta.url),'utf8'))
+          version = 24
+        }
+        if (version === 24) {
+          this.db.exec(readFileSync(new URL('./migrations/025-product-research-sessions.sql', import.meta.url),'utf8'))
+          version = 25
+        }
+        if (version === 25) {
+          this.db.exec(readFileSync(new URL('./migrations/026-capability-discovery.sql', import.meta.url),'utf8'))
+          version = 26
+        }
+        if (version === 26) {
+          this.db.exec(readFileSync(new URL('./migrations/027-architecture-choices.sql', import.meta.url),'utf8'))
+          version = 27
+        }
+        if (version === 27) {
+          this.db.exec(readFileSync(new URL('./migrations/028-arch-clarification-sessions.sql', import.meta.url),'utf8'))
+          version = 28
+        }
+        if (version === 28) {
+          this.db.exec(readFileSync(new URL('./migrations/029-role-task-pool.sql', import.meta.url),'utf8'))
+          version = 29
+        }
+        if (version === 29) {
+          this.db.exec(readFileSync(new URL('./migrations/030-step-by-step-gate-mode.sql', import.meta.url),'utf8'))
+          version = 30
+        }
+        if (version === 30) {
+          this.db.exec(readFileSync(new URL('./migrations/031-project-infra-bindings.sql', import.meta.url),'utf8'))
+          version = 31
+        }
+        if (version === 31) {
+          this.db.exec(readFileSync(new URL('./migrations/032-project-waves-and-blueprints.sql', import.meta.url),'utf8'))
+        } else if (version !== 32) {
           throw new Error('Unsupported project database version')
         }
       })
+      this.db.exec('PRAGMA foreign_keys = ON;')
     } catch (error) {
       this.db.close()
       throw error

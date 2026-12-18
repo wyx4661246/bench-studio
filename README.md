@@ -1,17 +1,65 @@
-# Agent Team Harness
+# Agent Team Harness（同栈工作室）
 
-面向个人或小团队的软件交付工作台。在工作室设置岗位、聘用具名员工，再向团队下发项目。工作室与项目数据保存在本机 SQLite。应用支持项目和工程配置、主聊天、需求看板、审批、资料、团队、运行、会议和项目记忆。
+> 零外部运行时依赖的本地多 Agent 软件交付工作台：内置多步受控 Agent Loop、3 级模型推荐路由、阶段性产物与 Milestone 流水线、开放 `SKILL.md` / Stdio MCP 生态，以及硬性反偷懒 + Chrome CDP 真浏览器冒烟 + 冷启动独立 QA 验收门禁。
 
-## 启动
+## 解决什么痛点
 
-系统需要 Node 22.22.2 和 Git。浏览器入口无需安装桌面开发依赖。
+长周期 AI 编码任务最常见的三类翻车：**方向假设偏离、功能简陋缺项、冒烟测试过不了**。同栈工作室通过“**2 次低摩擦人工停点 + 阶段性落盘产物 + 确定性硬门禁**”解决：
+
+1. **停点 1 范围与规模对齐（防偏离 / 防简陋）**：产品 Agent 按同类成熟产品对标推演，给出 **默认补齐的系统基线（可勾选）**、**2–4 道高杠杆路线拍板选择题（如使用规模与并发量级）** 以及 **原子功能条款账本 `F-01..F-N`**（默认全 `failing`）。
+2. **多阶段产物与单仓库多 Milestone 顺序编排（防上下文爆掉）**：支持将中大型项目自动拆成 `M1 架构设计 (docs/02-design.md)` → `M2 独立 QA 验收测试契约（后续锁定只读）` → `M3..MK 分模块实现`，每阶段独享隔离 Git worktree 与 25 步预算，自动继承前序阶段提交并把阶段文档实时呈现在「项目流程」与「交付物」页。
+3. **三道确定性外环硬门禁 + 冷启动独立 QA（保冒烟 / 防偷懒）**：
+   - **Anti-Stub 静态拦截**：自动拦截残留 `TODO/FIXME`、`NotImplementedError`、`敬请期待`、空点击事件及 `window.alert/confirm/prompt`。
+   - **零依赖 Chrome CDP 真浏览器运行态冒烟**：基于 Node 22 原生 `WebSocket` 直连无头 Chrome，拉起隔离预览并自动点击切换导航视图，强制校验零 JS 异常、零 `console.error`、零 4xx/5xx 请求与非白屏。
+   - **条件专项运行态 Check + 冷启动独立 QA**：按需执行重启持久化、鉴权边界（401/403）、并发压测，并由全新上下文的独立 QA 对照 `F-01..F-N` 逐条裁定，缺漏自动带根因提示打回定向重修（低档模型失败自动升档至 L3 旗舰模型）。
+
+## 核心特性一览
+
+- **零外部 CLI 依赖，开箱即用**：内置原生多步 Tool-Calling Agent Loop，支持 OpenAI 兼容网关（DeepSeek / OpenAI / NewAPI 等）、Anthropic Claude 与本机 Ollama；同时保留旧版外部 CLI（OpenCode / DSH）兼容。
+- **3 级模型推荐路由 & 真机探针校准**：自动拉取 `/v1/models` 目录并分级为 **L3 旗舰推理 / L2 均衡主力 / L1 极速交互**，支持一键实测校准（TTFT 延迟 / 工具调用 / 思考输出）与按岗位智能分配。
+- **17 项受控 OS 工具 + Stdio MCP + 开放 `SKILL.md`**：内置沙箱 `run_shell`、文件读写/移动/删除、`find_files`、`git_status`/`git_diff`、`os_info`、SSRF 防护 `web_fetch`、`update_todo` 与 `load_skill`；支持挂载任意标准 `stdio` MCP Server，并渐进式按需加载项目 `.skills/`、内置工程技能与本机 `~/.agents/skills/`；复盘可一键沉淀新 `SKILL.md`。
+- **实时 SSE 事件总线 & 一键预览同步**：前端通过 `/api/events` 实时流式呈现聊天回复、实时 Todo 进度与工具轨迹；停点 2 支持一键启动本地验收预览与 `fast-forward` 同步代码回真实 Git 仓库。
+
+## 架构概览
+
+```text
+Browser UI (src/ui/{app,company,messenger}.js)
+   │  HTTP JSON + Live SSE (/api/events)
+   ▼
+Local Server (src/server.ts) ──► SQLite WAL Store (src/project-store.ts, company-store.ts, team-store.ts)
+   │
+   ▼
+Supervisor Runtime (src/runtime.ts)
+   ├── Native Agent Loop (src/agent-loop.ts)  [Streaming SSE · 32K Thinking · Compaction · Retry]
+   │     ├── OS & Sandbox Toolkit (src/os-tools.ts)        [17 built-in tools + macOS sandbox-exec]
+   │     ├── Progressive SKILL.md Loader (src/skills-loader.ts)
+   │     ├── Stdio MCP Client Pool (src/mcp-client.ts)
+   │     └── 3-Tier Model Router & Bench (src/model-tiers.ts)
+   └── Outer Quality Gates (src/quality-gates.ts, src/browser-check.ts)
+         ├── Git Diff Scope & Locked QA Anchor Verification
+         ├── Anti-Stub Static Scanner
+         ├── Chrome CDP Runtime Smoke & Conditional Checks (Restart / Auth / Concurrency)
+         └── Cold-Start Independent QA Evaluator + Auto-Repair L3 Escalation
+```
+
+## 快速开始
+
+环境要求：**Node.js >= 22.22.2**（利用内置 `node:sqlite`、原生 TypeScript 类型剥离与内置 `WebSocket`）与 **Git**；启用真浏览器 CDP 冒烟需本机安装 Chrome / Chromium。
 
 ```sh
-nvm use
+# 1. 导出你的模型网关 API Key（密钥仅存在于进程环境，永不落盘 SQLite 或 Git）
+export DEEPSEEK_API_KEY="your-api-key"
+
+# 2. 启动本地工作台（可用 HARNESS_PORT 指定端口，HARNESS_DATA_DIR 指定数据目录）
 npm start
 ```
 
-打开终端打印的本机地址。桌面开发和 macOS ZIP 构建使用锁定的 Electron Forge 依赖。
+打开终端打印的 `http://127.0.0.1:<port>`：
+1. 进入 **「全局配置」或「团队设置」→「添加模型连接」**，填入 Base URL、环境变量名（如 `DEEPSEEK_API_KEY`），点击 **「拉取目录」→「实测校准」→「智能分配岗位」**。
+2. 进入 **「员工名册」** 聘用团队成员（产品 / 项目经理 / 研发 / 测试）。
+3. 点击 **「＋ 下发项目」**，勾选自动初始化 Git 仓库与自动流水线，即可体验完整双停点多阶段交付。
+
+### 桌面端打包（可选）
 
 ```sh
 npm ci
@@ -19,51 +67,20 @@ npm run desktop
 npm run package
 ```
 
-本地开发可用 `HARNESS_DATA_DIR` 指定独立数据目录。浏览器服务可用 `HARNESS_PORT` 指定端口，默认由系统分配。桌面窗口和浏览器使用同一套交付逻辑。
-
-## 从工作室下发项目
-
-每个本机数据目录对应一个工作室，可改名。首次进入可配置产品、项目经理、研发、测试和运营五类岗位，选择模型、执行器类型与内置 Skill。每个岗位可聘用多位员工，同一员工在多个项目共用并发上限。执行器可在岗位上一次连接，填入真实的本机路径和凭据变量。预设模型名可按供应商实际提供的模型修改。
-    
-在「项目中心 → 下发项目」填写目标、本机根目录并勾选员工。确认后进入项目主聊天，目标同时成为看板上的首张需求。每次派驻固定岗位版本。之后可以增派员工，在项目内按工程单独授权。以前的项目及其专用角色按原有记录显示，侧栏可返回工作室。
-
-## 从新项目到发布包
-
-1. 在团队与工程中绑定本地 Git 仓库及基线分支。登记获准执行的验收命令和参数，为派驻的具名成员授予工程权限。
-2. 从主聊天录入需求、缺陷或客诉。可在资料库导入本地文本或粘贴旧聊天，预览后确认本地引用或单次模型使用资格。
-3. 从看板提交或采纳方案建议。方案绑定工程基线、路径、锁定文件和命令版本。审批后才可拆分任务和派工。启动会可先确认承诺，陈白可基于仅含已批准承诺的任务包生成独立场景。
-4. 运行可调用配置好的执行器，也可以验证负责人指定的已有 Git 提交。运行使用独立 Git 工作区，留下路径检查、契约检查和命令回执。应用只处理负责人已授权的仓库和命令。
-5. 查看提测证据并确认。多仓发布需要对指定组合作独立联调。批准清单后导出本地 JSON 发布包，内有完整提交、文件摘要、验收回执引用、发布说明、回滚说明及 Git 补丁。
-6. 周期复盘可将错过的计划窗口合并成待办。试用反馈可按来源与反馈编号去重登记。复盘决定可以生成带负责人的改进工单，项目 Skill 需要另一位成员用新样本独立复跑后发布。
-
-为执行器填已安装的可执行文件、模型标识和 API Key 环境变量名。执行时向子进程注入指定密钥。使用真实模型前，应用会验证二进制版本、凭据是否配置和 macOS 受限运行能力。执行日志保留适配器实际返回的信息。手工提交验收路径可以离线使用。
-
-组合联调命令可读 `HARNESS_CANDIDATES_JSON` 获取各工程的独立候选目录和提交。需要测试库的命令可从 `HARNESS_TEST_DATA_DIR` 取本次专用目录。命令可用 `HARNESS_TEST_PORT=0` 请求系统分配端口。
-
-## 验证
+## 运行测试
 
 ```sh
 npm test
 ```
 
-工作台端到端测试需要在 127.0.0.1 打开本地端口。测试使用临时数据库与 Git 工程，覆盖旧库迁移、方案升版、过期审批、越界拒收、已登记命令、组合联调、插单暂停与恢复、发布包校验。
+完整测试套件（26 项端到端与单元测试）覆盖：旧库迁移（v1 → v13）、工作区租约与契约围栏、多步 Agent Loop 与上下文压缩、SSE 流式事件、OS 沙箱与 SSRF 拦截、Stdio MCP 握手调用、3 级模型路由与自动升档 L3、Anti-Stub 门禁、Chrome CDP 真实运行时冒烟、单仓库 `M1→M2→M3` 顺序里程碑与 QA 测试只读锁定、以及复盘沉淀 `SKILL.md`。
 
-首版交付边界是本地发布包导出。线上部署和客服系统接入需要实际项目环境。Claude 与 DeepSeek 的真实模型执行需要相应凭据和可用的供应商配置。
+## 安全说明
 
+- API Key 与 MCP 凭据仅保存**环境变量名**，运行时从宿主进程环境变量注入并在日志中自动脱敏。
+- 本地服务默认仅绑定 `127.0.0.1`，所有接口均校验 `Host`、`Origin` 与每会话随机 `x-harness-session` 令牌。
+- 研发运行在独立 Git worktree 与 macOS `sandbox-exec` 受限沙箱中，禁止写 `.git`、禁止提权/破坏性 Shell 命令、禁止访问私网/回环地址（SSRF 防护）。
 
-## 岗位分析怎样结束一轮工作
+## License
 
-从项目主聊天或看板请成员编制方案，或在项目会议中请测试成员独立设计场景。一次分析固定模型、岗位版本、任务类型、可见资料和已批准承诺。编制方案还会登记工单版本、工程、可引用的命令与场景。独立测试只接收已批准承诺。
-
-每次实际启动执行器前，调度器在 SQLite 中登记轮次与提示词摘要。方案和独立场景返回后，内核检查 JSON 契约和引用。第一轮出现可修正的结构或引用错误时，调度器用同一模型、同一份任务包和具体错误再派一次，每轮使用独立目录。第二次仍失败会进入负责人待办。收到明确的业务问题会立即请求确认。执行器错误、资料授权失效或退出状态不明都会停止自动重试。普通文字分析直接交负责人阅读。历史任务按创建时的协议完成。
-
-主聊天的“成员分析”可查看逐轮结果。负责人在审批待办中答复，系统重新核对权限，建立关联的新分析。独立测试需先更新批准承诺，复跑时仍只读承诺。采纳方案会进入既有的 Spec 审批流程，正式开工和发布分别使用自己的门禁。格式检查通过只表示结构与引用有效，业务完整性由独立测试、评审和负责人确认。
-
-### 实现参考
-
-- 参考 DSH 把 persona 按作用域加入提示词、在步骤边界交付输入的做法。岗位、任务契约与项目资料的组织，以及项目交接提示均由同栈定义。[Persona](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/preset/persona/src/index.ts) · [Agent Loop](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/core/agent-loop/src/agent.ts)
-- 参考 OpenCode 按可用工具组织提示词、在步数边界约束后续调用的机制。同栈由 SQLite 判定是否重新派工，当前结构化交付最多两轮。[System Prompt](https://github.com/anomalyco/opencode/blob/194a2a5684a4b9d341aa827b8ffad29cd3d4960d/packages/core/src/session/system-prompt.ts) · [Session Runner](https://github.com/anomalyco/opencode/blob/194a2a5684a4b9d341aa827b8ffad29cd3d4960d/packages/core/src/session/runner/llm.ts)
-
-- Multica 将项目阶段关联到办理人和随工单下发的指令。同栈的“请成员审查”以所点方案的 ID 和摘要派给选定成员，过期卡与迟到意见都不能替代当前版本。[项目工作流](https://github.com/multica-ai/multica/blob/cdd784abad7ceb1bd26be07998358fb58266fb4a/server/internal/issueworkflow/issueworkflow.go)
-- DeerFlow 的恢复逻辑沿原检查点寻找中断。同栈用父子分析 ID 关联提问、人工答复和新分析，自动修正维持同一份冻结上下文。进程状态不明时沿用现有的人工核查流程。[恢复与中断引用](https://github.com/bytedance/deer-flow/blob/83f1776cb11f88bad568ad06c597bf9e2c685d16/backend/app/gateway/checkpoint_lineage.py)
-- OpenWork 根据推理回执区分凭据留存与模型可用状态。同栈的岗位卡显示本地可执行版本、凭据环境变量和受限执行环境的检测结果，实际调用结果在项目运行记录查看。[凭据状态与依据](https://github.com/different-ai/openwork/blob/ccc812fb4348b62985ccd6db01b2490ca83e3aac/docs/features/provider-credential-status/README.md)
+[MIT](LICENSE)

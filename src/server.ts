@@ -1,18 +1,29 @@
 import { randomBytes } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { readFileSync, mkdirSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, realpathSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { join, resolve } from 'node:path'
 import { TeamStore } from './team-store.ts'
 import { probeExecutor, Supervisor } from './runtime.ts'
-import { absolutePath, id, integer, list, object, text } from './contracts.ts'
+import { probeModelConnection, fetchModelCatalog, benchmarkModelCapability } from './agent-loop.ts'
+import type { ModelProtocol } from './agent-loop.ts'
+import { selectBenchmarkCandidates } from './model-tiers.ts'
+import type { ModelBenchmark } from './model-tiers.ts'
+import { detectHostOSInfo } from './os-tools.ts'
+import { probeMCPServer } from './mcp-client.ts'
+import type { MCPToolInfo } from './mcp-client.ts'
+import { absolutePath, choice, id, integer, list, object, text } from './contracts.ts'
 
 const ui = new URL('./ui/',import.meta.url)
 const assets = {
   '/': ['index.html','text/html; charset=utf-8'],
+  '/ui-kit.css':['ui-kit.css','text/css; charset=utf-8'],
+  '/ui-kit.js':['ui-kit.js','text/javascript; charset=utf-8'],
   '/style.css':['style.css','text/css; charset=utf-8'],
   '/company.js':['company.js','text/javascript; charset=utf-8'],
+  '/messenger.js':['messenger.js','text/javascript; charset=utf-8'],
   '/app.js':['app.js','text/javascript; charset=utf-8'],
 } as const
 
@@ -33,26 +44,43 @@ async function readBody(request: IncomingMessage) {
   return object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
 }
 
-export async function startApp(root: string, port = 0) {
+function openStudio(root: string) {
   mkdirSync(root,{recursive:true,mode:0o700})
   const ownership = new DatabaseSync(join(root,'service-lock.sqlite'))
-  try {
-    ownership.exec('BEGIN EXCLUSIVE')
-  } catch (error) {
+  try { ownership.exec('BEGIN EXCLUSIVE') }
+  catch (error) {
     ownership.close()
     throw new Error('该数据目录已有运行中的工作台',{cause:error})
   }
-  const cleanup = () => ownership.close()
-  let store: TeamStore
-  let supervisor: Supervisor
+  let store: TeamStore | undefined
   try {
     store = new TeamStore(join(root,'workspace.sqlite'))
-    supervisor = new Supervisor(store,root)
+    const supervisor = new Supervisor(store,root)
+    const db = store
+    return {store,supervisor,async close() { await supervisor.close(); db.close(); ownership.close() }}
   } catch (error) {
-    cleanup()
+    store?.close()
+    ownership.close()
     throw error
   }
+}
+
+export async function startApp(root: string, port = 0) {
+  const primary = openStudio(root)
+  const studios = new Map([['default',primary]])
+  const closeStudios = () => Promise.all([...studios.values()].map(studio=>studio.close()))
+  function loadStudios() {
+    for (const link of primary.store.studioLinks()) {
+      const key = String(link.id)
+      if (studios.has(key)) continue
+      const studio = openStudio(join(root,'studios',key))
+      studios.set(key,studio)
+      studio.store.companyCommand('companyName','studio-initial-name',{name:link.initial_name,expected:1})
+    }
+  }
+  try { loadStudios() } catch (error) { await closeStudios(); throw error }
   const token = randomBytes(32).toString('hex')
+  const sseClients = new Set<() => void>()
   let address = ''
   const server = createServer(async (request,response) => {
     response.setHeader('X-Content-Type-Options','nosniff')
@@ -71,12 +99,71 @@ export async function startApp(root: string, port = 0) {
         response.end(body)
         return
       }
+      if (request.method === 'GET' && url.pathname === '/api/prototype-view') {
+        const auth = request.headers['x-harness-session'] ?? url.searchParams.get('token')
+        if (auth !== token) return json(response,403,{error:'工作台会话无效，请刷新页面'})
+        const studioId = String(url.searchParams.get('studio') ?? request.headers['x-harness-studio'] ?? 'default')
+        const studio = studios.get(studioId)
+        if (!studio) return json(response,404,{error:'工作室不存在'})
+        const protoId = id(url.searchParams.get('id'))
+        const proto = studio.store.getUIPrototype(protoId)
+        if (!proto) return json(response,404,{error:'找不到该交互原型'})
+        response.setHeader('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'; object-src 'none'; base-uri 'none'")
+        response.writeHead(200,{'Content-Type':'text/html; charset=utf-8'})
+        response.end(proto.html)
+        return
+      }
+      if (request.method === 'GET' && url.pathname === '/api/events') {
+        const auth = request.headers['x-harness-session'] ?? url.searchParams.get('token')
+        if (auth !== token) return json(response,403,{error:'工作台会话无效，请刷新页面'})
+        const studioId = String(url.searchParams.get('studio') ?? request.headers['x-harness-studio'] ?? 'default')
+        const studio = studios.get(studioId)
+        if (!studio) return json(response,404,{error:'工作室不存在'})
+        response.writeHead(200,{
+          'Content-Type':'text/event-stream; charset=utf-8',
+          'Cache-Control':'no-cache, no-transform',
+          'Connection':'keep-alive',
+        })
+        response.write(`event: ready\ndata: ${JSON.stringify({ studio: studioId })}\n\n`)
+        const unsubscribe = studio.supervisor.subscribe(ev => {
+          try { response.write(`data: ${JSON.stringify(ev)}\n\n`) } catch { cleanup() }
+        })
+        const heartbeat = setInterval(() => {
+          try { response.write(': keepalive\n\n') } catch { cleanup() }
+        }, 25000)
+        heartbeat.unref()
+        const cleanup = () => {
+          clearInterval(heartbeat)
+          unsubscribe()
+          sseClients.delete(cleanup)
+          if (!response.writableEnded) response.end()
+        }
+        sseClients.add(cleanup)
+        request.on('close', cleanup)
+        return
+      }
       if (request.headers['x-harness-session'] !== token) return json(response,403,{error:'工作台会话无效，请刷新页面'})
       if (request.method === 'POST' && request.headers.origin !== 'http://' + address) {
         return json(response,403,{error:'请求来自其他页面'})
       }
+      const studioId = String(request.headers['x-harness-studio'] ?? 'default')
+      const studio = studios.get(studioId)
+      if (!studio) return json(response,404,{error:'工作室不存在'})
+      const store = studio.store
+      if (request.method === 'GET' && url.pathname === '/api/studios') {
+        return json(response,200,[...studios].map(([id,s])=>({id,...s.store.studioSummary()})))
+      }
+      if (request.method === 'GET' && url.pathname === '/api/search') {
+        return json(response,200,store.searchRecords(url.searchParams.get('q') ?? ''))
+      }
+      if (request.method === 'GET' && url.pathname === '/api/room') {
+        return json(response,200,store.roomMessages(url.searchParams.get('employee') || null))
+      }
       if (request.method === 'GET' && url.pathname === '/api/projects') return json(response,200,store.listProjects())
-      if (request.method === 'GET' && url.pathname === '/api/company') return json(response,200,store.companyOverview())
+      if (request.method === 'GET' && url.pathname === '/api/company') {
+        return json(response,200,{ ...store.companyOverview(), presence: studio.supervisor.getPresence() })
+      }
+      if (request.method === 'GET' && url.pathname === '/api/os') return json(response,200,detectHostOSInfo(url.searchParams.get('refresh')==='1'))
       const projectId = url.searchParams.get('project') ?? ''
       if (request.method === 'GET' && url.pathname === '/api/board') return json(response,200,store.board(id(projectId)))
       if (request.method === 'GET' && url.pathname === '/api/sources') {
@@ -88,13 +175,109 @@ export async function startApp(root: string, port = 0) {
       if (request.method === 'GET' && url.pathname === '/api/run') {
         return json(response,200,store.runDetail(id(projectId),id(url.searchParams.get('id'))))
       }
+      if (request.method === 'GET' && url.pathname === '/api/preview') {
+        return json(response,200,studio.supervisor.previewStatus(id(projectId)))
+      }
       if (request.method === 'POST' && url.pathname === '/api/action') {
         const requestBody = await readBody(request)
         const action = id(requestBody.action)
         const commandId = id(requestBody.commandId)
         const args = object(requestBody.args)
+        if (action === 'studioCreate') {
+          const result = primary.store.registerStudio(commandId,args)
+          loadStudios()
+          return json(response,200,result)
+        }
         if (action === 'companyIssue') return json(response,200,store.issueProject(commandId,args))
         if (action.startsWith('company')) {
+          if (action === 'companyModelConnection') {
+            const protocol = choice(args.protocol, ['openai','anthropic','ollama'] as const) as ModelProtocol
+            const credentialEnv = args.credentialEnv ? text(args.credentialEnv,'凭据变量名',80) : ''
+            const probe = await probeModelConnection({
+              protocol,
+              baseUrl: text(args.baseUrl,'服务地址',500),
+              credentialEnv,
+              defaultModel: text(args.defaultModel,'默认模型',200),
+              thinking: args.thinking !== false,
+            }, args.liveTest === true)
+            let catalog: { id: string; chat: boolean }[] | undefined
+            if (args.liveTest === true || args.fetchCatalog === true) {
+              try {
+                catalog = await fetchModelCatalog({ protocol, baseUrl: probe.baseUrl, credentialEnv })
+              } catch { /* non-fatal: gateway may not expose /models */ }
+            }
+            return json(response,200,store.companyCommand(action,commandId,{...args,baseUrl:probe.baseUrl,probe,...(catalog ? { catalog } : {})}))
+          }
+          if (action === 'companyFetchModels') {
+            const connId = id(args.id)
+            const conn = store.getModelConnection(connId)
+            if (!conn) throw new Error('找不到该模型连接')
+            const catalog = await fetchModelCatalog({
+              protocol: conn.protocol,
+              baseUrl: conn.baseUrl,
+              credentialEnv: conn.credentialEnv,
+            })
+            return json(response,200,store.saveModelCatalog(connId, catalog))
+          }
+          if (action === 'companyAutoBindRoles') {
+            const connId = id(args.id)
+            return json(response, 200, store.autoBindRolesByTier(connId))
+          }
+          if (action === 'companyBenchmarkModels') {
+            const connId = id(args.id)
+            const conn = store.getModelConnection(connId)
+            if (!conn) throw new Error('找不到该模型连接')
+            const targets = args.model
+              ? [text(args.model, '模型 ID', 200)]
+              : selectBenchmarkCandidates(conn.catalog, conn.defaultModel)
+            const results: Record<string, ModelBenchmark> = {}
+            for (const modelId of targets) {
+              results[modelId] = await benchmarkModelCapability({
+                protocol: conn.protocol,
+                baseUrl: conn.baseUrl,
+                credentialEnv: conn.credentialEnv,
+              }, modelId)
+            }
+            const updated = store.saveModelBenchmarks(connId, results)
+            return json(response, 200, { ...updated, tested: results })
+          }
+          if (action === 'companyMCPServer') {
+            const saved = store.companyCommand(action, commandId, args) as { id: string }
+            const cfg = store.getMCPServer(saved.id)
+            if (cfg && cfg.enabled && args.probeTools !== false) {
+              try {
+                const tools = await probeMCPServer(cfg)
+                store.saveMCPTools(cfg.id, tools, '')
+                return json(response, 200, { ...saved, tools })
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err)
+                store.saveMCPTools(cfg.id, cfg.toolsCache ?? [], msg)
+                return json(response, 200, { ...saved, probeError: msg })
+              }
+            }
+            return json(response, 200, saved)
+          }
+          if (action === 'companyProbeMCP') {
+            const serverId = id(args.id)
+            const cfg = store.getMCPServer(serverId)
+            if (!cfg) throw new Error('找不到该 MCP 服务')
+            try {
+              const tools: MCPToolInfo[] = await probeMCPServer(cfg)
+              return json(response, 200, store.saveMCPTools(serverId, tools, ''))
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err)
+              store.saveMCPTools(serverId, cfg.toolsCache ?? [], msg)
+              throw new Error(msg)
+            }
+          }
+          if (action === 'companyOpenPath') {
+            const raw = absolutePath(args.path)
+            if (!existsSync(raw)) throw new Error('目录或文件不存在')
+            const real = realpathSync(raw)
+            const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open'
+            spawnSync(cmd, [real], { timeout: 3000 })
+            return json(response, 200, { opened: real })
+          }
           if (action === 'companyConnection') {
             const credential = text(args.credentialEnv,'凭据环境变量',80)
             if (!/^[A-Z][A-Z0-9_]*_API_KEY$/.test(credential)) throw new Error('凭据引用应为 API Key 环境变量名')
@@ -104,6 +287,67 @@ export async function startApp(root: string, port = 0) {
           return json(response,200,store.companyCommand(action,commandId,args))
         }
         const projectId = id(requestBody.projectId)
+        if (action === 'startPreview') {
+          const cmd = typeof args.command === 'string' ? args.command : undefined
+          return json(response,200,await studio.supervisor.startPreview(projectId,cmd))
+        }
+        if (action === 'stopPreview') {
+          return json(response,200,await studio.supervisor.stopPreview(projectId))
+        }
+        if (action === 'probeInfraBindings') {
+          if (Array.isArray(args.items) && args.items.length > 0) {
+            store.dispatch(projectId, 'saveInfraBindings', `${commandId}:save`, args)
+          }
+          const envKey = typeof args.envKey === 'string' && args.envKey.trim() ? args.envKey.trim() : undefined
+          return json(response, 200, await studio.supervisor.probeAndReverifyInfra(projectId, { envKey, hotRestartPreview: false, runChecks: false }))
+        }
+        if (action === 'hotBindAndReverifyInfra') {
+          if (Array.isArray(args.items) && args.items.length > 0) {
+            store.dispatch(projectId, 'saveInfraBindings', `${commandId}:save`, args)
+          }
+          return json(response, 200, await studio.supervisor.probeAndReverifyInfra(projectId, { hotRestartPreview: true, runChecks: true }))
+        }
+        if (action === 'analyzeReferenceRepo') {
+          const out = store.dispatch(projectId, 'analyzeReferenceRepo', commandId, args) as {
+            blueprint: { repoName: string; repoPath: string; vaultDrafts: { role: string; kind: string; title: string; summary: string; domainTags: string[]; coreMechanics: string; acceptanceCriteria: string }[] }
+            roadmap: unknown
+          }
+          let vaultIngestedCount = 0
+          const vaultErrors: string[] = []
+          if (args.ingestToVault !== false && out.blueprint?.vaultDrafts?.length) {
+            const vaultBase = (process.env.BENCH_VAULT_URL || 'http://127.0.0.1:50210').replace(/\/$/, '')
+            for (const draft of out.blueprint.vaultDrafts) {
+              try {
+                const vr = await fetch(`${vaultBase}/api/patterns`, {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({
+                    ...draft,
+                    whenToUse: `对标 ${out.blueprint.repoName} 复杂度定标拆解沉淀的跨项目通用模式`,
+                    benchmarks: [out.blueprint.repoName],
+                    sourceUrl: `file://${out.blueprint.repoPath}`,
+                    status: 'published',
+                    qualityScore: 96,
+                  }),
+                  signal: AbortSignal.timeout(2500),
+                })
+                if (vr.ok) {
+                  vaultIngestedCount++
+                } else {
+                  const errTxt = (await vr.text().catch(() => '')).slice(0, 120)
+                  const msg = `Vault POST /api/patterns 失败 (HTTP ${vr.status}${errTxt ? `: ${errTxt}` : ''})`
+                  vaultErrors.push(msg)
+                  console.warn('[bench-vault-ingest]', msg)
+                }
+              } catch (err) {
+                const msg = `Vault 连接失败 (${vaultBase}): ${err instanceof Error ? err.message : String(err)}`
+                vaultErrors.push(msg)
+                console.warn('[bench-vault-ingest]', msg)
+              }
+            }
+          }
+          return json(response, 200, { ...out, vaultIngestedCount, vaultErrors })
+        }
         if (action === 'project') return json(response,200,store.saveProject({
           projectId,commandId,name:text(args.name,'项目名称',140),rootDirectory:absolutePath(args.rootDirectory),
           expectedRevision:integer(args.expectedRevision ?? 0,0,1000000),sourceDirectories:list(args.sourceDirectories ?? []).map(absolutePath),
@@ -126,6 +370,7 @@ export async function startApp(root: string, port = 0) {
     }
   })
   try {
+    server.keepAliveTimeout = 60000
     await new Promise<void>((good,bad) => {
       server.once('error',bad)
       server.listen(port,'127.0.0.1',() => {
@@ -137,21 +382,19 @@ export async function startApp(root: string, port = 0) {
       })
     })
   } catch (error) {
-    await supervisor.close()
-    store.close()
-    cleanup()
+    await closeStudios()
     throw error
   }
   let closePromise: Promise<void> | undefined
   return {
     url:'http://' + address,
-    store,
+    store:primary.store,
     close() {
       closePromise ??= (async () => {
+        for (const cleanup of [...sseClients]) cleanup()
+        server.closeAllConnections?.()
         await new Promise<void>((done,fail) => server.close(error => error ? fail(error) : done()))
-        await supervisor.close()
-        store.close()
-        cleanup()
+        await closeStudios()
       })()
       return closePromise
     },

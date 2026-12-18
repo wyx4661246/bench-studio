@@ -37,7 +37,7 @@ test('issuing a project atomically pins staff, preserves the original goal and s
   const store=new TeamStore(path)
   t.after(()=>store.close())
   const office=()=>store.companyOverview()
-  assert.equal(office().roles.length,5)
+  assert.equal(office().roles.length,6)
   const role=office().roles.find(r=>r.id==='product')!
   const hire={id:'gu',name:'小顾',roleId:'product',concurrency:1,expected:0}
   store.companyCommand('companyEmployee','hire',hire)

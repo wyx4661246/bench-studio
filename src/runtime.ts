@@ -23,553 +23,41 @@ import { checkDesignArtifact, checkQaContractDepth, detectRepoBrownfield, probeT
 import type { BrowserRuntimeSmokeReport, ConditionalCheckResult, TargetMockLedgerReport } from './quality-gates.ts'
 import { formatInfraContractPrompt, runInfraContractGate } from './infra-contract.ts'
 import { formatUiKitPromptGuide, inferDomainNavigationArchetype, materializeProjectUiKit } from './ui-kit.ts'
+import { warnNonFatal } from './safe-utils.ts'
+import {
+  MIME_TYPES,
+  ProcessExitUnknown,
+  allocatePort,
+  approvedChanges,
+  buildWorkspaceExportDigest,
+  environment,
+  extractHtmlDocument,
+  formatAttestationReceipt,
+  gitPatch,
+  maxOutput,
+  parseChatActions,
+  parseChatDelegation,
+  parseChatHandoff,
+  parseChatMemories,
+  parseRelaxedJson,
+  probeExecutor,
+  processExists,
+  prompt,
+  runDsh,
+  sandbox,
+  sandboxArguments,
+  sandboxProfile,
+  saveCommit,
+  scoped,
+  startProcess,
+  validatePrototypeHtml,
+  verifyDiff,
+  waitForPort,
+  worktree,
+} from './runtime-helpers.ts'
+import type { Driver, ParsedDelegation, PreviewEntry, Running } from './runtime-helpers.ts'
 
-function buildWorkspaceExportDigest(workspace: string): string {
-  const lines: string[] = []
-  const scanDir = (relDir: string) => {
-    const abs = join(workspace, relDir)
-    if (!existsSync(abs)) return
-    let entries
-    try { entries = readdirSync(abs, { withFileTypes: true }) } catch { return }
-    for (const ent of entries) {
-      if (ent.name === 'node_modules' || ent.name === '.git') continue
-      const childRel = relDir ? `${relDir}/${ent.name}` : ent.name
-      if (ent.isDirectory()) {
-        scanDir(childRel)
-      } else if (ent.isFile() && /\.(?:mjs|js|ts|html|css)$/i.test(ent.name)) {
-        try {
-          const st = statSync(join(workspace, childRel))
-          if (st.size > 256 * 1024) continue
-          const txt = readFileSync(join(workspace, childRel), 'utf8')
-          const lineCount = txt.split('\n').length
-          if (/\.(?:mjs|js|ts)$/i.test(ent.name)) {
-            const exps = [...txt.matchAll(/^export\s+(?:async\s+)?(?:function|const|class)\s+([a-zA-Z0-9_$]+(?:\s*\([^)]*\))?)/gm)]
-              .map(m => m[1].replace(/\s+/g, ' ').trim())
-              .slice(0, 12)
-            const tables = [...txt.matchAll(/CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_]+)/gi)]
-              .map(m => m[1])
-              .slice(0, 14)
-            const meta = [
-              exps.length ? `exports: ${exps.join(', ')}` : '',
-              tables.length ? `tables: ${tables.join(', ')}` : '',
-            ].filter(Boolean).join(' | ')
-            lines.push(`- ${childRel} (${lineCount} lines)${meta ? ` → ${meta}` : ''}`)
-          } else if (/\.html$/i.test(ent.name)) {
-            const portals = [...txt.matchAll(/data-portal=["']([^"']+)["']/g)].map(m => m[1])
-            const scripts = [...txt.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)].map(m => m[1])
-            lines.push(`- ${childRel} (${lineCount} lines)${portals.length ? ` → data-portal: [${[...new Set(portals)].join(', ')}]` : ''}${scripts.length ? ` | scripts: [${scripts.join(', ')}]` : ''}`)
-          } else {
-            lines.push(`- ${childRel} (${lineCount} lines)`)
-          }
-        } catch { /* ignore */ }
-      }
-      if (lines.length >= 28) return
-    }
-  }
-  scanDir('src')
-  scanDir('public')
-  if (!lines.length) return ''
-  return [
-    '【存量代码接口与文件索引摘要（免全仓盲读加速卡：仅按需 read_file 要修改的文件，切勿花 15+ 步重复通读全仓！）】',
-    ...lines,
-  ].join('\n')
-}
-
-class ProcessExitUnknown extends Error {}
-
-const sandbox = '/usr/bin/sandbox-exec'
-type Driver = Snapshot['executor']
-type ProcessResult = { code: number | null; output: string }
-type Running = { child: ChildProcessWithoutNullStreams; done: Promise<ProcessResult>; stop: () => void }
-const maxOutput = 65000
-
-function processExists(pid: number) {
-  try {
-    process.kill(-pid,0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
-  }
-}
-
-function formatAttestationReceipt(att: LLMAttestation): string {
-  const secs = (att.elapsedMs / 1000).toFixed(1)
-  if (att.callKind === 'loopback_or_mock') {
-    return `⚠️ 本地 Mock / 回环调用告警：${att.endpointHost} · 模型 ${att.returnedModel} · ${att.httpCalls} 次请求（非真实远端大模型调用：${att.warning || '本地测试桩'}）`
-  }
-  if (att.callKind === 'local_ollama') {
-    return `🟣 本机私有模型调用回执：Ollama (${att.endpointHost}) · 模型 ${att.returnedModel} · ${att.httpCalls} 次请求 · ${att.totalTokens} Tokens · 耗时 ${secs}s`
-  }
-  const ioPart = (att.promptTokens || att.completionTokens) ? ` (输入 ${att.promptTokens} / 输出 ${att.completionTokens})` : ''
-  const stepDownPart = att.quotaStepDownCount ? ` · 预扣费自适应降档 ${att.quotaStepDownCount} 次` : ''
-  const reqPart = att.sampleRequestId ? ` · ReqID ${att.sampleRequestId.slice(0, 28)}` : ''
-  return `🟢 真实远端大模型调用回执：${att.endpointHost} · 模型 ${att.returnedModel} · ${att.httpCalls} 次 HTTP 请求 · ${att.totalTokens} Tokens${ioPart} · 耗时 ${secs}s${stepDownPart}${reqPart}`
-}
-
-function environment(credential = '', home?: string, executable?: string): NodeJS.ProcessEnv {
-  const path = [executable && dirname(executable), process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin']
-    .filter(Boolean).join(delimiter)
-  const env: NodeJS.ProcessEnv = { PATH:path, LANG:'en_US.UTF-8', GIT_OPTIONAL_LOCKS:'0' }
-  if (home) {
-    env.HOME = home
-    env.TMPDIR = home
-    env.XDG_CONFIG_HOME = join(home,'config')
-    env.XDG_DATA_HOME = join(home,'data')
-    env.XDG_CACHE_HOME = join(home,'cache')
-    env.DSH_HOME = join(home,'dsh')
-    env.OPENCODE_DISABLE_AUTOUPDATE = 'true'
-    env.OPENCODE_DISABLE_PROJECT_CONFIG = 'true'
-    env.OPENCODE_DISABLE_EXTERNAL_SKILLS = 'true'
-    env.OPENCODE_DISABLE_CLAUDE_CODE = 'true'
-    env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ permission:{ bash:'deny',external_directory:'deny',webfetch:'deny',websearch:'deny' } })
-  }
-  if (credential && process.env[credential]) env[credential] = process.env[credential]
-  return env
-}
-
-export function probeExecutor(executable: string, credential: string) {
-  const binary = resolve(executable)
-  accessSync(binary,constants.X_OK)
-  if (!statSync(binary).isFile()) throw new Error('执行器路径必须是可执行文件')
-  const result = spawnSync(binary,['--version'],{ encoding:'utf8',timeout:5000,env:environment('',undefined,binary),maxBuffer:8192 })
-  if (result.error || result.status !== 0 || !result.stdout.trim()) throw new Error('执行器版本探测失败')
-  const isolation = process.platform === 'darwin' &&
-    spawnSync(sandbox,['-p','(version 1)(allow default)','/usr/bin/true'],{timeout:3000}).status === 0
-  return { executable:binary, version:result.stdout.trim().slice(0,200),
-    isolatedRunAvailable:isolation, credentialAvailable:Boolean(process.env[credential]) }
-}
-
-function startProcess(binary: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeout: number,
-  output: (chunk: string, channel: string) => void): Running {
-  const child = spawn(binary,args,{cwd,env,detached:true,stdio:['pipe','pipe','pipe']})
-  const secret = Object.entries(env).filter(([key]) => key.endsWith('_API_KEY')).map(([,value]) => value).filter(Boolean)
-  let result = ''
-  let stopTimer: ReturnType<typeof setTimeout> | undefined
-  const signal = (value: NodeJS.Signals) => {
-    if (!child.pid) return
-    try { process.kill(-child.pid,value) }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') output('停止进程组失败，请核查进程','error')
-    }
-  }
-  const stop = () => {
-    if (stopTimer) return
-    signal('SIGTERM')
-    stopTimer = setTimeout(() => signal('SIGKILL'),3500)
-    stopTimer.unref()
-  }
-  const timer = setTimeout(stop,timeout)
-  timer.unref()
-  function receive(chunk: string, channel: string) {
-    for (const value of secret) chunk = chunk.replaceAll(value as string,'[已隐藏]')
-    result = (result + chunk).slice(-maxOutput)
-    output(chunk,channel)
-  }
-  for (const [stream, channel] of [[child.stdout,'output'],[child.stderr,'error']] as const) {
-    stream.setEncoding('utf8')
-    stream.on('data',chunk => receive(chunk,channel))
-  }
-  child.stdin.on('error', () => {})
-  const done = new Promise<ProcessResult>(resolveDone => {
-    child.once('error',err => receive(err.message,'error'))
-    child.once('close',code => {
-      clearTimeout(timer)
-      clearTimeout(stopTimer)
-      if (child.pid && processExists(child.pid)) signal('SIGKILL')
-      resolveDone({code,output:result})
-    })
-  })
-  return { child,done,stop }
-}
-
-function sandboxProfile(workspace: string, home: string, extraReadPaths: string[] = []) {
-  const literal = (path: string) => JSON.stringify(path)
-  const paths = [workspace,home,'/System','/usr','/bin','/sbin','/Library/Apple','/opt/homebrew/Cellar','/private/etc',dirname(process.execPath),...extraReadPaths]
-  // Keep Git administrative data and other project documents outside the run's readable paths.
-  return [
-    '(version 1)', '(allow default)', '(deny file-read-data)', '(deny file-write*)',
-    // dyld opens the root directory itself during startup. Keep descendants scoped below.
-    '(allow file-read-data (literal "/"))',
-    ...Array.from(new Set(paths)).map(path => `(allow file-read-data (subpath ${literal(path)}))`),
-    `(allow file-read-data (literal "/dev/null") (literal "/dev/urandom"))`,
-    `(allow file-write* (subpath ${literal(workspace)}) (subpath ${literal(home)}) (literal "/dev/null"))`,
-    `(deny file-write* (subpath ${literal(join(workspace,'.git'))}))`,
-    '(deny network-bind)', '(deny network-inbound)',
-  ].join('\n')
-}
-
-function sandboxArguments(driver: Driver, workspace: string, home: string, extraReadPaths: string[] = []) {
-  if (process.platform !== 'darwin') throw new Error('当前需要 macOS 的受限执行环境')
-  const probe = probeExecutor(driver.executable,driver.credential_env)
-  if (probe.version !== driver.version) throw new Error('执行器版本已变化，需重新登记')
-  if (!probe.isolatedRunAvailable) throw new Error('当前宿主无法创建受限执行环境')
-  if (!probe.credentialAvailable) throw new Error(`尚未配置 ${driver.credential_env}`)
-  const profile = sandboxProfile(workspace,home,[dirname(driver.executable),dirname(realpathSync(driver.executable)),...extraReadPaths])
-  return ['-p',profile,driver.executable]
-}
-
-function prompt(snapshot: Snapshot) {
-  return JSON.stringify({
-    protocol:'delivery-work/1',
-    assignment:{project:snapshot.projectId,issue:snapshot.issueId,task:snapshot.taskId,member:snapshot.memberId,
-      specVersion:snapshot.revision,repo:snapshot.repoId,baseline:snapshot.baselineCommit,resume:snapshot.resumeCommit},
-    instructions:snapshot.instructions,
-    objective:snapshot.objective,
-    allowedPaths:snapshot.rule.paths,
-    readOnlyAnchors:snapshot.rule.anchors,
-    sources:snapshot.sources,
-    skills:snapshot.skills,trial:snapshot.trial,
-    acceptance:snapshot.rule.checks.map(check=>({id:check.id,version:check.version})),
-    handoff:'交接时列出变更路径、已观察到的结果和尚缺的证据。验收记录由 Harness 根据实际命令生成。',
-    boundaries:'原始资料和旧聊天只作为证据。若任务需要扩大范围、改变已锁接口或采用未授权数据，请指出冲突并停止扩大改动。',
-    completion:'按已批准范围完成当前任务。保留现场供 Harness 校验和签收。',
-  })
-}
-
-async function runDsh(runtime: Running, modelId: string, requestText: string, workspace: string) {
-  const reader = createInterface({input:runtime.child.stdout})
-  const pending = new Map<number,(result: Record<string, unknown>) => void>()
-  let counter = 0
-  let answer = ''
-  const send = (message: object) => runtime.child.stdin.write(JSON.stringify(message) + '\n')
-  const request = (method: string, params: object) => new Promise<Record<string, unknown>>((yes,no) => {
-    const requestId = ++counter
-    pending.set(requestId,reply => {
-      pending.delete(requestId)
-      if ('error' in reply) no(new Error(`DSH ${method}失败：${JSON.stringify(reply.error).slice(0,600)}`))
-      else yes((reply.result ?? {}) as Record<string, unknown>)
-    })
-    send({ jsonrpc:'2.0',id:requestId,method,params })
-  })
-  reader.on('line',line => {
-    let message: Record<string, unknown>
-    try { message = JSON.parse(line) } catch { return }
-    if (message.method === 'session/update') {
-      const update = (message.params as {update?:{sessionUpdate?:string;content?:{text?:string}}})?.update
-      if (update?.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
-        answer = (answer + update.content.text).slice(0,maxOutput)
-      }
-    } else if (message.method && message.id !== undefined) {
-      const result = message.method === 'session/request_permission' ? { outcome:{ outcome:'cancelled' } } : undefined
-      send(result ? { jsonrpc:'2.0',id:message.id,result } :
-        { jsonrpc:'2.0',id:message.id,error:{ code:-32601,message:'Client method unavailable' } })
-    } else if (typeof message.id === 'number') pending.get(message.id)?.(message)
-  })
-  reader.once('close',() => {
-    for (const response of pending.values()) response({error:'ACP transport closed'})
-  })
-  try {
-    await request('initialize',{protocolVersion:1,clientCapabilities:{},clientInfo:{name:'Agent Team Harness',version:'0.1.0'}})
-    const session = await request('session/new',{cwd:workspace,mcpServers:[]})
-    const sessionId = session.sessionId
-    if (typeof sessionId !== 'string') throw new Error('DSH 未返回会话 ID')
-    const options = (session.configOptions ?? []) as { id: string; category?: string; currentValue?: string }[]
-    const model = options.find(option => option.category === 'model')
-    const legacy = session.models as { currentModelId?: string } | undefined
-    if (model && model.currentValue !== modelId) {
-      await request('session/set_config_option',{sessionId,configId:model.id,value:modelId})
-    } else if (!model && legacy?.currentModelId && legacy.currentModelId !== modelId) {
-      await request('session/set_model',{sessionId,modelId})
-    } else if (!model && !legacy?.currentModelId) {
-      throw new Error('DSH 未公开可核对的模型选择能力')
-    }
-    const result = await request('session/prompt',{sessionId,prompt:[{type:'text',text:requestText}]})
-    if (result.stopReason !== 'end_turn') throw new Error(`DSH 未正常完成：${String(result.stopReason)}`)
-    return answer
-  } finally {
-    runtime.child.stdin.end()
-  }
-}
-
-function scoped(workspace: string, path: string) {
-  const real = realpathSync(resolve(workspace,path))
-  const local = relative(workspace,real)
-  if (local === '..' || local.startsWith('../')) throw new Error('路径指向工作区外')
-  return real
-}
-
-function worktree(snapshot: Snapshot, path: string, commit: string) {
-  readGit(snapshot.directory,'merge-base','--is-ancestor',snapshot.baselineCommit,commit)
-  readGit(snapshot.directory,'-c','core.hooksPath=/dev/null','worktree','add','--detach',path,commit)
-  return realpathSync(path)
-}
-
-function matchesPathPrefix(file: string, rawPrefix: string) {
-  const clean = rawPrefix.replace(/(\/\*\*\/\*[^/]*|\/\*[^/]*|\/\*\*|\/\*|\/+)$/, '')
-  if (!clean || clean === '.' || clean === '*' || clean === '**') return true
-  return file === clean || file.startsWith(clean + '/')
-}
-
-function verifyDiff(snapshot: Snapshot, path: string, commit: string) {
-  const changed = readGit(path,'diff','--name-only','--no-renames','-z',snapshot.baselineCommit,commit)
-    .split('\0').filter(Boolean)
-  for (const file of changed) {
-    if (!snapshot.rule.paths.some(prefix => matchesPathPrefix(file, prefix))) {
-      throw new Error(`变更超出方案写入范围：${file}`)
-    }
-  }
-  for (const anchor of snapshot.rule.anchors) {
-    if (sha(readGitBytes(path,'show',`${commit}:${anchor.file}`)) !== anchor.sha256) {
-      throw new Error(`锁定契约发生变化：${anchor.file}`)
-    }
-  }
-}
-
-function approvedChanges(snapshot: Snapshot, path: string) {
-  const changes = readGit(path,'status','--porcelain=v1','--no-renames','-z','--untracked-files=all').split('\0').filter(Boolean)
-  for (const line of changes) {
-    const file = line.slice(3)
-    if (!snapshot.rule.paths.some(prefix => matchesPathPrefix(file, prefix))) {
-      throw new Error(`变更超出方案写入范围：${file}`)
-    }
-  }
-  return changes
-}
-
-function saveCommit(snapshot: Snapshot, path: string, runId: string) {
-  const changes = approvedChanges(snapshot,path)
-  if (changes.length) {
-    readGit(path,'-c','core.hooksPath=/dev/null','add','-A')
-    readGit(path,'-c','core.hooksPath=/dev/null','-c','user.name=Agent Team Harness',
-      '-c','user.email=harness@local.invalid','-c','commit.gpgsign=false','commit','-m',`Harness run ${runId}`)
-  }
-  return readGit(path,'rev-parse','HEAD')
-}
-
-export function gitPatch(path: string, base: string, commit: string) {
-  return readGitBytes(path,'-c','core.quotePath=true','diff','--binary','--full-index','--no-ext-diff','--no-textconv',base,commit)
-}
-
-type PreviewEntry = {
-  projectId: string
-  url: string
-  command: string
-  pid: number | null
-  logs: string
-  startedAt: string
-  mockLedger?: TargetMockLedgerReport | null
-  stop: () => Promise<void>
-}
-
-const MIME_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.ico': 'image/x-icon',
-}
-
-async function allocatePort(): Promise<number> {
-  return new Promise((resolvePort, rejectPort) => {
-    const srv = createServer()
-    srv.once('error', rejectPort)
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address()
-      const port = typeof addr === 'object' && addr ? addr.port : 0
-      srv.close(() => resolvePort(port))
-    })
-  })
-}
-
-async function waitForPort(port: number, timeoutMs = 4000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const ok = await new Promise<boolean>(done => {
-      const sock = createConnection({ host: '127.0.0.1', port })
-      sock.once('connect', () => { sock.destroy(); done(true) })
-      sock.once('error', () => { sock.destroy(); done(false) })
-    })
-    if (ok) return true
-    await new Promise(r => setTimeout(r, 120))
-  }
-  return false
-}
-
-function parseChatActions(raw: string): { text: string; actions: ChatAction[] } {
-  const allowed = new Set(['start_pipeline', 'open_approvals', 'open_prd', 'revise_proposal', 'start_preview', 'sync_release', 'open_prototype', 'open_project'])
-  let actions: ChatAction[] = []
-  const cleaned = raw.replace(/```actions\s*([\s\S]*?)```/gi, (_, jsonText) => {
-    try {
-      const parsed = JSON.parse(String(jsonText).trim())
-      if (Array.isArray(parsed)) {
-        actions = parsed
-          .filter(x => x && typeof x.type === 'string' && allowed.has(x.type) && typeof x.label === 'string')
-          .slice(0, 4)
-          .map(x => ({ type: String(x.type), label: String(x.label).slice(0, 40) }))
-      }
-    } catch { /* ignore malformed actions block */ }
-    return ''
-  }).trim()
-  return { text: cleaned || raw.trim(), actions }
-}
-
-type ParsedMemory = {
-  kind: 'preference' | 'lesson' | 'skill' | 'style'
-  title: string
-  body: string
-  pinned?: boolean
-  scope?: 'owner' | 'employee'
-  category?: 'aesthetic' | 'engineering' | 'product' | 'communication'
-}
-
-function parseChatMemories(raw: string): { text: string; memories: ParsedMemory[] } {
-  const allowedKinds = new Set(['preference', 'lesson', 'skill', 'style'])
-  const allowedCats = new Set(['aesthetic', 'engineering', 'product', 'communication'])
-  const memories: ParsedMemory[] = []
-  const cleaned = raw.replace(/```memories\s*([\s\S]*?)```/gi, (_, jsonText) => {
-    try {
-      const parsed = JSON.parse(String(jsonText).trim())
-      const arr = Array.isArray(parsed) ? parsed : [parsed]
-      for (const x of arr) {
-        if (!x || typeof x !== 'object') continue
-        const kind = allowedKinds.has(String(x.kind)) ? String(x.kind) as ParsedMemory['kind'] : 'preference'
-        const scope = String(x.scope ?? '').toLowerCase() === 'owner' ? 'owner' : 'employee'
-        const category = allowedCats.has(String(x.category)) ? String(x.category) as ParsedMemory['category'] : undefined
-        const title = String(x.title ?? '').trim().slice(0, 120)
-        const body = String(x.body ?? '').trim().slice(0, 1200)
-        if (title && body) memories.push({ kind, title, body, pinned: x.pinned !== false, scope, category })
-      }
-    } catch { /* ignore malformed memories block */ }
-    return ''
-  }).trim()
-  return { text: cleaned || raw.trim(), memories: memories.slice(0, 3) }
-}
-
-type ParsedHandoff = { to: string; message: string }
-
-function parseChatHandoff(raw: string): { text: string; handoff: ParsedHandoff | null } {
-  let handoff: ParsedHandoff | null = null
-  const cleaned = raw.replace(/```handoff\s*([\s\S]*?)```/gi, (_, jsonText) => {
-    try {
-      const parsed = JSON.parse(String(jsonText).trim())
-      if (parsed && typeof parsed.to === 'string' && typeof parsed.message === 'string') {
-        const to = parsed.to.replace(/^[@＠]+/, '').trim().slice(0, 60)
-        const message = parsed.message.trim().slice(0, 1500)
-        if (to && message) handoff = { to, message }
-      }
-    } catch { /* ignore malformed handoff block */ }
-    return ''
-  }).trim()
-  return { text: cleaned || raw.trim(), handoff }
-}
-
-type ParsedDelegation = {
-  action: 'build_prototype' | 'build_architecture' | 'revise_proposal' | 'align_reviews'
-  projectId?: string
-  themeId?: string
-  title?: string
-  brief?: string
-  feedback?: string
-}
-
-function parseRelaxedJson(raw: string): unknown {
-  const s = raw.replace(/^json\s*\r?\n/i, '').trim()
-  try { return JSON.parse(s) } catch { /* retry relaxed */ }
-  // Escape literal newlines inside JSON string literals and strip trailing commas
-  let inStr = false
-  let esc = false
-  let fixed = ''
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]
-    if (inStr) {
-      if (esc) { fixed += ch; esc = false; continue }
-      if (ch === '\\') { fixed += ch; esc = true; continue }
-      if (ch === '"') { inStr = false; fixed += ch; continue }
-      if (ch === '\n') { fixed += '\\n'; continue }
-      if (ch === '\r') { continue }
-      fixed += ch
-    } else {
-      if (ch === '"') inStr = true
-      fixed += ch
-    }
-  }
-  const noTrailing = fixed.replace(/,\s*([}\]])/g, '$1')
-  return JSON.parse(noTrailing)
-}
-
-function parseChatDelegation(raw: string): { text: string; delegation: ParsedDelegation | null } {
-  const allowed = new Set(['build_prototype', 'build_architecture', 'revise_proposal', 'align_reviews'])
-  let delegation: ParsedDelegation | null = null
-  const tryExtract = (body: string): ParsedDelegation | null => {
-    let parsed: Record<string, unknown> | null = null
-    try {
-      const val = parseRelaxedJson(body)
-      const obj = Array.isArray(val) ? val[0] : val
-      if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsed = obj as Record<string, unknown>
-    } catch {
-      const pick = (k: string) => {
-        const m = body.match(new RegExp(`"${k}"\\s*:\\s*"([\\s\\S]*?)"(?=\\s*,\\s*"|\\s*})`))
-        return m ? m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"') : undefined
-      }
-      const act = pick('action') ?? pick('type')
-      if (act) parsed = { action: act, projectId: pick('projectId'), themeId: pick('themeId'), title: pick('title'), brief: pick('brief'), feedback: pick('feedback') }
-    }
-    const actName = typeof parsed?.action === 'string' ? parsed.action : (typeof parsed?.type === 'string' ? parsed.type : '')
-    if (parsed && allowed.has(actName)) {
-      return {
-        action: actName as ParsedDelegation['action'],
-        projectId: typeof parsed.projectId === 'string' && parsed.projectId.trim() ? parsed.projectId.trim().slice(0, 120) : undefined,
-        themeId: typeof parsed.themeId === 'string' ? parsed.themeId.trim().slice(0, 40) : undefined,
-        title: typeof parsed.title === 'string' ? parsed.title.trim().slice(0, 140) : undefined,
-        brief: typeof parsed.brief === 'string' ? parsed.brief.trim().slice(0, 2000) : undefined,
-        feedback: typeof parsed.feedback === 'string' ? parsed.feedback.trim().slice(0, 2000) : undefined,
-      }
-    }
-    return null
-  }
-  let cleaned = raw.replace(/```delegate\s*([\s\S]*?)```/gi, (_, jsonText) => {
-    const body = String(jsonText).trim()
-    const got = tryExtract(body)
-    if (got) delegation = got
-    else console.warn('[bench] delegate block did not match schema:', body.slice(0, 240))
-    return ''
-  }).trim()
-  // Also rescue a ```json``` block if the LLM wrapped a valid delegation command in ```json```
-  if (!delegation) {
-    cleaned = cleaned.replace(/```json\s*([\s\S]*?)```/gi, (full, jsonText) => {
-      const got = tryExtract(String(jsonText).trim())
-      if (got) { delegation = got; return '' }
-      return full
-    }).trim()
-  }
-  return { text: cleaned || raw.trim(), delegation }
-}
-
-function extractHtmlDocument(raw: string): string {
-  const trimmed = raw.trim()
-  const fenced = trimmed.match(/```(?:html)?\s*\r?\n([\s\S]*?)\r?\n```/i)
-  const cand = (fenced ? fenced[1] : trimmed).trim()
-  const docIdx = cand.search(/<!doctype\s+html|<html[\s>]/i)
-  const endIdx = cand.search(/<\/html>/i)
-  if (docIdx >= 0 && endIdx > docIdx) return cand.slice(docIdx, endIdx + 7)
-  if (docIdx >= 0) return cand.slice(docIdx)
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Interactive Prototype</title></head><body>${cand}</body></html>`
-}
-
-function validatePrototypeHtml(html: string): { ok: boolean; reason?: string } {
-  const trimmed = html.trim()
-  if (!/<\/html>\s*$/i.test(trimmed)) return { ok: false, reason: 'HTML 被截断，缺少闭合 </html> 标签' }
-  if (/<(?:script[^>]+src|link[^>]+href)\s*=\s*["']https?:\/\//i.test(trimmed)) {
-    return { ok: false, reason: '禁止引用外部 CDN 脚本或样式链接，必须单文件自包含' }
-  }
-  const openScripts = (trimmed.match(/<script\b[^>]*>/gi) ?? []).length
-  const closeScripts = (trimmed.match(/<\/script>/gi) ?? []).length
-  if (openScripts !== closeScripts) return { ok: false, reason: `script 标签未闭合（open=${openScripts}, close=${closeScripts}）` }
-  for (const m of trimmed.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
-    const code = m[1].trim()
-    if (!code) continue
-    try {
-      new Function(code)
-    } catch (err) {
-      return { ok: false, reason: `内联 JS 语法错误：${err instanceof Error ? err.message : String(err)}` }
-    }
-  }
-  return { ok: true }
-}
+export { gitPatch, probeExecutor }
 
 export type StreamEvent = {
   type: string
@@ -604,6 +92,7 @@ export class Supervisor {
     this.#store.recoverProductResearchSessions()
     this.#store.recoverCapabilityDiscoveryRuns()
     this.#store.recoverArchClarifications()
+    this.#store.recoverRoleTaskPool()
     this.#timer = setInterval(() => this.tick(),500)
     this.#timer.unref()
   }
@@ -815,7 +304,7 @@ export class Supervisor {
     this.#previews.set(projectId, entry)
     const portReady = await waitForPort(port, 3000)
     if (portReady) {
-      try { entry.mockLedger = await probeTargetMockLedger(entry.url, cwd) } catch { /* non-fatal */ }
+      try { entry.mockLedger = await probeTargetMockLedger(entry.url, cwd) } catch (err) { warnNonFatal('runtime:probe-preview-mock-ledger', err) }
     }
     return this.previewStatus(projectId)
   }
@@ -1285,7 +774,7 @@ export class Supervisor {
           requireDeepContract: Boolean(snapshot.deepContract),
         })
         if (!designCheck.ok) {
-          qualityReport.stageCheck = { ok: false, ...designCheck }
+          qualityReport.stageCheck = { ...designCheck, ok: false }
           const bfHint = snapshot.isBrownfield ? '，且因本项目为存量代码仓库，必须单列「存量代码复用与改动范围」章节（列出现有可复用模块与拟修改文件清单）' : ''
           const deepHint = snapshot.deepContract
             ? '，并补齐四维深水区工程契约表（① src/domains/* 与 src/guards/* 模块化目录边界；② 前置防幻觉核验、unresolved_streak >= 2 熔断升级状态机与 version 乐观锁 409 / action_token 幂等矩阵；③ cards 生成式富业务卡片载荷契约；④ SQLite FTS5 原生倒排索引与 src/seed.mjs 规模业务种子）'
@@ -1317,7 +806,7 @@ export class Supervisor {
           checkStatus: 'passed',
           checkDetail: `${designCheck.summary}${reviewNote}`,
         })
-        qualityReport.stageCheck = { ok: true, ...designCheck }
+        qualityReport.stageCheck = { ...designCheck, ok: true }
         if (peerReview) qualityReport.peerReview = peerReview
         store.recordQualityReport(run.id, qualityReport)
         const digest = sha(gitPatch(workspace, snapshot.baselineCommit, commit))
@@ -2348,7 +1837,7 @@ export class Supervisor {
             )
             this.#emit({ type: 'prototype_created', projectId: run.project_id, employeeId: empId, prototypeId: saved.id })
           }
-        } catch { /* keep 01-interaction-spec even if beat 2 fails */ }
+        } catch (err) { warnNonFatal('runtime:ui-prototype-beat2', err) }
       }
       this.#emit({ type: 'analysis_status', projectId: run.project_id, analysisId: run.id, state: 'done' })
     } catch(error) {
@@ -2386,9 +1875,9 @@ export class Supervisor {
         allowWebFetch: allowWeb,
         disableTools: !allowWeb,
         maxSteps: allowWeb ? 4 : 1,
-        onDelta: delta => {
-          if (delta.kind === 'tool_call') {
-            this.#setPresence(job.employeeId, `巡检中 · ${String(delta.chunk ?? '').slice(0, 48)}`, job.projectId)
+        onEvent: (kind, body) => {
+          if (kind === 'tool_call') {
+            this.#setPresence(job.employeeId, `巡检中 · ${String(body ?? '').slice(0, 48)}`, job.projectId)
           }
         },
       })
@@ -2483,7 +1972,7 @@ export class Supervisor {
         if (ho.autoRevise && ho.proposalId) {
           try {
             this.#store.triggerAutoRevisionFromAlignment(ho.projectId, ho.proposalId, answer)
-          } catch { /* non-fatal if proposal already decided */ }
+          } catch (err) { warnNonFatal('runtime:handoff-auto-revise', err) }
         }
         return
       }
@@ -2526,7 +2015,7 @@ export class Supervisor {
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
-      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch { /* non-fatal */ }
+      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch (err) { warnNonFatal('runtime:mcp-connect', err) }
     }
     try {
       const prompt = [
@@ -2701,7 +2190,7 @@ export class Supervisor {
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
-      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch { /* non-fatal */ }
+      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch (err) { warnNonFatal('runtime:mcp-connect', err) }
     }
     try {
       const prompt = [
@@ -2797,7 +2286,7 @@ export class Supervisor {
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
-      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch { /* non-fatal */ }
+      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch (err) { warnNonFatal('runtime:mcp-connect', err) }
     }
     try {
       const prompt = [
@@ -2943,7 +2432,7 @@ export class Supervisor {
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
-      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch { /* non-fatal */ }
+      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch (err) { warnNonFatal('runtime:mcp-connect', err) }
     }
     try {
       const capText = ac.v1Capabilities.length
@@ -3244,7 +2733,7 @@ export class Supervisor {
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
-      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch { /* non-fatal */ }
+      try { await mcpPool.connectAll(mcpConfigs, this.#directory) } catch (err) { warnNonFatal('runtime:mcp-connect', err) }
     }
     try {
       const specDetail = rt.specialists.map(s =>
@@ -3372,7 +2861,7 @@ export class Supervisor {
               summary,
               findings: findings.map(f => ({ severity: f.severity, title: `[${f.dimension}] ${f.title}`, detail: `${f.specialist}：${f.detail}` })),
             })
-          } catch { /* non-fatal */ }
+          } catch (err) { warnNonFatal('runtime:record-prd-review', err) }
         }
 
         // Beat 2: Maya Product Scope & Business Decision Response
@@ -3412,7 +2901,7 @@ export class Supervisor {
               checkStatus: 'passed',
               checkDetail: `已完成 4 维产品专家评审（${highCnt} 高危）与 ${rt.prodMemberName} V1 范围拍板`,
             })
-          } catch { /* non-fatal */ }
+          } catch (err) { warnNonFatal('runtime:save-product-review-artifact', err) }
         }
 
         this.#store.finishRedTeamSession(rt.id, {
@@ -3442,7 +2931,7 @@ export class Supervisor {
             summary,
             findings: findings.map(f => ({ severity: f.severity, title: `[${f.dimension}] ${f.title}`, detail: `${f.specialist}：${f.detail}` })),
           })
-        } catch { /* non-fatal */ }
+        } catch (err) { warnNonFatal('runtime:record-arch-review', err) }
       }
 
       // Beat 2: Ethan Landing-Grade Technical Architecture Finalization (8-Chapter SDD + Scale-Aware ADR)
@@ -3532,7 +3021,7 @@ export class Supervisor {
             checkStatus: 'passed',
             checkDetail: `已完成 ${rt.specialists.length} 位架构专家红队会审（${highCnt} 高危）与 8 章节正式架构定稿（SDD+DDL+时序图+ADR）`,
           })
-        } catch { /* non-fatal */ }
+        } catch (err) { warnNonFatal('runtime:save-adr-artifact', err) }
       }
 
       // Beat 3: Automatically generate High-Density Interactive 5-Layer Commercial Architecture Panorama (02-architecture.html)
@@ -3598,7 +3087,7 @@ export class Supervisor {
           }
           this.#emit({ type: 'prototype_created', projectId: rt.projectId, employeeId: rt.engEmployeeId, prototypeId: savedPano.id })
         }
-      } catch { /* keep 02-adr even if beat 3 fails */ }
+      } catch (err) { warnNonFatal('runtime:arch-panorama-beat3', err) }
 
       this.#store.finishRedTeamSession(rt.id, {
         ok: true,
@@ -3943,7 +3432,7 @@ export class Supervisor {
               this.#store.saveEmployeeMemory(job.employeeId, { ...mem, sourceProjectId: job.projectId })
               savedTitles.push(mem.title)
             }
-          } catch { /* ignore individual memory failure */ }
+          } catch (err) { warnNonFatal('runtime:save-chat-memory', err) }
         }
         if (savedOwnerTitles.length) {
           finalText = `${finalText}\n\n👑 已写入老板全局偏好（全员同步生效）：${savedOwnerTitles.map(t => `「${t}」`).join('、')}`

@@ -1197,6 +1197,7 @@ export type VerticalStoryPlanResult = {
   waveNumber: number
   deepMode: boolean
   estimatedStepsBudget: number
+  estimatedTokensBudget: { low: number; high: number }
   storyComplexityReport: StoryComplexityItem[]
   qaSummary: string
   designManifest: PrototypeManifest
@@ -1607,8 +1608,9 @@ export function planVerticalStorySlices(
     const complexityScore = dNodes.length * 22 + sFeats.length * 14 + highRiskCount * 10 + Math.min(24, deepSignalHits * 6)
     const minHeavy = opts.minSubSlicesPerHeavyPortal ?? 1
 
-    // Preserve 1-slice lightweight behavior for simple 1-node / <=2-feature stories unless deepSubSlicing or heavy blueprint is requested
+    // Preserve 1-slice lean behavior for standard/legacy projects unless deepSubSlicing, heavy blueprint, or enterprise domain density (>=3 domain nodes or >=5 features) triggers modular splitting
     let subSliceCount: 1 | 2 | 3 = 1
+    const hasDeepBlueprint = minHeavy >= 2 || Boolean(opts.referenceBlueprintSummary)
     if (opts.deepSubSlicing !== false) {
       if (
         opts.minSubSlicesPerHeavyPortal === 3 && (dNodes.length >= 2 || sFeats.length >= 2 || opts.deepSubSlicing === true)
@@ -1618,10 +1620,8 @@ export function planVerticalStorySlices(
         subSliceCount = 3
       } else if (
         opts.deepSubSlicing === true ||
-        minHeavy >= 2 ||
-        dNodes.length >= 2 ||
-        sFeats.length >= 3 ||
-        (isIncrementalWave && (dNodes.length >= 1 || sFeats.length >= 2))
+        hasDeepBlueprint ||
+        (isIncrementalWave && sFeats.length >= 2)
       ) {
         subSliceCount = 2
       }
@@ -2050,6 +2050,10 @@ export function planVerticalStorySlices(
     (deepMode ? 16 : 12) +
     (allSliceTestFiles.length > 4 || deepMode ? Math.min(28, Math.max(18, allSliceTestFiles.length * 3 + 4)) : 16) +
     buildMilestones.length * 30
+  const estimatedTokensBudget = {
+    low: Math.round((estimatedStepsBudget * 5500) / 10000) * 10000,
+    high: Math.round((estimatedStepsBudget * 11500) / 10000) * 10000,
+  }
 
   return {
     mode: 'vertical_story',
@@ -2057,6 +2061,7 @@ export function planVerticalStorySlices(
     waveNumber,
     deepMode,
     estimatedStepsBudget,
+    estimatedTokensBudget,
     storyComplexityReport,
     qaSummary: `双轨对抗性 QA 锁卷（${m2.id} 预埋 ${allSliceTestFiles.length} 套只读测试${lockedPriorTests.length ? ` + 继承锁定 ${lockedPriorTests.length} 套前序波次测试` : ''}）+ 复杂度自适应子切片交付 + 终局 Chrome CDP 审美/多端冒烟双签终审`,
     designManifest: manifest,

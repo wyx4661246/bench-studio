@@ -137,7 +137,7 @@ test('v0.27 Stage 0 addBriefSource + AI runProductResearch auto-authorize source
     assert.ok(claimedPlan.prompt.includes('Intercom Fin'), 'Maya plan prompt should auto-attach 00-research.md')
 
     // 5. Verify deleteSource works cleanly
-    const del = store.dispatch('proj-v27', 'deleteSource', 'del-1', { id: brief.id }) as { deleted: boolean }
+    const del = store.dispatch('proj-v27', 'deleteSource', 'del-1', { id: brief.id }) as unknown as { deleted: boolean }
     assert.equal(del.deleted, true)
     assert.equal(store.board('proj-v27').sources.length, 1)
   } finally {

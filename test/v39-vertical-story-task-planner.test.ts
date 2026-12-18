@@ -153,6 +153,7 @@ test('v0.39 vertical story task planner (DSH / Spec-Kit / Superpowers benchmark)
         { id: 'F-02', title: '三栏坐席台', acceptance: '支持交接包与 Copilot' },
       ],
     })
+    assert.ok(issued.issueId)
     store.saveStageArtifact('proj-v39', issued.issueId, {
       stageId: '01-prd',
       title: 'PRD',
@@ -162,6 +163,7 @@ test('v0.39 vertical story task planner (DSH / Spec-Kit / Superpowers benchmark)
       checkStatus: 'passed',
       checkDetail: 'ok',
     })
+    assert.ok(issued.issueId)
     store.saveStageArtifact('proj-v39', issued.issueId, {
       stageId: '01-interaction-spec',
       title: '交互规格书',
@@ -194,7 +196,7 @@ test('v0.39 vertical story task planner (DSH / Spec-Kit / Superpowers benchmark)
     // Launch without specifying sliceMode -> defaults to 'vertical_story'!
     const launched = store.dispatch('proj-v39', 'launchBuildPipeline', 'cmd-launch-v39', {
       gateMode: 'fast',
-    }) as { sliceMode: string; createdTasks: string[] }
+    }) as unknown as { sliceMode: string; createdTasks: string[] }
     assert.equal(launched.sliceMode, 'vertical_story')
     assert.equal(launched.createdTasks.length, 6, 'M1 + M2 + S1 + S2 + S3 + S4')
 

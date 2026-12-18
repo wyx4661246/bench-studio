@@ -234,6 +234,44 @@ test('v0.43 Adaptive Sub-Slicing + 4D Deep Design Gate + Adversarial QA Depth Ga
   assert.equal(adversarialQa.ok, true, adversarialQa.summary)
   assert.equal(adversarialQa.matchedDimensions.length, 4)
   assert.ok(plan.estimatedStepsBudget >= 100)
+  assert.ok(plan.estimatedTokensBudget.low > 0 && plan.estimatedTokensBudget.high > plan.estimatedTokensBudget.low)
+
+  // Lean standard-project guard (v0.45): moderate 2-node/3-feature flow without deep blueprint stays 1 slice unless opted in
+  const moderateFlow: ArchFlowSpec = {
+    nodes: [
+      { id: 'L1-A', lane: 'L1', title: '客户订单中心', capabilities: ['C1'] },
+      { id: 'L3-A', lane: 'L3', title: '订单查询服务', kind: 'primary' },
+      { id: 'L3-B', lane: 'L3', title: '通知服务', kind: 'primary' },
+    ],
+    edges: [
+      { from: 'L1-A', to: 'L3-A', kind: 'sync' },
+      { from: 'L1-A', to: 'L3-B', kind: 'sync' },
+    ],
+  }
+  const leanPlan = planVerticalStorySlices(
+    moderateFlow,
+    [{ code: 'C1', title: '订单列表', tier: 'v1_must', risk_level: 'L1' }],
+    [
+      { id: 'F-01', title: '订单列表', acceptance: '查看订单' },
+      { id: 'F-02', title: '订单详情', acceptance: '查看详情' },
+      { id: 'F-03', title: '消息提醒', acceptance: '发送提醒' },
+    ],
+    { repoId: 'app', isZeroDep: true },
+  )
+  assert.ok(leanPlan)
+  assert.equal(leanPlan.storyComplexityReport[0].subSliceCount, 1, 'Standard moderate project must NOT silently sub-slice without opt-in or deep blueprint')
+  const optedInPlan = planVerticalStorySlices(
+    moderateFlow,
+    [{ code: 'C1', title: '订单列表', tier: 'v1_must', risk_level: 'L1' }],
+    [
+      { id: 'F-01', title: '订单列表', acceptance: '查看订单' },
+      { id: 'F-02', title: '订单详情', acceptance: '查看详情' },
+      { id: 'F-03', title: '消息提醒', acceptance: '发送提醒' },
+    ],
+    { repoId: 'app', isZeroDep: true, deepSubSlicing: true },
+  )
+  assert.ok(optedInPlan)
+  assert.ok(optedInPlan.storyComplexityReport[0].subSliceCount >= 2, 'Explicit deepSubSlicing: true activates modular sub-slicing')
 })
 
 test('v0.43 Reference Repo Teardown + Multi-Wave Evolution (Wave 1 Release -> Wave 2 Brownfield Test-Locking)', () => {
@@ -356,7 +394,7 @@ test('v0.43 Reference Repo Teardown + Multi-Wave Evolution (Wave 1 Release -> Wa
 
       // Simulate Wave 1 already released on pipeline
       store.dispatch('proj-v43', 'analyzeReferenceRepo', 'bp-v43', { repoPath: refDir, repoLabel: 'RefEnterpriseStack' })
-      const waves0 = store.dispatch('proj-v43', 'planProjectWaves', 'pw-v43', {}) as { waves: { waveNumber: number; status: string }[] }
+      const waves0 = store.dispatch('proj-v43', 'planProjectWaves', 'pw-v43', {}) as unknown as { waves: { waveNumber: number; status: string }[] }
       assert.equal(waves0.waves.length, 3)
 
       // Mark Wave 1 released via pipeline stage reconciliation
@@ -372,7 +410,7 @@ test('v0.43 Reference Repo Teardown + Multi-Wave Evolution (Wave 1 Release -> Wa
       assert.equal(bdReleased.referenceBlueprint?.repoName, 'RefEnterpriseStack')
 
       // Launch Wave 2!
-      const w2 = store.dispatch('proj-v43', 'launchNextWave', 'launch-w2', {}) as {
+      const w2 = store.dispatch('proj-v43', 'launchNextWave', 'launch-w2', {}) as unknown as {
         waveNumber: number
         lockedPriorTestFiles: string[]
         addedFeatures: string[]
@@ -427,7 +465,7 @@ test('v0.43 Reference Repo Teardown + Multi-Wave Evolution (Wave 1 Release -> Wa
         .db.prepare(`INSERT INTO project_capabilities(id, project_id, code, title, portal, dimension, risk_level, ui_mode, tier, description, source, updated_at)
           VALUES ('cap-csv-v2', 'proj-csv-tool', 'CAP-V2-01', '批量 CSV 导出与差异自动标红', 'workbench', 'core', 'L1', 'page', 'v2', '支持百万行差异明细按规则导出', 'manual', CURRENT_TIMESTAMP)`)
         .run()
-      const toolWaves = store.dispatch('proj-csv-tool', 'planProjectWaves', 'pw-tool', {}) as {
+      const toolWaves = store.dispatch('proj-csv-tool', 'planProjectWaves', 'pw-tool', {}) as unknown as {
         waves: { waveNumber: number; features: { title: string; acceptance: string }[] }[]
       }
       assert.equal(toolWaves.waves.length, 2, 'Simple tool project with only v2 scope produces 2 focused waves')
@@ -435,6 +473,24 @@ test('v0.43 Reference Repo Teardown + Multi-Wave Evolution (Wave 1 Release -> Wa
       assert.match(w2Titles, /批量 CSV 导出与差异自动标红/)
       assert.doesNotMatch(w2Titles, /Loop-Breaker|连续未决/)
       assert.ok(issuedTool.issueId)
+
+      // 4. recoverRoleTaskPool reconciles orphaned running pool items on startup
+      store.insertPoolTask({
+        id: 'stale-pool-1',
+        projectId: 'proj-csv-tool',
+        roleId: 'engineering',
+        assigneeName: 'Ethan',
+        priority: 2,
+        lane: 'heavy_work',
+        kind: 'work_run',
+        title: '残留运行任务',
+        state: 'running',
+      })
+      assert.equal(store.roleTaskPoolSummary('proj-csv-tool').runningCount, 1)
+      store.recoverRoleTaskPool()
+      const afterRecover = store.roleTaskPoolSummary('proj-csv-tool')
+      assert.equal(afterRecover.runningCount, 0, 'recoverRoleTaskPool must clear orphaned running items on restart')
+      assert.equal(afterRecover.items.find(i => i.id === 'stale-pool-1')?.state, 'failed')
     } finally {
       store.close()
     }

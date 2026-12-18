@@ -8,6 +8,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
     "start": "node src/server.ts",
     "desktop": "electron .",
     "package": "electron-forge make"
@@ -17,6 +18,8 @@
   "devDependencies": {
     "@electron-forge/cli": "7.11.1",
     "@electron-forge/maker-zip": "7.11.1",
-    "electron": "39.8.4"
+    "@types/node": "^26.6.12",
+    "electron": "39.8.4",
+    "typescript": "^7.1.2"
   }
 }

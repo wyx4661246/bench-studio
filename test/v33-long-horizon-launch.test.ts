@@ -56,7 +56,7 @@ test('v0.33 launchBuildPipeline bridges approved Step 2/3 plan into M1(design)->
     // Now launch long-horizon build pipeline after Step 3 architecture design
     const res = store.dispatch('proj-lh', 'launchBuildPipeline', 'cmd-launch-lh', {
       gateMode: 'fast',
-    }) as { createdTasks: string[]; scheduledRuns: string[]; stage: string }
+    }) as unknown as { createdTasks: string[]; scheduledRuns: string[]; stage: string }
 
     assert.equal(res.stage, 'building')
     assert.equal(res.createdTasks.length, 3)
@@ -68,11 +68,11 @@ test('v0.33 launchBuildPipeline bridges approved Step 2/3 plan into M1(design)->
     assert.ok(bd1.commands.some(c => c.id === 'verify' && Number(c.version) === 2), 'Upgraded verify v2 runner registered')
 
     // Simulate failed first run and verify restart=true fences old run via generation+1 without FK violation
-    store.db.prepare("UPDATE work_runs SET status='failed', detail='mock fail'").run()
+    ;(store as unknown as { db: { prepare: (sql: string) => { run: () => void } } }).db.prepare("UPDATE work_runs SET status='failed', detail='mock fail'").run()
     const restarted = store.dispatch('proj-lh', 'launchBuildPipeline', 'cmd-restart-lh', {
       gateMode: 'fast',
       restart: true,
-    }) as { scheduledRuns: string[] }
+    }) as unknown as { scheduledRuns: string[] }
     assert.equal(restarted.scheduledRuns.length, 1, 'Restart cleanly queues new M1 generation')
   } finally {
     store.close()

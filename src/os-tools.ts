@@ -1,3 +1,4 @@
+import { warnNonFatal } from './safe-utils.ts'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { lookup } from 'node:dns/promises'
 import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
@@ -411,7 +412,7 @@ export async function safeWebSearch(rawQuery: string, maxResults = 6): Promise<W
       const parsed = parseDuckDuckGoHtml(await ddg.text(), limit)
       if (parsed.length) return { provider: 'duckduckgo', query, results: parsed }
     }
-  } catch { /* fall through to Bing RSS */ }
+  } catch (err) { warnNonFatal('os-tools:web-search-ddg', err) }
 
   // Zero-config free fallback 2: Bing RSS
   try {
@@ -423,7 +424,7 @@ export async function safeWebSearch(rawQuery: string, maxResults = 6): Promise<W
       const parsed = parseBingRss(await bing.text(), limit)
       if (parsed.length) return { provider: 'bing-rss', query, results: parsed }
     }
-  } catch { /* ignore */ }
+  } catch (err) { warnNonFatal('os-tools:web-search-bing', err) }
 
   return { provider: 'fallback-empty', query, results: [] }
 }

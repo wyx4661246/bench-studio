@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { DESIGN_PRESETS } from './design-presets.ts'
+import { safeJsonParse, warnNonFatal } from './safe-utils.ts'
 import { ProjectStore } from './project-store.ts'
 import { choice, id, ids, integer, object, text } from './contracts.ts'
 import type { Input } from './contracts.ts'
@@ -287,6 +288,25 @@ export class CompanyStore extends ProjectStore {
       this.db.prepare('UPDATE role_task_pool SET state=?, updated_at=CURRENT_TIMESTAMP WHERE ref_id=? AND state NOT IN (\'superseded\',\'cancelled\')')
         .run(state, refId)
     }
+  }
+
+  recoverRoleTaskPool() {
+    this.db.exec(`UPDATE role_task_pool
+      SET state = CASE
+        WHEN ref_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM work_runs wr WHERE wr.id = role_task_pool.ref_id AND wr.status IN ('accepted','ready')
+        ) THEN 'done'
+        ELSE 'failed'
+      END,
+      result_summary = CASE
+        WHEN COALESCE(result_summary, '') != '' THEN result_summary
+        WHEN ref_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM work_runs wr WHERE wr.id = role_task_pool.ref_id AND wr.status IN ('accepted','ready')
+        ) THEN '关联执行已完成（重启自动对账）'
+        ELSE '服务重启时已终止或对账结束'
+      END,
+      updated_at = CURRENT_TIMESTAMP
+      WHERE state = 'running'`)
   }
 
   listRoleTaskPool(projectId?: string | null, limit = 36) {
@@ -645,8 +665,7 @@ export class CompanyStore extends ProjectStore {
       const reviews = this.db.prepare('SELECT reviewer_name, reviewer_role, verdict, summary, findings FROM stage_reviews WHERE project_id=? ORDER BY created_at DESC LIMIT 6').all(p.projectId)
       let highFindings = 0
       const reviewBriefs = reviews.map(r => {
-        let fList: { severity?: string; title?: string }[] = []
-        try { fList = JSON.parse(String(r.findings || '[]')) } catch { /* ignore */ }
+        const fList = safeJsonParse<{ severity?: string; title?: string }[]>(r.findings, [], 'company-store:review-findings')
         const highs = fList.filter(f => f?.severity === 'high')
         highFindings += highs.length
         return {
@@ -895,11 +914,8 @@ export class CompanyStore extends ProjectStore {
     const rawLevel = String(row.autonomy_level ?? 'partner')
     const autonomyLevel = (rawLevel === 'intern' || rawLevel === 'principal' ? rawLevel : 'partner') as 'intern' | 'partner' | 'principal'
     const webAccess = Number(row.web_access ?? 1) === 1
-    let allowedMcpIds: string[] = ['*']
-    try {
-      const parsed = JSON.parse(String(row.allowed_mcp_ids ?? '["*"]'))
-      if (Array.isArray(parsed)) allowedMcpIds = parsed.map(x => String(x)).filter(Boolean)
-    } catch { /* fallback to wildcard */ }
+    const parsedMcp = safeJsonParse<unknown>(row.allowed_mcp_ids, ['*'], 'company-store:allowed-mcp-ids')
+    const allowedMcpIds: string[] = Array.isArray(parsedMcp) ? parsedMcp.map(x => String(x)).filter(Boolean) : ['*']
     return { autonomyLevel, webAccess, allowedMcpIds }
   }
 
@@ -1038,7 +1054,7 @@ export class CompanyStore extends ProjectStore {
         try {
           const list = JSON.parse(String(rv.findings || '[]'))
           if (Array.isArray(list)) highFindingsCount += list.filter(f => f?.severity === 'high').length
-        } catch { /* ignore */ }
+        } catch (err) { warnNonFatal('company-store:parse-proactive-actions', err) }
       }
       const memoriesCount = Number(this.db.prepare('SELECT count(*) AS n FROM employee_memories WHERE employee_id=?').get(empId)?.n ?? 0)
       stats[empId] = {
@@ -1447,13 +1463,19 @@ export class CompanyStore extends ProjectStore {
       FROM company_roles r LEFT JOIN company_connections c ON c.role_id=r.id AND c.adapter=r.adapter
       LEFT JOIN role_model_bindings rb ON rb.role_id=r.id
       LEFT JOIN model_connections mc ON mc.id=rb.connection_id
-      WHERE r.version=(SELECT max(version) FROM company_roles WHERE id=r.id) ORDER BY r.rowid`).all()
+      WHERE r.version=(SELECT max(version) FROM company_roles WHERE id=r.id) ORDER BY r.rowid`).all() as Record<string, unknown>[]
     const roles = rawRoles.map(r => {
       const modelId = String(r.bound_model ?? r.model ?? '')
       const conn = connections.find(c => c.id === r.model_connection_id)
       const catEntry = conn?.catalog.find(m => m.id === modelId) ?? (modelId ? classifyModel(modelId) : null)
       return {
         ...r,
+        id: String(r.id),
+        title: String(r.title ?? ''),
+        version: Number(r.version ?? 1),
+        adapter: String(r.adapter ?? 'opencode'),
+        model: String(r.model ?? ''),
+        skills: String(r.skills ?? '[]'),
         bound_tier: catEntry?.tier ?? null,
         bound_tier_label: catEntry?.tierLabel ?? null,
       }

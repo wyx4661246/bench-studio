@@ -1,6 +1,7 @@
 import { dsIcon } from './ui-kit.js'
+import { esc, renderChatMarkdown, renderInlineMarkdown } from './markdown.js'
 
-const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+const formatChatInline = raw => renderInlineMarkdown(raw, { mode: 'chat' })
 const first = name => {
   const s = String(name || 'C').trim()
   if (/^[A-Za-z0-9]/.test(s)) return s[0].toUpperCase()
@@ -25,124 +26,6 @@ function tabButton(id, label, active) {
 
 function card(mark, title, sub, attributes) {
   return `<button type="button" class="sm-card" ${attributes}><span class="sm-filemark">${esc(mark)}</span><span class="sm-recordtext"><b>${esc(title)}</b><small>${esc(sub)}</small></span><span class="sm-arrow" aria-hidden="true">›</span></button>`
-}
-
-function formatChatInline(raw) {
-  let s = esc(raw)
-  s = s.replace(/`([^`]+)`/g, (_, inner) => {
-    const trimmed = inner.trim()
-    if (/^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/.test(trimmed)) {
-      return `<code class="md-hex"><svg class="color-swatch" width="11" height="11" viewBox="0 0 12 12" aria-hidden="true"><rect x="0.5" y="0.5" width="11" height="11" rx="3" fill="${trimmed}" stroke="#cbd5e1" stroke-width="1"/></svg>${trimmed}</code>`
-    }
-    return `<code>${inner}</code>`
-  })
-  s = s.replace(/(^|[\s（(：:,，;；])(#[0-9a-fA-F]{6})(?=$|[\s）)，,。；;：:])/g, (_, pre, hex) =>
-    `${pre}<code class="md-hex"><svg class="color-swatch" width="11" height="11" viewBox="0 0 12 12" aria-hidden="true"><rect x="0.5" y="0.5" width="11" height="11" rx="3" fill="${hex}" stroke="#cbd5e1" stroke-width="1"/></svg>${hex}</code>`
-  )
-  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-  s = s.replace(/([@＠][^\s@＠，。！？：:；;、（）()]{1,12})/g, '<span class="chat-mention">$1</span>')
-  return s
-}
-
-function renderChatMarkdown(raw) {
-  const lines = String(raw ?? '').replace(/\r\n/g, '\n').split('\n')
-  const html = []
-  let i = 0
-  const isTableSep = line => /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(line.trim())
-  const splitRow = line => line.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, '|'))
-
-  while (i < lines.length) {
-    const line = lines[i]
-    const trimmed = line.trim()
-    if (!trimmed) { i++; continue }
-    if (trimmed.startsWith('```')) {
-      const buf = []
-      i++
-      while (i < lines.length && !lines[i].trim().startsWith('```')) { buf.push(lines[i]); i++ }
-      if (i < lines.length) i++
-      html.push(`<pre class="chat-code"><code>${esc(buf.join('\n'))}</code></pre>`)
-      continue
-    }
-    if (/^👑\s*已写入老板全局偏好/.test(trimmed)) {
-      html.push(`<div class="chat-owner-badge">${formatChatInline(trimmed)}</div>`)
-      i++
-      continue
-    }
-    if (/^🧠\s*已写入个人跨项目记忆/.test(trimmed)) {
-      html.push(`<div class="chat-mem-badge">${formatChatInline(trimmed)}</div>`)
-      i++
-      continue
-    }
-    if (/^↪\s*已转交/.test(trimmed)) {
-      html.push(`<div class="chat-handoff-badge">${formatChatInline(trimmed)}</div>`)
-      i++
-      continue
-    }
-    if (/^🛡️\s*\*\*信任等级拦截/.test(trimmed)) {
-      html.push(`<div class="chat-guard-badge">${formatChatInline(trimmed)}</div>`)
-      i++
-      continue
-    }
-    if (/^-{3,}$/.test(trimmed)) {
-      html.push('<hr class="chat-hr">')
-      i++
-      continue
-    }
-    const h = trimmed.match(/^(#{1,4})\s+(.+)$/)
-    if (h) {
-      const lvl = Math.min(4, Math.max(3, h[1].length + 1))
-      html.push(`<h${lvl} class="chat-h">${formatChatInline(h[2].trim())}</h${lvl}>`)
-      i++
-      continue
-    }
-    if (trimmed.startsWith('>')) {
-      const bq = []
-      while (i < lines.length && lines[i].trim().startsWith('>')) {
-        bq.push(lines[i].trim().replace(/^>\s?/, ''))
-        i++
-      }
-      html.push(`<blockquote class="chat-bq">${bq.map(formatChatInline).join('<br>')}</blockquote>`)
-      continue
-    }
-    if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
-      const headers = splitRow(line)
-      i += 2
-      const rows = []
-      while (i < lines.length && lines[i].trim().includes('|') && !lines[i].trim().startsWith('#')) {
-        rows.push(splitRow(lines[i]))
-        i++
-      }
-      html.push(`<div class="chat-table-wrap"><table class="chat-table"><thead><tr>${headers.map(c => `<th>${formatChatInline(c)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${headers.map((_, idx) => `<td>${formatChatInline(r[idx] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`)
-      continue
-    }
-    if (/^[-*]\s+/.test(trimmed)) {
-      const items = []
-      while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
-        items.push(`<li>${formatChatInline(lines[i].trim().replace(/^[-*]\s+/, ''))}</li>`)
-        i++
-      }
-      html.push(`<ul class="chat-list">${items.join('')}</ul>`)
-      continue
-    }
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items = []
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(`<li>${formatChatInline(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`)
-        i++
-      }
-      html.push(`<ol class="chat-list">${items.join('')}</ol>`)
-      continue
-    }
-    const para = []
-    while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s+|```|>|[-*]\s+|\d+\.\s+|-{3,}$|👑\s*已写入老板全局偏好|🧠\s*已写入个人跨项目记忆|↪\s*已转交)/.test(lines[i].trim())) {
-      if (lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) break
-      para.push(lines[i].trim())
-      i++
-    }
-    html.push(`<p>${para.map(formatChatInline).join('<br>')}</p>`)
-  }
-  return html.join('')
 }
 
 function bubble(name, role, time, body, attached = '', own = false, tint = '') {

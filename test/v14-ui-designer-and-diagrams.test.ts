@@ -86,12 +86,18 @@ test('v0.14 UI Designer employee can be hired, assigned, queried for ui_design, 
     const asked = store.dispatch(projId, 'ask', 'cmd-ask', { kind: 'ui_design', memberId: reviewer.memberId, issueId: issued.issueId }) as { id: string }
     assert.ok(asked.id, 'ui_design analysis run should be queued cleanly')
 
-    // Verify UI app.js has zero inline style attributes and contains SVG visual diagram renderers
+    // Verify modular UI scripts have zero inline style attributes and contain SVG visual diagram renderers + shared Markdown swatches
     const appJs = readFileSync(new URL('../src/ui/app.js', import.meta.url), 'utf8')
+    const diagramsJs = readFileSync(new URL('../src/ui/diagrams.js', import.meta.url), 'utf8')
+    const markdownJs = readFileSync(new URL('../src/ui/markdown.js', import.meta.url), 'utf8')
+    const buildViewJs = readFileSync(new URL('../src/ui/build-view.js', import.meta.url), 'utf8')
     assert.equal(appJs.includes('style="'), false, 'src/ui/app.js must contain zero inline styles for strict CSP')
-    assert.ok(appJs.includes('function renderPageFlowSvg('), 'renderPageFlowSvg should exist')
-    assert.ok(appJs.includes('function renderBusinessFlowSvg('), 'renderBusinessFlowSvg should exist')
-    assert.ok(appJs.includes('class="color-swatch"'), 'inline SVG color swatch should exist')
+    assert.equal(diagramsJs.includes('style="'), false, 'src/ui/diagrams.js must contain zero inline styles for strict CSP')
+    assert.equal(markdownJs.includes('style="'), false, 'src/ui/markdown.js must contain zero inline styles for strict CSP')
+    assert.equal(buildViewJs.includes('style="'), false, 'src/ui/build-view.js must contain zero inline styles for strict CSP')
+    assert.ok(diagramsJs.includes('function renderPageFlowSvg('), 'renderPageFlowSvg should exist in diagrams.js')
+    assert.ok(diagramsJs.includes('function renderBusinessFlowSvg('), 'renderBusinessFlowSvg should exist in diagrams.js')
+    assert.ok(markdownJs.includes('class="color-swatch"'), 'inline SVG color swatch should exist in shared markdown.js')
     // Verify extractJsonObject handles Chinese preamble + fenced JSON + trailing commas safely
     const parsed = extractJsonObject('基于联网调研交付如下：\n\n```json\n{"description":"ok","note":"keep, } inside string","items":[1,2,],}\n```\n')
     assert.equal(parsed.description, 'ok')

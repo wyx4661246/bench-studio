@@ -15,6 +15,7 @@ import { detectHostOSInfo } from './os-tools.ts'
 import { probeMCPServer } from './mcp-client.ts'
 import type { MCPToolInfo } from './mcp-client.ts'
 import { absolutePath, choice, id, integer, list, object, text } from './contracts.ts'
+import { warnNonFatal } from './safe-utils.ts'
 
 const ui = new URL('./ui/',import.meta.url)
 const assets = {
@@ -22,6 +23,9 @@ const assets = {
   '/ui-kit.css':['ui-kit.css','text/css; charset=utf-8'],
   '/ui-kit.js':['ui-kit.js','text/javascript; charset=utf-8'],
   '/style.css':['style.css','text/css; charset=utf-8'],
+  '/markdown.js':['markdown.js','text/javascript; charset=utf-8'],
+  '/diagrams.js':['diagrams.js','text/javascript; charset=utf-8'],
+  '/build-view.js':['build-view.js','text/javascript; charset=utf-8'],
   '/company.js':['company.js','text/javascript; charset=utf-8'],
   '/messenger.js':['messenger.js','text/javascript; charset=utf-8'],
   '/app.js':['app.js','text/javascript; charset=utf-8'],
@@ -204,7 +208,7 @@ export async function startApp(root: string, port = 0) {
             if (args.liveTest === true || args.fetchCatalog === true) {
               try {
                 catalog = await fetchModelCatalog({ protocol, baseUrl: probe.baseUrl, credentialEnv })
-              } catch { /* non-fatal: gateway may not expose /models */ }
+              } catch (err) { warnNonFatal('server:fetch-model-catalog', err) }
             }
             return json(response,200,store.companyCommand(action,commandId,{...args,baseUrl:probe.baseUrl,probe,...(catalog ? { catalog } : {})}))
           }

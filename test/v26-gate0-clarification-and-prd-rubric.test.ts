@@ -190,7 +190,7 @@ test('v0.26 Gate 0 preClarify loop generates 6 multi-dim questions -> user submi
       answers: { 'Q-BIZ': 'usage', 'Q-SCALE': 'enterprise', 'Q-DEPLOY': 'hybrid' },
       customNotes: '必须打通现有订单 ERP 接口',
       startPlan: true,
-    }) as { state: string; syncedScale: string; syncedDeploy: string; confirmedFacts: string[]; nextRun: { id: string } }
+    }) as unknown as { state: string; syncedScale: string; syncedDeploy: string; confirmedFacts: string[]; nextRun: { id: string } }
 
     assert.equal(submitted.state, 'confirmed')
     assert.equal(submitted.syncedScale, 'enterprise')

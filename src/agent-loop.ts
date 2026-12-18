@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import type { Dirent } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { relativePath } from './contracts.ts'
 import type { Command } from './contracts.ts'
+import { warnNonFatal } from './safe-utils.ts'
 import {
   detectHostOSInfo,
   findFilesGlob,
@@ -361,7 +363,7 @@ export async function probeModelConnection(connection: {
     try {
       const cat = await fetchModelCatalog({ protocol: connection.protocol, baseUrl, credentialEnv: connection.credentialEnv })
       result.catalogCount = cat.length
-    } catch { /* catalog optional */ }
+    } catch (err) { warnNonFatal('agent-loop:catalog-optional', err) }
   } catch (error) {
     result.reachable = false
     result.error = error instanceof Error ? error.message : String(error)
@@ -694,7 +696,7 @@ function walkFiles(dir: string, root: string, prefix: string, out: string[], lim
       return
     }
   } catch { return }
-  let entries: ReturnType<typeof readdirSync>
+  let entries: Dirent[]
   try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
   for (const entry of entries) {
     if (out.length >= limit) break
@@ -1108,11 +1110,17 @@ async function parseOpenAISSE(
   }
 }
 
+type AgentToolSpec = {
+  readonly name: string
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+}
+
 async function callOpenAICompatible(
   connection: NativeConnection,
   systemPrompt: string,
   messages: Record<string, unknown>[],
-  tools: typeof TOOL_SPECS[number][],
+  tools: readonly AgentToolSpec[],
   signal?: AbortSignal,
   onDelta?: (delta: StreamDelta) => void,
   step = 1,
@@ -1230,7 +1238,7 @@ async function callAnthropic(
   connection: NativeConnection,
   systemPrompt: string,
   messages: Record<string, unknown>[],
-  tools: typeof TOOL_SPECS[number][],
+  tools: readonly AgentToolSpec[],
   signal?: AbortSignal,
   onDelta?: (delta: StreamDelta) => void,
   step = 1,
@@ -1294,7 +1302,7 @@ async function callProvider(
   connection: NativeConnection,
   systemPrompt: string,
   messages: Record<string, unknown>[],
-  tools: typeof TOOL_SPECS[number][],
+  tools: readonly AgentToolSpec[],
   signal?: AbortSignal,
   onDelta?: (delta: StreamDelta) => void,
   step = 1,

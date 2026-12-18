@@ -110,12 +110,14 @@ test('v0.15 Person Agent persona, cross-project personal memory, track-record st
     assert.equal(claimed.driver.name, '苏禾', '@苏禾 must route group chat reply directly to 苏禾')
     assert.ok(claimed.prompt.includes('暗色对比度红线'), 'DM/chat reply prompt must include personal memory')
 
-    // Verify chat bubble Markdown table + memory badge + zero inline styles
+    // Verify chat bubble Markdown table + memory badge + zero inline styles across messenger.js and unified markdown.js
     const messengerJs = readFileSync(new URL('../src/ui/messenger.js', import.meta.url), 'utf8')
-    assert.ok(messengerJs.includes('function renderChatMarkdown('), 'renderChatMarkdown should exist')
-    assert.ok(messengerJs.includes('class="chat-table"'), 'chat Markdown table support should exist')
-    assert.ok(messengerJs.includes('class="chat-mem-badge"'), 'memory badge styling should exist')
+    const markdownJs = readFileSync(new URL('../src/ui/markdown.js', import.meta.url), 'utf8')
+    assert.ok(markdownJs.includes('function renderChatMarkdown('), 'renderChatMarkdown should exist in unified markdown.js')
+    assert.ok(markdownJs.includes('class="chat-table"'), 'chat Markdown table support should exist')
+    assert.ok(markdownJs.includes('class="chat-mem-badge"'), 'memory badge styling should exist')
     assert.equal(messengerJs.includes('style="'), false, 'src/ui/messenger.js must contain zero inline styles')
+    assert.equal(markdownJs.includes('style="'), false, 'src/ui/markdown.js must contain zero inline styles')
 
     store.close()
   } finally {

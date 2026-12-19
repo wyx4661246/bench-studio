@@ -148,7 +148,7 @@ export function renderBuildWorkbenchView({
               <td>
                 <b>${e(m.title)}</b>
                 ${m.hasHighRiskL2 ? '<br><span class="hero-meta-chip is-warn">L2 高危事务</span>' : ''}
-                ${(m.ownedFiles?.length) ? `<br><small><code>${e(m.ownedFiles.slice(0, 5).join(', '))}${m.ownedFiles.length > 5 ? ` +${m.ownedFiles.length - 5}` : ''}</code></small>` : ''}
+                ${(m.ownedFiles?.length) ? `<br><small class="dsh-file-links">${m.ownedFiles.slice(0, 5).map(f => `<button type="button" class="dsh-inline-file-btn" data-open-file="${e(f)}" title="在「文件」视图中打开 ${e(f)}"><code>${e(f)}</code></button>`).join(' ')}${m.ownedFiles.length > 5 ? ` +${m.ownedFiles.length - 5}` : ''}</small>` : ''}
               </td>
               <td>
                 ${m.portalId ? `<span class="hero-meta-chip is-ok">[data-portal="${e(m.portalId)}"] ${e(m.portalTitle || '')}</span><br>` : ''}
@@ -233,7 +233,7 @@ export function renderBuildWorkbenchView({
         <div class="row">${actions.join('')}</div>
       </div>
       ${attestHtml}
-      ${(!isPass && (msMeta?.ownedFiles?.length || msMeta?.cumulativeTestFiles?.length)) ? `<div class="lh-node-map">${msMeta?.ownedFiles?.length ? `<span class="hero-meta-chip">目标: ${e(msMeta.ownedFiles.slice(0, 3).join(', '))}</span>` : ''}${msMeta?.cumulativeTestFiles?.length ? `<span class="hero-meta-chip is-blue">锁定测试: ${e(msMeta.cumulativeTestFiles.map(f => f.replace('test/', '')).join(' + '))}</span>` : ''}</div>` : ''}
+      ${(!isPass && (msMeta?.ownedFiles?.length || msMeta?.cumulativeTestFiles?.length)) ? `<div class="lh-node-map">${msMeta?.ownedFiles?.length ? msMeta.ownedFiles.slice(0, 3).map(f => `<button type="button" class="hero-meta-chip dsh-chip-link" data-open-file="${e(f)}">${e(f)}</button>`).join('') : ''}${msMeta?.cumulativeTestFiles?.length ? msMeta.cumulativeTestFiles.slice(0, 2).map(f => `<button type="button" class="hero-meta-chip is-blue dsh-chip-link" data-open-file="${e(f)}">测试: ${e(f.replace('test/', ''))}</button>`).join('') : ''}</div>` : ''}
       <p class="lh-stage-desc">${e(latestRun?.detail || msMeta?.qaPolicyLabel || km.desc)}</p>
       ${t.stage_kind === 'build' && isPass ? `<div class="lh-gate-strip">
         <span class="hero-meta-chip is-ok">✓ 锚点完好</span>

@@ -12,6 +12,7 @@ import {
   renderPrdDiagramBoard,
 } from './diagrams.js'
 import {renderBuildWorkbenchView} from './build-view.js'
+import {renderWorkspaceFilesView} from './files-view.js'
 const token = document.querySelector('meta[name=harness-session]').content
 
 ;(() => {
@@ -42,7 +43,7 @@ const token = document.querySelector('meta[name=harness-session]').content
 const byId = id => document.getElementById(id)
 const dialog = byId('dialog')
 const pages = {
-  flow:'项目流程',floor:'项目办公室',ops:'运营',deliverables:'项目交付物', chat: '主聊天', board: '需求与看板', approvals: '审批待办', team: '团队与工程',
+  flow:'项目流程',floor:'项目办公室',ops:'运营',deliverables:'项目交付物', files:'文件', chat: '主聊天', board: '需求与看板', approvals: '审批待办', team: '团队与工程',
   sources: '资料库', runs: '运行和交付', meetings: '项目会议', memory: '项目记忆',
 }
 const states = {
@@ -76,6 +77,157 @@ let archShowDiff = false
 let lastArchExportCtx = null
 let buildSliceMode = 'vertical_story'
 let enforceRealLLM = true
+const filesState = {
+  projectId: '',
+  repoId: '',
+  listing: null,
+  loadingList: false,
+  loadingFile: false,
+  activeFile: null,
+  activeArtifact: null,
+  filter: 'all',
+  query: '',
+  mdMode: 'preview',
+  error: '',
+}
+let pendingChatAttachments = []
+let fileUploadTargetMode = 'chat'
+
+async function ensureProjectFilesLoaded(force = false) {
+  if (!selected) return
+  if (!force && filesState.projectId === selected && filesState.listing && !filesState.loadingList) return
+  if (filesState.projectId !== selected) {
+    filesState.projectId = selected
+    filesState.repoId = ''
+    filesState.listing = null
+    filesState.activeFile = null
+    filesState.activeArtifact = null
+    filesState.query = ''
+    filesState.filter = 'all'
+    filesState.error = ''
+  }
+  filesState.loadingList = true
+  if (page === 'files') render()
+  try {
+    const data = await api(scoped('files', filesState.repoId ? { repo: filesState.repoId } : {}))
+    if (filesState.projectId !== selected) return
+    filesState.listing = data
+    filesState.repoId = data.activeRepoId || ''
+    filesState.loadingList = false
+    filesState.error = ''
+    if (!filesState.activeFile && !filesState.activeArtifact) {
+      const preferredFile =
+        data.entries.find(ent => /^readme\.md$/i.test(ent.name)) ||
+        data.entries.find(ent => ent.path === 'docs/01-prd.md') ||
+        data.entries.find(ent => ent.kind === 'code') ||
+        data.entries[0]
+      if (preferredFile) {
+        await openWorkspaceFileInViewer(preferredFile.path, filesState.repoId)
+        return
+      }
+      if (data.artifacts?.length) {
+        filesState.activeArtifact = data.artifacts[0]
+      }
+    }
+    if (page === 'files') render()
+  } catch (err) {
+    filesState.loadingList = false
+    filesState.error = err?.message || String(err)
+    if (page === 'files') render()
+  }
+}
+
+async function openWorkspaceFileInViewer(relPath, repoId = filesState.repoId) {
+  if (!selected || !relPath) return
+  filesState.projectId = selected
+  filesState.loadingFile = true
+  filesState.activeArtifact = null
+  filesState.error = ''
+  if (page === 'files') render()
+  try {
+    const params = { path: relPath, ...(repoId ? { repo: repoId } : {}) }
+    const content = await api(scoped('file-content', params))
+    if (filesState.projectId !== selected) return
+    filesState.activeFile = content
+    filesState.loadingFile = false
+    filesState.error = ''
+    if (page === 'files') render()
+  } catch (err) {
+    filesState.loadingFile = false
+    filesState.activeFile = null
+    filesState.error = err?.message || String(err)
+    if (page === 'files') render()
+  }
+}
+
+function renderAttachTray() {
+  const tray = byId('dsh-attach-tray')
+  if (!tray) return
+  if (!pendingChatAttachments.length) {
+    tray.hidden = true
+    tray.innerHTML = ''
+    return
+  }
+  tray.hidden = false
+  tray.innerHTML = pendingChatAttachments.map((att, idx) =>
+    `<span class="dsh-attach-pill">${dsIcon('paperclip', 12)}<b>${e(att.name)}</b><small class="ds-num">${(att.size / 1024).toFixed(1)} KB</small><button type="button" class="dsh-attach-del" data-remove-attach="${idx}" aria-label="移除附件">×</button></span>`,
+  ).join('') + (selected ? '<span class="dsh-attach-hint">发送时自动收录至项目资料库并注入上下文</span>' : '<span class="dsh-attach-hint">将随本条消息一并发送给专家</span>')
+}
+
+function renderLifecycleRail() {
+  if (!board) return ''
+  const clConfirmed = (board.clarificationSessions ?? []).some(c => c.state === 'confirmed')
+  const clActive = (board.clarificationSessions ?? []).some(c => ['queued', 'running', 'awaiting_user'].includes(c.state))
+  const prdArt = (board.artifacts ?? []).find(a => a.stage_id === '01-prd')
+  const protoArt = (board.artifacts ?? []).find(a => a.stage_id === '01-prototype')
+  const adrArt = (board.artifacts ?? []).find(a => a.stage_id === '02-adr' || a.stage_id === '02-design')
+  const archMapArt = (board.artifacts ?? []).find(a => a.stage_id === '02-architecture')
+  const activeRuns = (board.runs ?? []).filter(r => ['queued', 'preparing', 'running'].includes(r.status)).length
+  const acceptedRuns = (board.runs ?? []).filter(r => r.status === 'accepted').length
+  const fs = board.featureSummary ?? { total: 0, passing: 0 }
+  const allPass = fs.total > 0 && fs.passing === fs.total
+
+  const s1 = clConfirmed || Boolean(prdArt) ? 'done' : clActive ? 'active' : 'pending'
+  const s2 = Boolean(prdArt && protoArt) ? 'done' : Boolean(prdArt || (board.proposals ?? []).length) ? 'active' : 'pending'
+  const s3 = Boolean(adrArt && archMapArt) ? 'done' : Boolean(adrArt) ? 'active' : 'pending'
+  const s4 = allPass && acceptedRuns > 0 ? 'done' : (activeRuns > 0 || (board.runs ?? []).length > 0) ? 'active' : 'pending'
+  const s5 = allPass && acceptedRuns > 0 ? 'done' : (filesState.listing?.entries?.length || (board.artifacts ?? []).length) ? 'active' : 'pending'
+
+  const curKey = page === 'flow' ? String(activePlanStage || 1) : page === 'runs' ? 'build' : page === 'files' ? 'files' : ''
+  const steps = [
+    { key: '1', label: '1 需求澄清', st: s1 },
+    { key: '2', label: '2 产品定盘', st: s2 },
+    { key: '3', label: '3 架构设计', st: s3 },
+    { key: 'build', label: '4 长程开发', st: s4 },
+    { key: 'files', label: '5 文件与交付', st: s5 },
+  ]
+
+  let nextBtn = ''
+  if (previewState?.running) {
+    nextBtn = `<a class="dsh-rail-next" href="${e(previewState.url)}" target="_blank" rel="noopener">${dsIcon('external', 12)}<span>打开预览</span></a>`
+  } else if (s1 !== 'done' && curKey !== '1') {
+    nextBtn = `<button type="button" class="dsh-rail-next" data-lifecycle-jump="1">去需求澄清 →</button>`
+  } else if (s1 === 'done' && s2 !== 'done' && curKey !== '2') {
+    nextBtn = `<button type="button" class="dsh-rail-next" data-lifecycle-jump="2">去产品定盘 →</button>`
+  } else if (s2 === 'done' && s3 !== 'done' && curKey !== '3') {
+    nextBtn = `<button type="button" class="dsh-rail-next" data-lifecycle-jump="3">去架构设计 →</button>`
+  } else if (s3 === 'done' && s4 !== 'done' && curKey !== 'build') {
+    nextBtn = `<button type="button" class="dsh-rail-next" data-lifecycle-jump="build">去长程开发 →</button>`
+  } else if (curKey !== 'files') {
+    nextBtn = `<button type="button" class="dsh-rail-next" data-lifecycle-jump="files">${dsIcon('folderOpen', 12)}<span>查看项目文件</span></button>`
+  } else {
+    nextBtn = `<button type="button" class="dsh-rail-next" data-host-open="" data-open-mode="reveal">${dsIcon('external', 12)}<span>Finder 打开目录</span></button>`
+  }
+
+  return `<nav class="dsh-lifecycle-rail" aria-label="端到端交付流程进度">
+    <div class="dsh-rail-steps">
+      ${steps.map((it, idx) =>
+        `${idx > 0 ? '<span class="dsh-rail-arrow" aria-hidden="true">›</span>' : ''}<button type="button" class="dsh-rail-step is-${it.st}${curKey === it.key ? ' is-current' : ''}" data-lifecycle-jump="${it.key}"><span class="dsh-rail-dot" aria-hidden="true">${it.st === 'done' ? '✓' : ''}</span><span>${it.label}</span></button>`,
+      ).join('')}
+    </div>
+    <div class="dsh-rail-right">${nextBtn}</div>
+  </nav>`
+}
 
 function e(value) {
   return String(value ?? '').replace(/[&<>"']/g,c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
@@ -187,21 +339,30 @@ const deliveryTabs=[['board','任务看板'],['runs','运行记录']]
 function projectPage() {
   const inDelivery=deliveryTabs.some(([key])=>key===page)
   const activeRunCount = (board.runs ?? []).filter(r => ['queued','preparing','running'].includes(r.status)).length
+  const fileBadgeCount = filesState.projectId === selected && filesState.listing ? filesState.listing.entries.length : 0
   const mainTabs=[
     ['flow','设计工作台'],
-    ['runs', activeRunCount ? `长程开发 (${activeRunCount})` : '长程开发与验收'],
+    ['runs', activeRunCount ? `长程开发 (${activeRunCount})` : '长程开发'],
+    ['files', fileBadgeCount ? `文件 (${fileBadgeCount})` : '文件'],
     ['chat','协作对话'],
   ]
-  const activeTop = ['flow','meetings','floor','ops','approvals'].includes(page) ? 'flow' : ['runs','board'].includes(page) ? 'runs' : ['sources','memory','deliverables'].includes(page) ? 'team' : page
+  const activeTop = ['flow','meetings','floor','ops','approvals'].includes(page) ? 'flow' : ['runs','board'].includes(page) ? 'runs' : ['files','deliverables'].includes(page) ? 'files' : ['sources','memory'].includes(page) ? 'team' : page
   const pvTopLink = previewState?.running
     ? `<a class="button-link dsh-top-pv" href="${e(previewState.url)}" target="_blank" rel="noopener">${dsIcon('external', 13)}<span>运行预览</span></a>`
     : ''
   header({
     name: board.project.name,
     sub: `${office?.company?.name || '工作区'} · ${board.members.length} 位成员`,
-    tools: `${pvTopLink}<button type="button" class="ghost" data-form="infraBindingsModal">${dsIcon('plug', 13)}<span>环境</span></button><button type="button" class="ghost" data-page="team">${dsIcon('settings', 13)}<span>项目设置</span></button>`,
+    tools: `${pvTopLink}<button type="button" class="ghost" data-host-open="" data-open-mode="reveal" title="在 Finder 中打开项目目录">${dsIcon('folderOpen', 13)}<span>打开目录</span></button><button type="button" class="ghost" data-form="infraBindingsModal">${dsIcon('plug', 13)}<span>环境</span></button><button type="button" class="ghost" data-page="team">${dsIcon('settings', 13)}<span>设置</span></button>`,
     tabs: tabs(mainTabs, activeTop),
   })
+  if (page === 'files') {
+    return renderLifecycleRail() + renderWorkspaceFilesView({
+      board,
+      filesState,
+      onRenderMarkdown: renderMarkdown,
+    })
+  }
   if(page==='floor'){
     const seats=board.members.map(m=>{
       const role=board.roles.find(r=>r.id===m.role_id && r.version===m.role_version)
@@ -1459,7 +1620,7 @@ function projectPage() {
     </section>`
 
     const activeStageHtml = activePlanStage === 1 ? stage1Html : activePlanStage === 3 ? stage3Html : stage2Html
-    return stepperHtml + activeStageHtml
+    return renderLifecycleRail() + stepperHtml + activeStageHtml
   }
   if(page==='ops')return meetings()
   const filesNav=[['sources','已收录资料'],['deliverables','交付物'],['memory','规则与 Skill']]
@@ -1473,7 +1634,8 @@ function projectPage() {
     return subnav(filesNav) +
       block('各阶段落盘交付文档与报告', artifactCards || empty('暂无已落盘的阶段产物文档。'))
   }
-  if(page==='runs') return runsView()
+  if(page==='runs') return renderLifecycleRail() + runsView()
+  if(page==='chat') return renderLifecycleRail() + renderer.chat()
   return (inDelivery?subnav(deliveryTabs):['sources','memory'].includes(page)?subnav(filesNav):'')+renderer[page]()
 }
 function studioPage(){
@@ -1711,8 +1873,13 @@ function render(){
   sidebar({office,studios,sid,page,selected,person})
   const view=byId('view')
   const isChat=['chat','company','dm'].includes(page)
-  view.className=isChat?'conversation':'sm-panel'
+  const isFiles=Boolean(selected && page==='files')
+  view.className=isChat?'conversation':isFiles?'is-files':'sm-panel'
   view.innerHTML=selected?projectPage():studioPage()
+  if (isFiles && (filesState.projectId !== selected || !filesState.listing) && !filesState.loadingList) {
+    ensureProjectFilesLoaded()
+  }
+  renderAttachTray()
   const log=byId('message-list')
   if(log){
     log.dataset.room=roomKey()
@@ -1737,6 +1904,57 @@ async function studioSearch(text){
 }
 document.addEventListener('input',ev=>{
   if(ev.target.closest('.sm-compose'))sessionStorage.setItem(draftKey(),JSON.stringify(Object.fromEntries(new FormData(ev.target.form))))
+  if (ev.target.dataset?.filesSearch) {
+    filesState.query = ev.target.value || ''
+    const pos = ev.target.selectionStart
+    render()
+    const nextInput = document.querySelector('[data-files-search]')
+    if (nextInput) {
+      nextInput.focus()
+      if (typeof pos === 'number') nextInput.setSelectionRange(pos, pos)
+    }
+  }
+})
+document.addEventListener('change', async ev => {
+  if (ev.target.dataset?.filesRepoSelect) {
+    filesState.repoId = ev.target.value || ''
+    filesState.activeFile = null
+    await ensureProjectFilesLoaded(true)
+    return
+  }
+  if (ev.target.id === 'dsh-file-picker') {
+    const picker = ev.target
+    const picked = Array.from(picker.files || []).slice(0, 4)
+    picker.value = ''
+    if (!picked.length) return
+    const loaded = []
+    for (const f of picked) {
+      if (f.size > 180 * 1024) {
+        announce(`文件 ${f.name} 超过 180 KB，暂不支持直接上传文本导入`)
+        continue
+      }
+      const content = await f.text()
+      if (!content.trim()) continue
+      loaded.push({ name: f.name, size: f.size, content })
+    }
+    if (!loaded.length) return
+    if (fileUploadTargetMode === 'source' && selected) {
+      for (const f of loaded) {
+        await perform('addBriefSource', { category: 'upload', label: f.name, body: f.content })
+      }
+      announce(`已上传并授权 ${loaded.length} 个本机文件至项目资料库：${loaded.map(x => x.name).join('、')}`)
+      await refresh()
+      return
+    }
+    pendingChatAttachments = [...pendingChatAttachments, ...loaded].slice(0, 4)
+    renderAttachTray()
+    const box = byId('compose')
+    if (box && !box.value.trim()) {
+      box.value = `请基于我附带的本机文件（${loaded.map(x => x.name).join('、')}）分析并给出下一步建议。`
+      box.focus()
+    }
+    announce(`已添加 ${loaded.length} 个本地附件，发送消息时自动附带`)
+  }
 })
 document.addEventListener('keydown',ev=>{
   if(ev.target.id==='compose'&&ev.key==='Enter'&&!ev.shiftKey&&!ev.isComposing&&ev.keyCode!==229) {
@@ -2640,8 +2858,8 @@ async function perform(action,args,commandId=crypto.randomUUID()) {
 }
 
 document.addEventListener('click',async event => {
-  const clickedMore = event.target.closest?.('details.dsh-more-menu')
-  document.querySelectorAll('details.dsh-more-menu[open]').forEach(el => {
+  const clickedMore = event.target.closest?.('details.dsh-more-menu, details.dsh-plus-menu')
+  document.querySelectorAll('details.dsh-more-menu[open], details.dsh-plus-menu[open]').forEach(el => {
     if (el !== clickedMore || event.target.closest?.('.dsh-menu-item')) el.open = false
   })
   const mfNode = event.target.closest?.('[data-open-journey]')
@@ -2706,6 +2924,86 @@ document.addEventListener('click',async event => {
       activeStep1Sub = data.step1Sub
       if (data.planStage !== undefined) activePlanStage = Number(data.planStage)
       render()
+      return
+    }
+    if (data.lifecycleJump) {
+      const target = data.lifecycleJump
+      if (['1', '2', '3'].includes(target)) {
+        activePlanStage = Number(target)
+        if (page !== 'flow') return await navigate('flow', selected)
+        render()
+        return
+      }
+      if (target === 'build') return await navigate('runs', selected)
+      if (target === 'files') {
+        if (page !== 'files') await navigate('files', selected)
+        await ensureProjectFilesLoaded()
+        return
+      }
+    }
+    if (data.openFile) {
+      const targetPath = data.openFile
+      if (page !== 'files') await navigate('files', selected)
+      await ensureProjectFilesLoaded()
+      await openWorkspaceFileInViewer(targetPath)
+      return
+    }
+    if (data.selectFile) {
+      await openWorkspaceFileInViewer(data.selectFile)
+      return
+    }
+    if (data.selectArtifact) {
+      filesState.activeFile = null
+      filesState.error = ''
+      filesState.activeArtifact = { stage_id: data.selectArtifact, issue_id: data.artifactIssue || '' }
+      render()
+      return
+    }
+    if (data.fileMdMode) {
+      filesState.mdMode = data.fileMdMode
+      render()
+      return
+    }
+    if (data.filesFilter) {
+      filesState.filter = data.filesFilter
+      render()
+      return
+    }
+    if (data.filesRefresh) {
+      await ensureProjectFilesLoaded(true)
+      announce('已刷新项目文件树')
+      return
+    }
+    if (data.copyPath) {
+      try {
+        await navigator.clipboard.writeText(data.copyPath)
+        announce(`已复制路径：${data.copyPath}`)
+      } catch {
+        announce(`路径：${data.copyPath}`)
+      }
+      return
+    }
+    if (data.hostOpen !== undefined) {
+      const mode = data.openMode || 'reveal'
+      const res = await perform('openProjectFile', {
+        path: data.hostOpen,
+        repoId: filesState.repoId || undefined,
+        mode,
+      })
+      const modeLabel = mode === 'editor' ? '编辑器打开' : mode === 'open' ? '本机程序打开' : 'Finder 中定位'
+      announce(`已在${modeLabel}：${res.path || res.absPath}`)
+      return
+    }
+    if (data.triggerFileUpload) {
+      fileUploadTargetMode = data.triggerFileUpload
+      const picker = byId('dsh-file-picker')
+      if (picker) picker.click()
+      return
+    }
+    if (data.removeAttach !== undefined) {
+      const idx = Number(data.removeAttach)
+      pendingChatAttachments.splice(idx, 1)
+      renderAttachTray()
       return
     }
     if (data.step3Sub) {
@@ -3627,6 +3925,24 @@ document.addEventListener('submit',async event=>{
       args.roleId=roleId
       args.roleVersion=Number(version)
       delete args.roleBinding
+    }
+    if ((action === 'post' || action === 'companyMessage') && pendingChatAttachments.length > 0) {
+      const attachedList = pendingChatAttachments.slice()
+      if (action === 'post' && selected) {
+        for (const att of attachedList) {
+          await perform('addBriefSource', { category: 'upload', label: att.name, body: att.content })
+        }
+      }
+      const maxPerFile = Math.floor(8000 / attachedList.length)
+      const attachSection = attachedList.map(att => {
+        const snippet = att.content.length > maxPerFile
+          ? att.content.slice(0, maxPerFile) + `\n…（已截断，完整版已收录至项目资料库：${att.name}）`
+          : att.content
+        return `### 附件：${att.name} (${(att.size / 1024).toFixed(1)} KB)\n\`\`\`\n${snippet}\n\`\`\``
+      }).join('\n\n')
+      args.body = `${String(args.body || '').trim()}\n\n${attachSection}`.trim().slice(0, 19500)
+      pendingChatAttachments = []
+      renderAttachTray()
     }
     const commandId=form.savedCommand?.payload===JSON.stringify(args) ? form.savedCommand.id : crypto.randomUUID()
     form.savedCommand={payload:JSON.stringify(args),id:commandId}

@@ -16,6 +16,7 @@ import { probeMCPServer } from './mcp-client.ts'
 import type { MCPToolInfo } from './mcp-client.ts'
 import { absolutePath, choice, id, integer, list, object, text } from './contracts.ts'
 import { warnNonFatal } from './safe-utils.ts'
+import { listWorkspaceFiles, openWorkspacePathOnHost, readWorkspaceFile } from './workspace-files.ts'
 
 const ui = new URL('./ui/',import.meta.url)
 const assets = {
@@ -26,6 +27,7 @@ const assets = {
   '/markdown.js':['markdown.js','text/javascript; charset=utf-8'],
   '/diagrams.js':['diagrams.js','text/javascript; charset=utf-8'],
   '/build-view.js':['build-view.js','text/javascript; charset=utf-8'],
+  '/files-view.js':['files-view.js','text/javascript; charset=utf-8'],
   '/company.js':['company.js','text/javascript; charset=utf-8'],
   '/messenger.js':['messenger.js','text/javascript; charset=utf-8'],
   '/app.js':['app.js','text/javascript; charset=utf-8'],
@@ -42,7 +44,7 @@ async function readBody(request: IncomingMessage) {
   let bytes = 0
   for await (const chunk of request) {
     bytes += chunk.length
-    if (bytes > 300000) throw new Error('请求内容过大')
+    if (bytes > 600000) throw new Error('请求内容过大')
     chunks.push(chunk)
   }
   return object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
@@ -182,6 +184,46 @@ export async function startApp(root: string, port = 0) {
       if (request.method === 'GET' && url.pathname === '/api/preview') {
         return json(response,200,studio.supervisor.previewStatus(id(projectId)))
       }
+      if (request.method === 'GET' && url.pathname === '/api/files') {
+        const pid = id(projectId)
+        const proj = store.getProject(pid)
+        if (!proj) return json(response, 404, { error: '项目不存在' })
+        const repos = store.listRepositories(pid)
+        const repoParam = url.searchParams.get('repo') ?? ''
+        const pickedRepo = repoParam ? repos.find(r => r.repoId === repoParam) : repos[0]
+        const targetDir = pickedRepo?.directory || proj.rootDirectory || ''
+        const q = url.searchParams.get('q') ?? ''
+        const entries = targetDir ? listWorkspaceFiles(targetDir, { query: q }) : []
+        const artifacts = store.listStageArtifacts(pid).map(a => ({
+          stage_id: a.stage_id,
+          issue_id: a.issue_id,
+          title: a.title,
+          path: a.path,
+          kind: a.kind,
+          check_status: a.check_status,
+          updated_at: a.updated_at,
+        }))
+        return json(response, 200, {
+          projectId: pid,
+          rootDirectory: targetDir,
+          projectRoot: proj.rootDirectory,
+          activeRepoId: pickedRepo?.repoId ?? '',
+          repos: repos.map(r => ({ repoId: r.repoId, directory: r.directory, baselineCommit: r.baselineCommit })),
+          entries,
+          artifacts,
+        })
+      }
+      if (request.method === 'GET' && url.pathname === '/api/file-content') {
+        const pid = id(projectId)
+        const proj = store.getProject(pid)
+        if (!proj) return json(response, 404, { error: '项目不存在' })
+        const repos = store.listRepositories(pid)
+        const repoParam = url.searchParams.get('repo') ?? ''
+        const pickedRepo = repoParam ? repos.find(r => r.repoId === repoParam) : repos[0]
+        const allowedRoots = [...new Set([pickedRepo?.directory, proj.rootDirectory].filter((x): x is string => Boolean(x)))]
+        const relPath = url.searchParams.get('path') ?? ''
+        return json(response, 200, readWorkspaceFile(allowedRoots, relPath))
+      }
       if (request.method === 'POST' && url.pathname === '/api/action') {
         const requestBody = await readBody(request)
         const action = id(requestBody.action)
@@ -297,6 +339,17 @@ export async function startApp(root: string, port = 0) {
         }
         if (action === 'stopPreview') {
           return json(response,200,await studio.supervisor.stopPreview(projectId))
+        }
+        if (action === 'openProjectFile') {
+          const proj = store.getProject(projectId)
+          if (!proj) return json(response, 404, { error: '项目不存在' })
+          const repos = store.listRepositories(projectId)
+          const repoParam = typeof args.repoId === 'string' ? args.repoId.trim() : ''
+          const pickedRepo = repoParam ? repos.find(r => r.repoId === repoParam) : repos[0]
+          const allowedRoots = [...new Set([pickedRepo?.directory, proj.rootDirectory].filter((x): x is string => Boolean(x)))]
+          const relPath = typeof args.path === 'string' ? args.path : ''
+          const mode = args.mode ? choice(args.mode, ['reveal', 'open', 'editor'] as const) : 'reveal'
+          return json(response, 200, openWorkspacePathOnHost(allowedRoots, relPath, mode))
         }
         if (action === 'probeInfraBindings') {
           if (Array.isArray(args.items) && args.items.length > 0) {

@@ -174,10 +174,26 @@ function resolveComposerMetricPill(board, office) {
 function composer(name, board, office = null) {
   const modelLabel = resolveComposerModelLabel(board, office)
   const metricText = resolveComposerMetricPill(board, office)
-  const plusAction = board ? 'data-form="sourcePaste" title="收录业务资料或竞品文档"' : 'data-form="companyIssue" title="下发新工程项目"'
+
+  const plusMenu = board
+    ? `<details class="dsh-plus-menu">
+        <summary class="dsh-plus-circle" aria-label="添加文件或资料" title="上传本机文件 / 打开项目文件 / 粘贴资料">${dsIcon('plus', 15)}</summary>
+        <div class="dsh-plus-popover">
+          <button type="button" class="dsh-menu-item" data-trigger-file-upload="chat">${dsIcon('upload', 13)}<span>上传本机文件（附带并入库）</span></button>
+          <button type="button" class="dsh-menu-item" data-page="files">${dsIcon('folderOpen', 13)}<span>浏览项目文件与交付物</span></button>
+          <button type="button" class="dsh-menu-item" data-form="sourcePaste">${dsIcon('fileText', 13)}<span>粘贴文本资料 / 竞品文档</span></button>
+        </div>
+      </details>`
+    : `<details class="dsh-plus-menu">
+        <summary class="dsh-plus-circle" aria-label="上传文件或新建项目" title="上传本机文件 / 新建项目">${dsIcon('plus', 15)}</summary>
+        <div class="dsh-plus-popover">
+          <button type="button" class="dsh-menu-item" data-trigger-file-upload="chat">${dsIcon('upload', 13)}<span>附带本机文件提问</span></button>
+          <button type="button" class="dsh-menu-item" data-form="companyIssue">${dsIcon('folderPlus', 13)}<span>新建工程项目</span></button>
+        </div>
+      </details>`
 
   const leftTools = board
-    ? `<button type="button" class="dsh-plus-circle" ${plusAction} aria-label="添加资料">${dsIcon('plus', 15)}</button>
+    ? `${plusMenu}
        <label class="dsh-scope-pill">
          ${dsIcon('shield', 13)}
          <select name="kind" aria-label="消息类型">
@@ -195,14 +211,15 @@ function composer(name, board, office = null) {
          </select>
        </label>
        <button type="button" class="dsh-ghost-pill" data-form="enqueueRoleTaskForm">${dsIcon('layers', 13)}<span>派任务池</span></button>`
-    : `<button type="button" class="dsh-plus-circle" ${plusAction} aria-label="新建工程项目">${dsIcon('plus', 15)}</button>
+    : `${plusMenu}
        <button type="button" class="dsh-ghost-pill" data-form="companyIssue">${dsIcon('shield', 13)}<span>工作区内立项 ▾</span></button>`
 
   const placeholder = board
-    ? `发给 ${name}…（支持按专业自动路由、一句话跨角色拆单、说「改成…」实时插话合并，或 @同事 接力）`
-    : `描述你想构建的系统目标，或直接 @专家 探讨方案、调研竞品、沉淀跨项目偏好…`
+    ? `发给 ${name}…（支持按专业自动路由、一句话跨角色拆单、点击 ＋ 附带本机文件，或 @同事 接力）`
+    : `描述你想构建的系统目标，点击 ＋ 附带本机需求文档，或直接 @专家 探讨方案…`
 
   return `<form class="composer sm-compose dsh-composer" data-submit="${board ? 'post' : 'companyMessage'}">
+    <div id="dsh-attach-tray" class="dsh-attach-tray" hidden></div>
     <textarea id="compose" name="body" aria-label="发给${esc(name)}" placeholder="${esc(placeholder)}" required></textarea>
     ${board ? '<input name="title" aria-label="工单标题" placeholder="工单标题" hidden>' : ''}
     <footer class="dsh-composer-bar">

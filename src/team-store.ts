@@ -1426,7 +1426,7 @@ export class TeamStore extends CompanyStore {
 
   #addBriefSource(projectId: string, a: Input) {
     this.#project(projectId)
-    const allowedCats = ['business', 'competitor', 'legacy', 'compliance', 'sample', 'research'] as const
+    const allowedCats = ['business', 'competitor', 'legacy', 'compliance', 'sample', 'research', 'upload'] as const
     const cat = a.category && typeof a.category === 'string' && (allowedCats as readonly string[]).includes(a.category)
       ? a.category
       : 'business'
@@ -2484,6 +2484,19 @@ export class TeamStore extends CompanyStore {
       this.postProjectNote(run.project_id, `【待负责人拍板】${label}已完成自动 Check 与团队评审，请审阅产物并决定「确认通过继续」或「打回修改」。\n${detail.slice(0, 500)}`)
       return { stage: stageName, pendingGateRunId: run.id, pendingGateStage: stageKind }
     })
+  }
+
+  listStageArtifacts(projectId: string) {
+    return this.db.prepare('SELECT stage_id, issue_id, title, path, kind, check_status, check_detail, updated_at FROM project_artifacts WHERE project_id=? ORDER BY stage_id').all(projectId).map(r => ({
+      stage_id: String(r.stage_id ?? ''),
+      issue_id: String(r.issue_id ?? ''),
+      title: String(r.title ?? ''),
+      path: String(r.path ?? ''),
+      kind: String(r.kind ?? ''),
+      check_status: String(r.check_status ?? ''),
+      check_detail: String(r.check_detail ?? ''),
+      updated_at: String(r.updated_at ?? ''),
+    }))
   }
 
   saveStageArtifact(projectId: string, issueId: string, artifact: {

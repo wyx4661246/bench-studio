@@ -14,6 +14,7 @@ import {
 import {renderBuildWorkbenchView} from './build-view.js'
 import {renderWorkspaceFilesView} from './files-view.js'
 import {buildCommandPaletteItems, renderCommandPaletteHtml} from './cmdk.js'
+import {getUiLang, setUiLang, applyDomI18n} from './i18n.js'
 const token = document.querySelector('meta[name=harness-session]').content
 
 ;(() => {
@@ -39,6 +40,13 @@ const token = document.querySelector('meta[name=harness-session]').content
     const next = THEME_MODES[(THEME_MODES.indexOf(cur) + 1) % THEME_MODES.length]
     try { localStorage.setItem('bench_ds_theme', next) } catch {}
     applyTheme(next)
+    applyDomI18n(document.body)
+  })
+  document.getElementById('lang-toggle')?.addEventListener('click', () => {
+    const next = getUiLang() === 'en' ? 'zh' : 'en'
+    setUiLang(next)
+    applyDomI18n(document.body, next)
+    if (cmdkDialog?.open) renderCommandPalette()
   })
 })()
 const byId = id => document.getElementById(id)
@@ -188,6 +196,7 @@ function renderCommandPalette() {
     const freshList = tmp.querySelector('#cmdk-list')
     if (listEl && freshList) listEl.innerHTML = freshList.innerHTML
   }
+  if (container) applyDomI18n(container)
 }
 
 async function openCommandPalette(mode = 'all') {
@@ -261,6 +270,15 @@ async function runCommandPaletteItem(item) {
   }
   if (a.type === 'form') {
     await actionForm(a.form, a.id || '', '')
+    return
+  }
+  if (a.type === 'load_demo') {
+    const seeded = await perform('loadDemoProject', {})
+    if (seeded?.projectId) await navigate('flow', seeded.projectId)
+    return
+  }
+  if (a.type === 'toggle_lang') {
+    byId('lang-toggle')?.click()
     return
   }
   if (a.type === 'toggle_theme') {
@@ -407,6 +425,7 @@ function renderFirstRunOnboarding() {
         </div>
         <div class="dsh-onboard-actions">
           <button type="button" class="sm-primary" data-form="companyIssue">${dsIcon('folderPlus', 13)}<span>新建工程项目</span></button>
+          <button type="button" class="secondary" data-quick-action="loadDemoProject">${dsIcon('play', 13)}<span>体验免 Key 演示项目</span></button>
           <button type="button" class="secondary" data-page="roles">岗位与模型路由</button>
         </div>
       </div>
@@ -1094,10 +1113,13 @@ function projectPage() {
     const savedArchChoices = archProf.archChoices && typeof archProf.archChoices === 'object' ? archProf.archChoices : {}
     const archClList = board.archClarifications ?? []
     const archClRunning = archClList.some(c => c.state === 'queued' || c.state === 'running')
-    const activeArchCl = archClList.find(c => (c.state === 'awaiting_user' || c.state === 'confirmed') && Array.isArray(c.questions) && c.questions.length > 0)
+    const activeArchCl = archClList.find(c =>
+      (c.state === 'awaiting_user' || c.state === 'confirmed') &&
+      ((Array.isArray(c.questions) && c.questions.length > 0) || (c.master_flow && Array.isArray(c.master_flow.nodes) && c.master_flow.nodes.length >= 3)),
+    )
     const failedArchCl = !activeArchCl && !archClRunning ? archClList.find(c => c.state === 'failed') : null
 
-    const activeQuestions = activeArchCl
+    const activeQuestions = (activeArchCl && Array.isArray(activeArchCl.questions) && activeArchCl.questions.length > 0)
       ? activeArchCl.questions
       : archCatalog.map(d => ({
           ...d,
@@ -1282,8 +1304,8 @@ function projectPage() {
         if (bm.id === 'L4' && pickedMap.get('deploy_mode')?.stackTag) lSub = pickedMap.get('deploy_mode').stackTag
         laneBandsHtml.push(
           `<rect x="8" y="${bm.y}" width="1024" height="${bm.h}" rx="10" fill="${bm.fill}" stroke="${bm.stroke}"/>`,
-          `<text x="18" y="${bm.y + 30}" class="af-lane">${e(String(lObj?.name || bm.defName).slice(0, 11))}</text>`,
-          `<text x="18" y="${bm.y + 49}" class="af-lanesub">${e(String(lSub).slice(0, 14))}</text>`,
+          `<text x="18" y="${bm.y + 30}" class="af-lane">${e(String(lObj?.name || bm.defName).slice(0, 14))}</text>`,
+          `<text x="18" y="${bm.y + 49}" class="af-lanesub">${e(String(lSub).slice(0, 16))}</text>`,
         )
         const laneNodes = rawNodes.filter(n => String(n.lane || '').toUpperCase() === bm.id).slice(0, 4)
         const cnt = laneNodes.length || 1
@@ -2134,6 +2156,7 @@ function render(){
     for(const [k,v] of Object.entries(draft))if(form.elements[k])form.elements[k].value=v
     if(form.elements.kind)form.elements.kind.dispatchEvent(new Event('change',{bubbles:true}))
   }
+  applyDomI18n(document.body)
 }
 function brief(){
   const active=board.runs.filter(x=>['running','queued','preparing','unknown'].includes(x.status))
@@ -2363,6 +2386,7 @@ function openForm(title,action,fields,fixed={},description='',wide=false) {
   <form class="form" data-submit="${e(action)}">${fields.join('')}<p role="status" class="muted form-error"></p>
   <div class="row"><button type="submit">确认</button></div></form>`
   dialog.querySelector('form').payload = fixed
+  applyDomI18n(byId('dialog-view'))
   if (!dialog.open) dialog.showModal()
 }
 
@@ -2370,6 +2394,7 @@ function openDetail(title,content,wide=false) {
   dialog.classList.toggle('is-wide', Boolean(wide))
   dialog.classList.remove('is-proto')
   byId('dialog-view').innerHTML = `<div class="heading"><h2>${e(title)}</h2><button class="secondary" data-action="close">关闭</button></div>${content}`
+  applyDomI18n(byId('dialog-view'))
   if (!dialog.open) dialog.showModal()
 }
 
@@ -3487,6 +3512,13 @@ document.addEventListener('click',async event => {
         announce('正在启动本地验收预览…')
         const res = await perform('startPreview', {})
         announce(res.url ? `本地验收预览已就绪：${res.url}` : '预览已启动')
+        return
+      }
+      if (qa === 'loadDemoProject') {
+        announce('正在初始化免 Key 交互演示项目…')
+        const res = await perform('loadDemoProject', {})
+        if (res?.projectId) await navigate('flow', res.projectId)
+        announce('已载入 Support Copilot 演示项目（含架构沙盘、切片与 Git Diff）')
         return
       }
       if (qa === 'stopPreview') {

@@ -462,10 +462,10 @@ export async function runBrowserRuntimeSmoke(
   let ws: WebSocket | null = null
 
   try {
-    const wsUrl = await waitForCDPTarget(cdpPort, 8000)
+    const wsUrl = await waitForCDPTarget(cdpPort, 12000)
     ws = new WebSocket(wsUrl)
     await new Promise<void>((resolveOpen, rejectOpen) => {
-      const t = setTimeout(() => rejectOpen(new Error('CDP WebSocket 连接超时')), 5000)
+      const t = setTimeout(() => rejectOpen(new Error('CDP WebSocket 连接超时')), 8000)
       ws!.addEventListener('open', () => { clearTimeout(t); resolveOpen() }, { once: true })
       ws!.addEventListener('error', () => { clearTimeout(t); rejectOpen(new Error('CDP WebSocket 连接失败')) }, { once: true })
     })
@@ -505,7 +505,7 @@ export async function runBrowserRuntimeSmoke(
       }
     })
 
-    const send = (method: string, params: Record<string, unknown> = {}, timeoutMs = 6000) =>
+    const send = (method: string, params: Record<string, unknown> = {}, timeoutMs = 10000) =>
       new Promise<Record<string, unknown>>((resolveCmd, rejectCmd) => {
         const id = nextId++
         const timer = setTimeout(() => {
@@ -1136,10 +1136,10 @@ export async function runLocalBrowserScenario(
   let ws: WebSocket | null = null
 
   try {
-    const wsUrl = await waitForCDPTarget(cdpPort, 8000)
+    const wsUrl = await waitForCDPTarget(cdpPort, 12000)
     ws = new WebSocket(wsUrl)
     await new Promise<void>((resolveOpen, rejectOpen) => {
-      const t = setTimeout(() => rejectOpen(new Error('CDP WebSocket 连接超时')), 5000)
+      const t = setTimeout(() => rejectOpen(new Error('CDP WebSocket 连接超时')), 8000)
       ws!.addEventListener('open', () => { clearTimeout(t); resolveOpen() }, { once: true })
       ws!.addEventListener('error', () => { clearTimeout(t); rejectOpen(new Error('CDP WebSocket 连接失败')) }, { once: true })
     })

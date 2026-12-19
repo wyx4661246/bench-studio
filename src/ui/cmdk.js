@@ -93,9 +93,11 @@ export function buildCommandPaletteItems({
     }
 
     // 4. Global actions
+    push({ id: 'act:load-demo', group: '全局快捷动作', icon: 'play', label: '体验免 Key 演示项目 (Support Copilot)', sub: '内置架构沙盘 · 垂直切片 · 防 Mock 账本 · Git Diff', keywords: 'demo example 演示 免key sample', action: { type: 'load_demo' }, baseOrder: 74 })
     push({ id: 'act:new-project', group: '全局快捷动作', icon: 'folderPlus', label: '新建工程项目', sub: '在当前工作室发起新项目流水线', keywords: 'new project 新建 项目', action: { type: 'form', form: 'companyIssue' }, baseOrder: 74 })
     push({ id: 'act:model-conn', group: '全局快捷动作', icon: 'zap', label: '添加 / 配置大模型网关', sub: 'DeepSeek · OpenAI · Anthropic · Ollama', keywords: 'model api key 模型 网关', action: { type: 'form', form: 'companyModelConnection', id: 'preset:deepseek' }, baseOrder: 73 })
-    push({ id: 'act:theme', group: '全局快捷动作', icon: 'sliders', label: '切换明暗外观主题', sub: '清朗亮色 / 深色 / 跟随系统', keywords: 'theme dark light 主题 浅色 深色', action: { type: 'toggle_theme' }, baseOrder: 72 })
+    push({ id: 'act:lang', group: '全局快捷动作', icon: 'sliders', label: '切换界面语言 (EN / 中文)', sub: '实时切换 English / 简体中文工作台', keywords: 'lang language english chinese en zh 语言', action: { type: 'toggle_lang' }, baseOrder: 72 })
+    push({ id: 'act:theme', group: '全局快捷动作', icon: 'sliders', label: '切换明暗外观主题', sub: '清朗亮色 / 深色 / 跟随系统', keywords: 'theme dark light 主题 浅色 深色', action: { type: 'toggle_theme' }, baseOrder: 71 })
     push({ id: 'nav:company', group: '全局导航', icon: 'sparkles', label: '返回总台对话', sub: '工作室总台与首启引导', keywords: 'home lobby 总台 首页', action: { type: 'page', page: 'company' }, baseOrder: 70 })
     push({ id: 'nav:roles', group: '全局导航', icon: 'bot', label: '团队与模型路由配置', sub: '5 专家岗位、模型分级与连接管理', keywords: 'roles team 团队 岗位', action: { type: 'page', page: 'roles' }, baseOrder: 69 })
 

@@ -33,6 +33,7 @@ const assets = {
   '/company.js':['company.js','text/javascript; charset=utf-8'],
   '/messenger.js':['messenger.js','text/javascript; charset=utf-8'],
   '/app.js':['app.js','text/javascript; charset=utf-8'],
+  '/i18n.js':['i18n.js','text/javascript; charset=utf-8'],
 } as const
 
 function json(response: ServerResponse, status: number, value: unknown) {
@@ -73,8 +74,11 @@ function openStudio(root: string) {
   }
 }
 
-export async function startApp(root: string, port = 0) {
+export async function startApp(root: string, port = 0, options: { demo?: boolean } = {}) {
   const primary = openStudio(root)
+  if (options.demo || process.env.BENCH_DEMO === '1') {
+    primary.store.seedInteractiveDemoProject(root)
+  }
   const studios = new Map([['default',primary]])
   const closeStudios = () => Promise.all([...studios.values()].map(studio=>studio.close()))
   function loadStudios() {
@@ -102,13 +106,18 @@ export async function startApp(root: string, port = 0) {
       if (request.method === 'GET' && Array.isArray(asset)) {
         const [file,type] = asset
         let body = readFileSync(new URL(file,ui),'utf8')
-        if (file === 'index.html') body = body.replace('__HARNESS_SESSION_TOKEN__',token)
+        if (file === 'index.html') {
+          const defaultLang = process.env.BENCH_LANG === 'en' ? 'en' : 'zh'
+          body = body
+            .replace('__HARNESS_SESSION_TOKEN__',token)
+            .replace('__HARNESS_DEFAULT_LANG__', defaultLang)
+        }
         response.writeHead(200,{'Content-Type':type})
         response.end(body)
         return
       }
       if (request.method === 'GET' && url.pathname === '/api/health') {
-        return json(response, 200, { ok: true, service: 'bench-studio', version: '0.49.0', node: process.version })
+        return json(response, 200, { ok: true, service: 'bench-studio', version: '0.50.0', node: process.version })
       }
       if (request.method === 'GET' && url.pathname === '/api/prototype-view') {
         const auth = request.headers['x-harness-session'] ?? url.searchParams.get('token')
@@ -273,6 +282,10 @@ export async function startApp(root: string, port = 0) {
           const result = primary.store.registerStudio(commandId,args)
           loadStudios()
           return json(response,200,result)
+        }
+        if (action === 'loadDemoProject') {
+          const seeded = store.seedInteractiveDemoProject(root)
+          return json(response, 200, seeded)
         }
         if (action === 'companyIssue') return json(response,200,store.issueProject(commandId,args))
         if (action.startsWith('company')) {

@@ -16,6 +16,7 @@ import { planningSkills, resolveConstitution } from './presets.ts'
 import { analysisPacket, analysisProtocol, canonicalizePlanRules, correctionPacket, extractJsonObject, maxAnalysisAttempts, reviewAnalysis } from './analysis-loop.ts'
 import type { AnalysisKind } from './presets.ts'
 import { classifyConnectionProvenance, estimateRunCostUsd } from './agent-loop.ts'
+import { ensureDemoProjectSeeded } from './demo-seed.ts'
 import type { LLMAttestation, LLMCallKind, NativeConnection, UpstreamRepo } from './agent-loop.ts'
 import { loadRepoAgentInstructions } from './repo-instructions.ts'
 import { pickEscalationModel } from './model-tiers.ts'
@@ -5834,5 +5835,9 @@ export class TeamStore extends CompanyStore {
       scheduledRuns,
       gateMode,
     }
+  }
+
+  seedInteractiveDemoProject(demoRootParent?: string) {
+    return ensureDemoProjectSeeded(this, this.db, demoRootParent || this.storageDir)
   }
 }

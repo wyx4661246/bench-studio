@@ -2,7 +2,8 @@
 <html lang="zh-CN" data-ds-skin="crisp-saas"><head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="harness-session" content="__HARNESS_SESSION_TOKEN__">
-  <title>Bench HARNESS</title>
+  <meta name="harness-lang" content="__HARNESS_DEFAULT_LANG__">
+  <title>Bench Studio</title>
   <link rel="stylesheet" href="/ui-kit.css">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
@@ -39,7 +40,10 @@
           <span class="dsh-user-dot" aria-hidden="true">B</span>
           <span id="theme-toggle-label">跟随系统</span>
         </button>
-        <button type="button" data-page="settings" class="dsh-version-pill" id="dsh-gateway-pill">全局配置</button>
+        <div class="dsh-foot-right">
+          <button type="button" id="lang-toggle" class="dsh-lang-btn" title="Switch Language (EN / 中文)" aria-label="Switch Language"><span id="lang-toggle-label">中文</span></button>
+          <button type="button" data-page="settings" class="dsh-version-pill" id="dsh-gateway-pill">全局配置</button>
+        </div>
       </footer>
     </aside>
 

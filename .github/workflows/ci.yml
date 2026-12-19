@@ -42,3 +42,6 @@ jobs:
 
       - name: Run full test suite (unit + HTTP E2E + CDP quality gates)
         run: npm test
+
+      - name: Run reproducible harness benchmark suite
+        run: node benchmarks/run-eval.mjs --no-save

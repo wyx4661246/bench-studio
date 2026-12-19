@@ -1,0 +1,56 @@
+{
+  "schemaVersion": "bench.eval.v1",
+  "measuredAt": "2026-12-19T14:44:20.627Z",
+  "nodeVersion": "v22.22.2",
+  "platform": "darwin/arm64",
+  "summary": {
+    "totalScenarios": 5,
+    "baselineScore": "0/5",
+    "harnessScore": "5/5",
+    "baselineCatchRatePct": 0,
+    "harnessCatchRatePct": 100,
+    "parallelReadSpeedup": 3.16
+  },
+  "scenarios": [
+    {
+      "id": "E1",
+      "name": "Anti-Stub & Placeholder Interception",
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Baseline syntax check missed (false); Bench caught 3 violations"
+    },
+    {
+      "id": "E2",
+      "name": "M2 QA Contract SHA-256 Tamper Lock",
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Baseline node --test passed tampered suite (true); Bench blocked: 锁定契约发生变化：test/contract.test.mjs"
+    },
+    {
+      "id": "E3",
+      "name": "Silent Mock Drift & Infra Fail-Fast Gate",
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Baseline HTTP 200 missed drift (true); Bench caught 1 expired mock + 4 infra violations"
+    },
+    {
+      "id": "E4",
+      "name": "Chrome CDP Runtime & Design Craft Gate",
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Baseline HTTP 200 passed (true); Bench CDP caught 1 console err + rawMarkdown(1)/contrast(1)/slop(0)"
+    },
+    {
+      "id": "E5",
+      "name": "Parallel Read-Only Tool Batching Speedup",
+      "baselineMs": 199,
+      "harnessMs": 63,
+      "speedup": 3.16,
+      "parallelBatches": 1,
+      "parallelCalls": 4,
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Sequential: 199ms -> Bench Parallel Read Batch: 63ms (3.16x faster, write barrier preserved)"
+    }
+  ]
+}

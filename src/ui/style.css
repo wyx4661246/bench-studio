@@ -3034,6 +3034,29 @@ dialog.cmdk-dialog::backdrop {
   font-size: 10.5px;
 }
 .cmdk-empty { padding: 24px 12px; text-align: center; }
+.dsh-foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+#studio-messenger .dsh-lang-btn {
+  min-height: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--ds-border-subtle);
+  background: var(--ds-bg-surface);
+  color: var(--ds-ink-secondary);
+  font-family: var(--ds-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#studio-messenger .dsh-lang-btn:hover {
+  border-color: var(--ds-border-strong);
+  color: var(--ds-ink-primary);
+}
 @media (max-width: 820px) {
   .lh-obs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

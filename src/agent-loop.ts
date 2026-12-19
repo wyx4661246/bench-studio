@@ -68,6 +68,12 @@ export type LLMAttestation = {
   httpCalls: number
   promptTokens: number
   completionTokens: number
+  cachedInputTokens?: number
+  cacheCreationTokens?: number
+  cacheHitRate?: number
+  estimatedCostUsd?: number
+  parallelToolBatches?: number
+  parallelToolCalls?: number
   totalTokens: number
   elapsedMs: number
   quotaStepDownCount: number
@@ -78,6 +84,99 @@ export type LLMAttestation = {
   remainingBalance?: string
   requiredPreDeduct?: string
   noMockFallback?: boolean
+}
+
+export const PARALLEL_READONLY_TOOLS = new Set<string>([
+  'read_file',
+  'list_dir',
+  'find_files',
+  'search_text',
+  'git_status',
+  'git_diff',
+  'os_info',
+  'load_skill',
+  'web_fetch',
+  'web_search',
+])
+
+/**
+ * Transparent public-rate cost estimate (USD per 1M tokens) for observability dashboards.
+ * Local Ollama / loopback connections report $0.
+ */
+export function estimateRunCostUsd(
+  model: string,
+  usage: {
+    promptTokens?: number
+    completionTokens?: number
+    cachedInputTokens?: number
+    totalTokens?: number
+    callKind?: LLMCallKind
+  },
+): number {
+  if (usage.callKind === 'local_ollama' || usage.callKind === 'loopback_or_mock') return 0
+  const m = String(model || '').toLowerCase()
+  const prompt = Math.max(0, Number(usage.promptTokens ?? 0))
+  const completion = Math.max(0, Number(usage.completionTokens ?? 0))
+  const total = Math.max(0, Number(usage.totalTokens ?? 0))
+  const effPrompt = prompt || Math.round(total * 0.78)
+  const effCompletion = completion || Math.max(0, total - effPrompt)
+  const cached = Math.min(effPrompt, Math.max(0, Number(usage.cachedInputTokens ?? 0)))
+  const uncachedPrompt = Math.max(0, effPrompt - cached)
+
+  // Public USD / 1M token reference rates: [inputUncached, inputCached, output]
+  let rates: [number, number, number] = [0.5, 0.1, 1.5]
+  if (/deepseek.*flash|v4.*flash/i.test(m)) rates = [0.14, 0.028, 0.42]
+  else if (/deepseek.*reasoner|deepseek-r1|deepseek-v4-pro/i.test(m)) rates = [0.55, 0.14, 2.19]
+  else if (/deepseek/i.test(m)) rates = [0.27, 0.07, 1.1]
+  else if (/claude.*opus/i.test(m)) rates = [15.0, 1.5, 75.0]
+  else if (/claude.*sonnet/i.test(m)) rates = [3.0, 0.3, 15.0]
+  else if (/claude.*haiku/i.test(m)) rates = [0.8, 0.08, 4.0]
+  else if (/gpt-4o-mini|gpt-5-mini|o4-mini/i.test(m)) rates = [0.15, 0.075, 0.6]
+  else if (/gpt-4o|gpt-5|o3/i.test(m)) rates = [2.5, 1.25, 10.0]
+  else if (/gemini.*flash/i.test(m)) rates = [0.15, 0.0375, 0.6]
+  else if (/gemini.*pro/i.test(m)) rates = [1.25, 0.31, 10.0]
+
+  const usd = (uncachedPrompt * rates[0] + cached * rates[1] + effCompletion * rates[2]) / 1_000_000
+  return Math.round(usd * 10000) / 10000
+}
+
+export async function executeToolCallsBatch<TCall extends { name: string }, TResult>(
+  toolCalls: readonly TCall[],
+  runOne: (tc: TCall, index: number) => Promise<TResult>,
+  options?: {
+    onParallelBatch?: (batch: TCall[]) => void
+    shouldStopAfter?: (res: TResult) => boolean
+  },
+): Promise<{ results: { call: TCall; result: TResult }[]; parallelBatches: number; parallelCalls: number }> {
+  const results: { call: TCall; result: TResult }[] = []
+  let parallelBatches = 0
+  let parallelCalls = 0
+  let i = 0
+  while (i < toolCalls.length) {
+    if (PARALLEL_READONLY_TOOLS.has(toolCalls[i].name)) {
+      let end = i
+      while (end < toolCalls.length && PARALLEL_READONLY_TOOLS.has(toolCalls[end].name)) end++
+      const slice = toolCalls.slice(i, end)
+      if (slice.length >= 2) {
+        parallelBatches++
+        parallelCalls += slice.length
+        options?.onParallelBatch?.(slice)
+        const settled = await Promise.all(slice.map((tc, offset) => runOne(tc, i + offset)))
+        for (let k = 0; k < slice.length; k++) {
+          results.push({ call: slice[k], result: settled[k] })
+          if (options?.shouldStopAfter?.(settled[k])) return { results, parallelBatches, parallelCalls }
+        }
+        i = end
+        continue
+      }
+    }
+    const tc = toolCalls[i]
+    const res = await runOne(tc, i)
+    results.push({ call: tc, result: res })
+    if (options?.shouldStopAfter?.(res)) return { results, parallelBatches, parallelCalls }
+    i++
+  }
+  return { results, parallelBatches, parallelCalls }
 }
 
 export type AgentLoopOptions = {
@@ -111,6 +210,8 @@ type ProviderResponse = {
   tokens?: number
   promptTokens?: number
   completionTokens?: number
+  cachedInputTokens?: number
+  cacheCreationTokens?: number
   requestId?: string
   quotaStepDown?: boolean
   finishReason?: string
@@ -1086,6 +1187,7 @@ async function parseOpenAISSE(
   let tokens = 0
   let promptTokens = 0
   let completionTokens = 0
+  let cachedInputTokens = 0
   let requestId = res.headers.get('x-request-id') ?? undefined
   let finishReason: string | undefined
   const calls = new Map<number, { id: string; name: string; args: string }>()
@@ -1105,10 +1207,18 @@ async function parseOpenAISSE(
       try { chunk = JSON.parse(payload) } catch { continue }
       if (!requestId && typeof chunk.id === 'string' && chunk.id) requestId = chunk.id
       if (typeof chunk.model === 'string') model = chunk.model
-      const usage = chunk.usage as { total_tokens?: number; prompt_tokens?: number; completion_tokens?: number } | undefined
+      const usage = chunk.usage as {
+        total_tokens?: number
+        prompt_tokens?: number
+        completion_tokens?: number
+        prompt_cache_hit_tokens?: number
+        prompt_tokens_details?: { cached_tokens?: number }
+      } | undefined
       if (usage?.total_tokens) tokens = usage.total_tokens
       if (usage?.prompt_tokens) promptTokens = usage.prompt_tokens
       if (usage?.completion_tokens) completionTokens = usage.completion_tokens
+      const chunkCached = usage?.prompt_cache_hit_tokens ?? usage?.prompt_tokens_details?.cached_tokens
+      if (typeof chunkCached === 'number' && chunkCached > 0) cachedInputTokens = chunkCached
       const choice0 = (chunk.choices as { delta?: Record<string, unknown>; finish_reason?: string | null }[] | undefined)?.[0]
       if (choice0?.finish_reason) finishReason = choice0.finish_reason
       const delta = choice0?.delta
@@ -1154,6 +1264,7 @@ async function parseOpenAISSE(
     tokens: tokens || (promptTokens + completionTokens) || undefined,
     promptTokens: promptTokens || undefined,
     completionTokens: completionTokens || undefined,
+    cachedInputTokens: cachedInputTokens || undefined,
     requestId,
     finishReason,
   }
@@ -1252,7 +1363,13 @@ async function callOpenAICompatible(
   const data = JSON.parse(raw) as {
     id?: string
     model?: string
-    usage?: { total_tokens?: number; prompt_tokens?: number; completion_tokens?: number }
+    usage?: {
+      total_tokens?: number
+      prompt_tokens?: number
+      completion_tokens?: number
+      prompt_cache_hit_tokens?: number
+      prompt_tokens_details?: { cached_tokens?: number }
+    }
     choices?: { finish_reason?: string; message?: { content?: string | null; reasoning_content?: string; tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[] } }[]
   }
   const choice0 = data.choices?.[0]
@@ -1277,6 +1394,7 @@ async function callOpenAICompatible(
     tokens: data.usage?.total_tokens ?? ((data.usage?.prompt_tokens ?? 0) + (data.usage?.completion_tokens ?? 0) || undefined),
     promptTokens: data.usage?.prompt_tokens,
     completionTokens: data.usage?.completion_tokens,
+    cachedInputTokens: data.usage?.prompt_cache_hit_tokens ?? data.usage?.prompt_tokens_details?.cached_tokens,
     requestId: headerReqId || data.id,
     quotaStepDown: quotaStepDown || undefined,
     finishReason: choice0?.finish_reason,
@@ -1323,7 +1441,12 @@ async function callAnthropic(
   const data = JSON.parse(raw) as {
     id?: string
     model?: string
-    usage?: { input_tokens?: number; output_tokens?: number }
+    usage?: {
+      input_tokens?: number
+      output_tokens?: number
+      cache_read_input_tokens?: number
+      cache_creation_input_tokens?: number
+    }
     content?: { type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }[]
   }
   const textParts: string[] = []
@@ -1343,6 +1466,8 @@ async function callAnthropic(
     tokens: (data.usage?.input_tokens ?? 0) + (data.usage?.output_tokens ?? 0),
     promptTokens: data.usage?.input_tokens,
     completionTokens: data.usage?.output_tokens,
+    cachedInputTokens: data.usage?.cache_read_input_tokens,
+    cacheCreationTokens: data.usage?.cache_creation_input_tokens,
     requestId: res.headers.get('x-request-id') ?? data.id,
   }
 }
@@ -1437,6 +1562,10 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
   let totalTokens = 0
   let promptTokens = 0
   let completionTokens = 0
+  let cachedInputTokens = 0
+  let cacheCreationTokens = 0
+  let parallelToolBatches = 0
+  let parallelToolCalls = 0
   let httpCalls = 0
   let quotaStepDownCount = 0
   let sampleRequestId: string | undefined
@@ -1451,6 +1580,16 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
       model: opts.connection.model,
       returnedModel,
     })
+    const cacheHitRate = promptTokens > 0
+      ? Math.round((Math.min(promptTokens, cachedInputTokens) / promptTokens) * 1000) / 10
+      : 0
+    const estimatedCostUsd = estimateRunCostUsd(returnedModel || opts.connection.model, {
+      promptTokens,
+      completionTokens,
+      cachedInputTokens,
+      totalTokens,
+      callKind: prov.callKind,
+    })
     return {
       callKind: prov.callKind,
       isMockOrLoopback: prov.isMockOrLoopback,
@@ -1461,6 +1600,11 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
       httpCalls,
       promptTokens,
       completionTokens,
+      cachedInputTokens,
+      ...(cacheCreationTokens > 0 ? { cacheCreationTokens } : {}),
+      cacheHitRate,
+      estimatedCostUsd,
+      ...(parallelToolBatches > 0 ? { parallelToolBatches, parallelToolCalls } : {}),
       totalTokens,
       elapsedMs: Date.now() - loopStartedAt,
       quotaStepDownCount,
@@ -1492,6 +1636,8 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
     if (reply.tokens) totalTokens += reply.tokens
     if (reply.promptTokens) promptTokens += reply.promptTokens
     if (reply.completionTokens) completionTokens += reply.completionTokens
+    if (reply.cachedInputTokens) cachedInputTokens += reply.cachedInputTokens
+    if (reply.cacheCreationTokens) cacheCreationTokens += reply.cacheCreationTokens
     if (reply.quotaStepDown) quotaStepDownCount++
     if (!sampleRequestId && reply.requestId) sampleRequestId = reply.requestId
     if (reply.model) returnedModel = reply.model
@@ -1512,6 +1658,28 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
       return { answer: lastText, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
     }
 
+    const runStepTools = async () => {
+      const batchRun = await executeToolCallsBatch(
+        reply.toolCalls,
+        async tc => {
+          opts.onEvent?.('tool', `[第 ${step} 步] 调用 ${tc.name}(${JSON.stringify(tc.arguments).slice(0, 220)})`)
+          const res = await executeTool(tc, opts)
+          if (res.touched) touchedFiles.add(res.touched)
+          opts.onEvent?.('tool', `[第 ${step} 步] ${tc.name} → ${res.output.slice(0, 300)}`)
+          return res
+        },
+        {
+          onParallelBatch: batch => {
+            opts.onEvent?.('tool', `[第 ${step} 步] ⚡ 并行执行 ${batch.length} 项只读工具：${batch.map(b => b.name).join(' · ')}`)
+          },
+          shouldStopAfter: res => Boolean(res.submitted),
+        },
+      )
+      parallelToolBatches += batchRun.parallelBatches
+      parallelToolCalls += batchRun.parallelCalls
+      return batchRun.results
+    }
+
     if (isAnthropic) {
       const assistantContent: Record<string, unknown>[] = []
       if (reply.text) assistantContent.push({ type: 'text', text: reply.text })
@@ -1519,12 +1687,9 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
         assistantContent.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments })
       }
       messages.push({ role: 'assistant', content: assistantContent })
+      const executed = await runStepTools()
       const toolResults: Record<string, unknown>[] = []
-      for (const tc of reply.toolCalls) {
-        opts.onEvent?.('tool', `[第 ${step} 步] 调用 ${tc.name}(${JSON.stringify(tc.arguments).slice(0, 220)})`)
-        const res = await executeTool(tc, opts)
-        if (res.touched) touchedFiles.add(res.touched)
-        opts.onEvent?.('tool', `[第 ${step} 步] ${tc.name} → ${res.output.slice(0, 300)}`)
+      for (const { call: tc, result: res } of executed) {
         if (res.submitted) return { answer: res.submitted, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
         toolResults.push({ type: 'tool_result', tool_use_id: tc.id, content: res.output })
       }
@@ -1540,11 +1705,8 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
           function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
         })),
       })
-      for (const tc of reply.toolCalls) {
-        opts.onEvent?.('tool', `[第 ${step} 步] 调用 ${tc.name}(${JSON.stringify(tc.arguments).slice(0, 220)})`)
-        const res = await executeTool(tc, opts)
-        if (res.touched) touchedFiles.add(res.touched)
-        opts.onEvent?.('tool', `[第 ${step} 步] ${tc.name} → ${res.output.slice(0, 300)}`)
+      const executed = await runStepTools()
+      for (const { call: tc, result: res } of executed) {
         if (res.submitted) return { answer: res.submitted, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
         messages.push({ role: 'tool', tool_call_id: tc.id, content: res.output })
       }

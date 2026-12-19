@@ -15,8 +15,9 @@ import type {
 import { planningSkills, resolveConstitution } from './presets.ts'
 import { analysisPacket, analysisProtocol, canonicalizePlanRules, correctionPacket, extractJsonObject, maxAnalysisAttempts, reviewAnalysis } from './analysis-loop.ts'
 import type { AnalysisKind } from './presets.ts'
-import { classifyConnectionProvenance } from './agent-loop.ts'
-import type { LLMAttestation, NativeConnection, UpstreamRepo } from './agent-loop.ts'
+import { classifyConnectionProvenance, estimateRunCostUsd } from './agent-loop.ts'
+import type { LLMAttestation, LLMCallKind, NativeConnection, UpstreamRepo } from './agent-loop.ts'
+import { loadRepoAgentInstructions } from './repo-instructions.ts'
 import { pickEscalationModel } from './model-tiers.ts'
 import { detectRepoBrownfield } from './quality-gates.ts'
 import { ARCH_DECISION_CATALOG, ORTHOGONAL_PRIMITIVES, SCALE_TIER_META, composeProductSpecialistsForGoal, composeSpecialistsForGoal, computeArchFlowCoverage, computeArchFlowDiff, computeArchitectureQualityScore, defaultArchitectureChoices, formatScaleProfilePrompt, planSlicesFromArchitectureFlow, planVerticalStorySlices } from './specialists.ts'
@@ -2116,12 +2117,113 @@ export class TeamStore extends CompanyStore {
       usage:(() => {
         const w = this.db.prepare('SELECT COALESCE(SUM(tokens_used),0) AS tokens, COALESCE(SUM(steps_count),0) AS steps, COUNT(*) AS count FROM work_runs WHERE project_id=?').get(projectId)
         const a = this.db.prepare('SELECT COALESCE(SUM(tokens_used),0) AS tokens, COALESCE(SUM(steps_count),0) AS steps, COUNT(*) AS count FROM analysis_runs WHERE project_id=?').get(projectId)
-        return {
-          totalTokens: Number(w?.tokens ?? 0) + Number(a?.tokens ?? 0),
-          runTokens: Number(w?.tokens ?? 0),
-          analysisTokens: Number(a?.tokens ?? 0),
-          totalSteps: Number(w?.steps ?? 0) + Number(a?.steps ?? 0),
+        const runRows = this.db.prepare('SELECT id, member_id, tokens_used, steps_count, snapshot, quality_report FROM work_runs WHERE project_id=?').all(projectId) as Record<string, unknown>[]
+        const memberNames = new Map(
+          (this.db.prepare('SELECT id, name FROM members WHERE project_id=?').all(projectId) as Record<string, unknown>[])
+            .map(m => [String(m.id), String(m.name)]),
+        )
+        let promptTokens = 0
+        let completionTokens = 0
+        let cachedInputTokens = 0
+        let estimatedCostUsd = 0
+        let parallelToolBatches = 0
+        let parallelToolCalls = 0
+        const byMemberMap = new Map<string, { memberId: string; name: string; tokens: number; steps: number; costUsd: number; runs: number }>()
+        for (const rr of runRows) {
+          const toks = Number(rr.tokens_used ?? 0)
+          const stps = Number(rr.steps_count ?? 0)
+          let model = ''
+          let callKind: LLMCallKind | undefined
+          let attPrompt = 0
+          let attCompletion = 0
+          let attCached = 0
+          let attCost: number | null = null
+          try {
+            const snap = JSON.parse(String(rr.snapshot || '{}')) as { model?: string; nativeConnection?: { model?: string } }
+            model = String(snap.nativeConnection?.model || snap.model || '')
+          } catch { /* ignore */ }
+          try {
+            const qr = JSON.parse(String(rr.quality_report || '{}')) as {
+              llmAttestation?: {
+                promptTokens?: number
+                completionTokens?: number
+                cachedInputTokens?: number
+                estimatedCostUsd?: number
+                parallelToolBatches?: number
+                parallelToolCalls?: number
+                returnedModel?: string
+                callKind?: LLMCallKind
+              }
+              attestation?: {
+                promptTokens?: number
+                completionTokens?: number
+                cachedInputTokens?: number
+                estimatedCostUsd?: number
+                parallelToolBatches?: number
+                parallelToolCalls?: number
+                returnedModel?: string
+                callKind?: LLMCallKind
+              }
+            }
+            const att = qr?.llmAttestation ?? qr?.attestation
+            if (att) {
+              if (att.returnedModel) model = att.returnedModel
+              callKind = att.callKind
+              attPrompt = Number(att.promptTokens ?? 0)
+              attCompletion = Number(att.completionTokens ?? 0)
+              attCached = Number(att.cachedInputTokens ?? 0)
+              if (typeof att.estimatedCostUsd === 'number') attCost = att.estimatedCostUsd
+              parallelToolBatches += Number(att.parallelToolBatches ?? 0)
+              parallelToolCalls += Number(att.parallelToolCalls ?? 0)
+            }
+          } catch { /* ignore */ }
+          const effPrompt = attPrompt || Math.round(toks * 0.78)
+          const effCompletion = attCompletion || Math.max(0, toks - effPrompt)
+          promptTokens += effPrompt
+          completionTokens += effCompletion
+          cachedInputTokens += attCached
+          const cost = attCost !== null ? attCost : estimateRunCostUsd(model, {
+            promptTokens: effPrompt,
+            completionTokens: effCompletion,
+            cachedInputTokens: attCached,
+            totalTokens: toks,
+            callKind,
+          })
+          estimatedCostUsd += cost
+          const mid = String(rr.member_id || 'unknown')
+          const cur = byMemberMap.get(mid) ?? { memberId: mid, name: memberNames.get(mid) || mid, tokens: 0, steps: 0, costUsd: 0, runs: 0 }
+          cur.tokens += toks
+          cur.steps += stps
+          cur.costUsd = Math.round((cur.costUsd + cost) * 10000) / 10000
+          cur.runs += 1
+          byMemberMap.set(mid, cur)
         }
+        const analysisTokens = Number(a?.tokens ?? 0)
+        if (analysisTokens > 0) {
+          estimatedCostUsd += estimateRunCostUsd('deepseek-chat', { totalTokens: analysisTokens })
+        }
+        const cacheHitRate = promptTokens > 0
+          ? Math.round((Math.min(promptTokens, cachedInputTokens) / promptTokens) * 1000) / 10
+          : 0
+        return {
+          totalTokens: Number(w?.tokens ?? 0) + analysisTokens,
+          runTokens: Number(w?.tokens ?? 0),
+          analysisTokens,
+          totalSteps: Number(w?.steps ?? 0) + Number(a?.steps ?? 0),
+          promptTokens,
+          completionTokens,
+          cachedInputTokens,
+          cacheHitRate,
+          estimatedCostUsd: Math.round(estimatedCostUsd * 10000) / 10000,
+          parallelToolBatches,
+          parallelToolCalls,
+          byMember: [...byMemberMap.values()].sort((x, y) => y.tokens - x.tokens),
+        }
+      })(),
+      repoInstructions:(() => {
+        const firstRepo = this.listRepositories(projectId)[0]
+        const targetDir = firstRepo?.directory || project.rootDirectory
+        return loadRepoAgentInstructions(targetDir).files
       })(),
       modelConnections:this.listModelConnections(),
       roleBindings:this.listRoleModelBindings(),

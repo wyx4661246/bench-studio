@@ -36,6 +36,48 @@ function renderCodeLines(text) {
   return `<div class="dsh-code-viewer"><code>${rows}</code>${tailNote}</div>`
 }
 
+function renderUnifiedDiffLines(diffText) {
+  const rawLines = String(diffText ?? '').split('\n')
+  if (!rawLines.length || (rawLines.length === 1 && !rawLines[0])) {
+    return '<div class="dsh-files-empty"><p>该文件暂无文本行差异。</p></div>'
+  }
+  let oldLn = 0
+  let newLn = 0
+  const rows = []
+  const capped = rawLines.slice(0, 2000)
+  for (const line of capped) {
+    if (line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('new file mode') || line.startsWith('deleted file mode')) {
+      rows.push(`<div class="dsh-diff-row is-meta"><span class="dsh-diff-ln"></span><span class="dsh-diff-ln"></span><span class="dsh-diff-mark"> </span><span class="dsh-diff-txt">${e(line)}</span></div>`)
+      continue
+    }
+    const hunk = line.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/)
+    if (hunk) {
+      oldLn = Number(hunk[1])
+      newLn = Number(hunk[2])
+      rows.push(`<div class="dsh-diff-row is-hunk"><span class="dsh-diff-ln">…</span><span class="dsh-diff-ln">…</span><span class="dsh-diff-mark"></span><span class="dsh-diff-txt">${e(line)}</span></div>`)
+      continue
+    }
+    if (line.startsWith('+')) {
+      const ln = newLn > 0 ? String(newLn++) : ''
+      rows.push(`<div class="dsh-diff-row is-add"><span class="dsh-diff-ln ds-num"></span><span class="dsh-diff-ln ds-num">${ln}</span><span class="dsh-diff-mark">+</span><span class="dsh-diff-txt">${e(line.slice(1)) || ' '}</span></div>`)
+    } else if (line.startsWith('-')) {
+      const ln = oldLn > 0 ? String(oldLn++) : ''
+      rows.push(`<div class="dsh-diff-row is-del"><span class="dsh-diff-ln ds-num">${ln}</span><span class="dsh-diff-ln ds-num"></span><span class="dsh-diff-mark">-</span><span class="dsh-diff-txt">${e(line.slice(1)) || ' '}</span></div>`)
+    } else if (line.startsWith('\\')) {
+      rows.push(`<div class="dsh-diff-row is-meta"><span class="dsh-diff-ln"></span><span class="dsh-diff-ln"></span><span class="dsh-diff-mark"> </span><span class="dsh-diff-txt">${e(line)}</span></div>`)
+    } else {
+      const o = oldLn > 0 ? String(oldLn++) : ''
+      const n = newLn > 0 ? String(newLn++) : ''
+      const content = line.startsWith(' ') ? line.slice(1) : line
+      rows.push(`<div class="dsh-diff-row"><span class="dsh-diff-ln ds-num">${o}</span><span class="dsh-diff-ln ds-num">${n}</span><span class="dsh-diff-mark"> </span><span class="dsh-diff-txt">${e(content) || ' '}</span></div>`)
+    }
+  }
+  const tailNote = rawLines.length > 2000
+    ? `<div class="dsh-code-trunc">Diff 共 ${rawLines.length} 行，内联预览已展示前 2,000 行。</div>`
+    : ''
+  return `<div class="dsh-diff-viewer"><code>${rows.join('')}</code>${tailNote}</div>`
+}
+
 export function renderWorkspaceFilesView({
   board,
   filesState,
@@ -50,6 +92,13 @@ export function renderWorkspaceFilesView({
   const query = filesState.query || ''
   const mdMode = filesState.mdMode || 'preview'
   const error = filesState.error || ''
+  const diffReport = filesState.diffReport || null
+  const loadingDiff = Boolean(filesState.loadingDiff)
+  const activeDiffPath = filesState.activeDiffPath || ''
+  const diffRunId = filesState.diffRunId || ''
+  const diffBaseRef = filesState.diffBaseRef || ''
+  const diffHeadRef = filesState.diffHeadRef || ''
+  const repoInstructions = listing?.repoInstructions ?? board.repoInstructions ?? []
 
   const allEntries = listing?.entries ?? []
   const artifacts = (listing?.artifacts ?? board.artifacts ?? [])
@@ -130,7 +179,66 @@ export function renderWorkspaceFilesView({
   let readerHeadHtml = ''
   let readerBodyHtml = ''
 
-  if (loadingFile) {
+  const diffFiles = (diffReport?.files ?? []).filter(df => !qLower || df.path.toLowerCase().includes(qLower))
+  const selectedDiffFile = filter === 'diff'
+    ? (diffFiles.find(f => f.path === activeDiffPath) ?? diffFiles[0] ?? null)
+    : null
+
+  if (filter === 'diff') {
+    if (loadingDiff) {
+      readerBodyHtml = '<div class="dsh-files-empty"><span>正在计算 Git 变更 Diff…</span></div>'
+    } else if (error) {
+      readerBodyHtml = `<div class="dsh-files-empty"><p>${e(error)}</p></div>`
+    } else if (!diffReport?.isGitRepo) {
+      readerBodyHtml = `<div class="dsh-files-empty">
+        ${dsIcon('gitBranch', 26)}
+        <h3>当前目录尚未初始化 Git 仓库</h3>
+        <p>绑定 Git 代码仓库后，可在此逐行审阅工作区改动或任意切片提交的红绿 Diff。</p>
+      </div>`
+    } else if (!selectedDiffFile) {
+      readerBodyHtml = `<div class="dsh-files-empty">
+        ${dsIcon('checkCircle', 26)}
+        <h3>${diffReport.mode === 'commit_range' ? '该提交范围内无文本变更' : '当前工作区干净（0 项未提交变更）'}</h3>
+        <p>${diffReport.branch ? `分支 <code>${e(diffReport.branch)}</code> · HEAD <code>${e(diffReport.headSha || '-')}</code>` : '所有改动已提交。'}</p>
+        <div class="row">
+          ${diffReport.headSha ? `<button type="button" class="sm-primary" data-diff-latest-commit="1">${dsIcon('gitBranch', 13)}<span>审阅最近一次提交 Diff (HEAD~1..HEAD)</span></button>` : ''}
+          ${diffReport.mode === 'commit_range' ? `<button type="button" class="secondary" data-diff-reset-worktree="1">切回当前工作区 Diff</button>` : ''}
+        </div>
+      </div>`
+    } else {
+      const crumbs = selectedDiffFile.path.split('/').map((seg, i, arr) =>
+        i === arr.length - 1 ? `<strong>${e(seg)}</strong>` : `<span>${e(seg)}</span><span class="dsh-crumb-sep">/</span>`,
+      ).join('')
+      const rangeLabel = diffReport.mode === 'commit_range'
+        ? `${diffReport.baseRef ? `${diffReport.baseRef.slice(0, 8)}..` : ''}${diffReport.headRef.slice(0, 12)}`
+        : `工作区 (${diffReport.branch || 'HEAD'})`
+      readerHeadHtml = `<header class="dsh-reader-head">
+        <div class="dsh-reader-meta">
+          <div class="dsh-file-crumbs">${dsIcon('gitBranch', 14)}${crumbs}</div>
+          <div class="dsh-reader-stats ds-num">
+            <span class="dsh-diff-badge is-${selectedDiffFile.status === 'D' ? 'del' : selectedDiffFile.status === 'M' ? 'mod' : 'add'}">${e(selectedDiffFile.status === '?' ? 'NEW' : selectedDiffFile.status)}</span>
+            <span class="dsh-diff-stat-add">+${selectedDiffFile.additions}</span>
+            <span class="dsh-diff-stat-del">-${selectedDiffFile.deletions}</span>
+            <span>·</span>
+            <span>${e(rangeLabel)}</span>
+            ${diffRunId ? '<span class="hero-meta-chip is-blue">切片提交审阅</span>' : ''}
+          </div>
+        </div>
+        <div class="dsh-reader-actions">
+          ${(diffReport.mode === 'commit_range' || diffRunId || diffBaseRef || diffHeadRef)
+            ? `<button type="button" class="ghost" data-diff-reset-worktree="1">工作区 Diff</button>`
+            : (diffReport.headSha ? `<button type="button" class="ghost" data-diff-latest-commit="1">最近提交 Diff</button>` : '')}
+          ${selectedDiffFile.status !== 'D'
+            ? `<button type="button" class="secondary" data-select-file="${e(selectedDiffFile.path)}">${dsIcon('code', 13)}<span>查看源码</span></button>`
+            : ''}
+          <button type="button" class="secondary" data-host-open="${e(selectedDiffFile.path)}" data-open-mode="editor">${dsIcon('external', 13)}<span>编辑器</span></button>
+        </div>
+      </header>`
+      readerBodyHtml = selectedDiffFile.isBinary
+        ? `<div class="dsh-files-empty"><h3>二进制文件变更（${e(selectedDiffFile.path)}）</h3><p>${e(selectedDiffFile.diff || '不支持文本 Diff 预览')}</p></div>`
+        : renderUnifiedDiffLines(selectedDiffFile.diff)
+    }
+  } else if (loadingFile) {
     readerBodyHtml = `<div class="dsh-files-empty"><span>正在读取文件内容…</span></div>`
   } else if (error) {
     readerBodyHtml = `<div class="dsh-files-empty"><p>${e(error)}</p></div>`
@@ -250,21 +358,43 @@ export function renderWorkspaceFilesView({
       </div>
 
       <div class="dsh-files-search-wrap">
-        <input type="search" class="dsh-files-search" data-files-search="1" value="${e(query)}" placeholder="过滤文件名或路径…" aria-label="过滤文件名或路径">
+        <input type="search" class="dsh-files-search" data-files-search="1" value="${e(query)}" placeholder="${filter === 'diff' ? '过滤变更文件路径…' : '过滤文件名或路径…'}" aria-label="过滤文件名或路径">
         <div class="ds-seg dsh-files-filter" role="group" aria-label="文件类型筛选">
           <button type="button" class="ds-seg-btn${filter === 'all' ? ' is-active' : ''}" data-files-filter="all">全部</button>
           <button type="button" class="ds-seg-btn${filter === 'doc' ? ' is-active' : ''}" data-files-filter="doc">文档</button>
           <button type="button" class="ds-seg-btn${filter === 'code' ? ' is-active' : ''}" data-files-filter="code">源码</button>
+          <button type="button" class="ds-seg-btn${filter === 'diff' ? ' is-active' : ''}" data-files-filter="diff">变更${diffReport?.files?.length ? ` (${diffReport.files.length})` : ''}</button>
         </div>
       </div>
 
       <div class="dsh-files-tree">
-        ${loadingList && !listing ? '<p class="empty">正在扫描项目目录…</p>' : ''}
-        ${treeGroupsHtml || (!filteredArtifacts.length && !loadingList ? '<p class="empty">当前筛选条件下暂无文件。</p>' : '')}
-        ${artifactRowsHtml}
+        ${filter === 'diff'
+          ? (loadingDiff
+              ? '<p class="empty">正在扫描 Git 变更…</p>'
+              : diffFiles.length
+                ? `<div class="dsh-diff-summary-bar ds-num">
+                    <span>${diffFiles.length} 个文件</span>
+                    <span class="dsh-diff-stat-add">+${diffReport?.totalAdditions ?? 0}</span>
+                    <span class="dsh-diff-stat-del">-${diffReport?.totalDeletions ?? 0}</span>
+                    ${diffReport?.mode === 'commit_range' ? `<span class="hero-meta-chip is-blue">${e((diffReport.headRef || '').slice(0, 8))}</span>` : ''}
+                  </div>
+                  <div class="dsh-file-items">
+                    ${diffFiles.map(df => {
+                      const isSel = selectedDiffFile?.path === df.path
+                      const stCls = df.status === 'D' ? 'del' : df.status === 'M' ? 'mod' : 'add'
+                      return `<button type="button" class="dsh-file-row${isSel ? ' is-active' : ''}" data-select-diff="${e(df.path)}" title="${e(df.path)}">
+                        <span class="dsh-diff-badge is-${stCls}">${e(df.status === '?' ? 'N' : df.status)}</span>
+                        <span class="dsh-file-name">${e(df.path)}</span>
+                        <span class="dsh-diff-mini ds-num"><b class="dsh-diff-stat-add">+${df.additions}</b><b class="dsh-diff-stat-del">-${df.deletions}</b></span>
+                      </button>`
+                    }).join('')}
+                  </div>`
+                : `<p class="empty">${diffReport?.isGitRepo ? '当前工作区无未提交变更，可点击右侧按钮查看最近提交 Diff。' : '未检测到 Git 仓库。'}</p>`)
+          : `${loadingList && !listing ? '<p class="empty">正在扫描项目目录…</p>' : ''}${treeGroupsHtml || (!filteredArtifacts.length && !loadingList ? '<p class="empty">当前筛选条件下暂无文件。</p>' : '')}${artifactRowsHtml}`}
       </div>
 
       <footer class="dsh-files-foot">
+        ${repoInstructions.length ? `<div class="dsh-repo-inst-strip">${repoInstructions.map(rf => `<button type="button" class="dsh-repo-inst-chip" data-select-file="${e(rf.path)}" title="仓库工程规范已自动注入 Agent 上下文">${dsIcon('shield', 11)}<span>${e(rf.path)}</span></button>`).join('')}</div>` : ''}
         <span class="dsh-files-root" title="${e(listing?.rootDirectory || board.project.rootDirectory || '')}">${e(compactRootLabel(listing?.rootDirectory || board.project.rootDirectory || ''))}</span>
         <button type="button" class="secondary dsh-upload-btn" data-trigger-file-upload="source">${dsIcon('upload', 13)}<span>上传本机文件</span></button>
       </footer>

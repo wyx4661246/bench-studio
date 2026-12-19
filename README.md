@@ -95,12 +95,12 @@ npm run desktop
 
 | 模块 | 能力要点 |
 | --- | --- |
-| **原生多步 Agent Loop** | 0 外部 CLI 依赖，支持 OpenAI 兼容网关、Anthropic Claude 与本机 Ollama；流式 SSE 输出、32K 推理思考、上下文压缩、自动重试与 3 级模型路由（`L3 旗舰推理` / `L2 均衡主力` / `L1 极速交互`） |
+| **原生多步 Agent Loop** | 0 外部 CLI 依赖，支持 OpenAI 兼容网关、Anthropic Claude 与本机 Ollama；流式 SSE 输出、**只读工具并发批处理（`Promise.all`）**、Prompt Cache 命中率与参考费用统计、32K 推理思考与 3 级模型路由（`L3` / `L2` / `L1`） |
 | **结构化需求与设计工作台** | Gate 0 需求澄清 → 竞品拆解与 AI 联网调研 → 结构化 PRD（业务上下文 + EARS 条款 + 追溯矩阵 + 可交互原型）→ 架构选型澄清与 L1–L4 交互沙盘 |
 | **长程切片与角色任务池** | 垂直用户故事切片（`docs/03-tasks.md`）、`M1 契约冻结 → M2 QA 锁卷 → US 切片编码`、角色个人优先级任务池（支持 P0 插队、群聊中途插话纠偏抢占、服务重启孤儿任务自动恢复） |
 | **防 Mock 漂移与热绑定** | `mock_ledger` 显式区分 `real` / `external_sandbox` / `internal_temp`，严禁将临时桩伪装为全真验收；支持 `.env` / 数据库密钥本地 AES-256-GCM 加密热绑定并自动重测转真 |
 | **确定性外环门禁** | Anti-Stub 静态拦截（拦截 TODO/空壳/占位文案）、Design Craft Gate（Geist/Linear 工艺与对比度）、Chrome CDP 真浏览器交互冒烟、生产模式 `NODE_ENV=production` Fail-Fast 校验 |
-| **安全文件工作台与工具生态** | 严格 `realpathSync` 目录边界限制（屏蔽 `.git` / `node_modules` / `.env*` / `*.sqlite*` / 私钥），内置 17 项受控 OS 工具 + Stdio MCP 挂载 + 渐进式 `SKILL.md` 技能加载 |
+| **安全文件工作台、Diff 审阅与工具生态** | 严格 `realpathSync` 边界限制（屏蔽 `.git` / `node_modules` / `.env*` / `*.sqlite*` / 私钥），内置**红绿行级 Git Diff 审阅 + 非破坏性单切片 `git revert` 安全回滚**、`Cmd+K / Cmd+P` 全局命令与文件快搜、实时 SSE 执行轨迹流、自动继承仓库 `AGENTS.md / CLAUDE.md`，以及 17 项受控 OS 工具 + Stdio MCP + `SKILL.md` |
 
 ---
 
@@ -171,7 +171,7 @@ bench-studio/
 │   ├── skills-loader.ts        # 渐进式 SKILL.md 技能发现与加载
 │   ├── migrations/             # 002..033 增量式 SQLite schema 迁移脚本
 │   └── ui/                     # 零框架、严格 CSP（0 内联 style）前端工作台模块
-├── test/                       # 97 项单元、HTTP 端到端与无头 Chrome CDP 自动化测试
+├── test/                       # 99 项单元、HTTP 端到端与无头 Chrome CDP 自动化测试
 ├── desktop/                    # Electron 桌面壳包装入口
 ├── docs/assets/                # 实机界面预览截图
 ├── .github/workflows/ci.yml    # GitHub Actions CI（严格 tsc + 全量测试套件）

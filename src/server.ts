@@ -16,7 +16,8 @@ import { probeMCPServer } from './mcp-client.ts'
 import type { MCPToolInfo } from './mcp-client.ts'
 import { absolutePath, choice, id, integer, list, object, text } from './contracts.ts'
 import { warnNonFatal } from './safe-utils.ts'
-import { listWorkspaceFiles, openWorkspacePathOnHost, readWorkspaceFile } from './workspace-files.ts'
+import { inspectWorkspaceGitDiff, listWorkspaceFiles, openWorkspacePathOnHost, readWorkspaceFile, revertWorkspaceSliceCommit } from './workspace-files.ts'
+import { loadRepoAgentInstructions } from './repo-instructions.ts'
 
 const ui = new URL('./ui/',import.meta.url)
 const assets = {
@@ -28,6 +29,7 @@ const assets = {
   '/diagrams.js':['diagrams.js','text/javascript; charset=utf-8'],
   '/build-view.js':['build-view.js','text/javascript; charset=utf-8'],
   '/files-view.js':['files-view.js','text/javascript; charset=utf-8'],
+  '/cmdk.js':['cmdk.js','text/javascript; charset=utf-8'],
   '/company.js':['company.js','text/javascript; charset=utf-8'],
   '/messenger.js':['messenger.js','text/javascript; charset=utf-8'],
   '/app.js':['app.js','text/javascript; charset=utf-8'],
@@ -106,7 +108,7 @@ export async function startApp(root: string, port = 0) {
         return
       }
       if (request.method === 'GET' && url.pathname === '/api/health') {
-        return json(response, 200, { ok: true, service: 'bench-studio', version: '0.48.0', node: process.version })
+        return json(response, 200, { ok: true, service: 'bench-studio', version: '0.49.0', node: process.version })
       }
       if (request.method === 'GET' && url.pathname === '/api/prototype-view') {
         const auth = request.headers['x-harness-session'] ?? url.searchParams.get('token')
@@ -197,6 +199,7 @@ export async function startApp(root: string, port = 0) {
         const targetDir = pickedRepo?.directory || proj.rootDirectory || ''
         const q = url.searchParams.get('q') ?? ''
         const entries = targetDir ? listWorkspaceFiles(targetDir, { query: q }) : []
+        const repoInstructions = targetDir ? loadRepoAgentInstructions(targetDir) : { files: [], totalBytes: 0, combinedPrompt: '' }
         const artifacts = store.listStageArtifacts(pid).map(a => ({
           stage_id: a.stage_id,
           issue_id: a.issue_id,
@@ -214,7 +217,41 @@ export async function startApp(root: string, port = 0) {
           repos: repos.map(r => ({ repoId: r.repoId, directory: r.directory, baselineCommit: r.baselineCommit })),
           entries,
           artifacts,
+          repoInstructions: repoInstructions.files,
         })
+      }
+      if (request.method === 'GET' && url.pathname === '/api/git-diff') {
+        const pid = id(projectId)
+        const proj = store.getProject(pid)
+        if (!proj) return json(response, 404, { error: '项目不存在' })
+        const repos = store.listRepositories(pid)
+        const repoParam = url.searchParams.get('repo') ?? ''
+        const runParam = (url.searchParams.get('run') ?? '').trim()
+        const pathParam = url.searchParams.get('path') ?? ''
+        const pickedRepo = repoParam ? repos.find(r => r.repoId === repoParam) : repos[0]
+        let targetDir = pickedRepo?.directory || proj.rootDirectory || ''
+        let baseRef = (url.searchParams.get('base') ?? '').trim()
+        let headRef = (url.searchParams.get('head') ?? '').trim()
+        if (runParam) {
+          const detail = store.runDetail(pid, id(runParam)) as {
+            run?: { workspace?: string | null; commit_sha?: string | null; resume_commit?: string | null; snapshot?: string | null }
+          }
+          const runRow = detail?.run
+          if (!runRow) return json(response, 404, { error: '找不到该运行记录' })
+          let snapBase = ''
+          try {
+            const snap = JSON.parse(String(runRow.snapshot || '{}')) as { baselineCommit?: string; resumeCommit?: string }
+            snapBase = String(snap.resumeCommit || snap.baselineCommit || '')
+          } catch { /* ignore */ }
+          if (runRow.workspace && existsSync(String(runRow.workspace))) {
+            targetDir = String(runRow.workspace)
+          }
+          if (runRow.commit_sha) {
+            headRef = String(runRow.commit_sha)
+            baseRef = snapBase || baseRef
+          }
+        }
+        return json(response, 200, inspectWorkspaceGitDiff(targetDir, { baseRef, headRef, path: pathParam }))
       }
       if (request.method === 'GET' && url.pathname === '/api/file-content') {
         const pid = id(projectId)
@@ -368,6 +405,17 @@ export async function startApp(root: string, port = 0) {
           const relPath = typeof args.path === 'string' ? args.path : ''
           const mode = args.mode ? choice(args.mode, ['reveal', 'open', 'editor'] as const) : 'reveal'
           return json(response, 200, openWorkspacePathOnHost(allowedRoots, relPath, mode))
+        }
+        if (action === 'revertRunCommit') {
+          const proj = store.getProject(projectId)
+          if (!proj) return json(response, 404, { error: '项目不存在' })
+          const repos = store.listRepositories(projectId)
+          const repoParam = typeof args.repoId === 'string' ? args.repoId.trim() : ''
+          const pickedRepo = repoParam ? repos.find(r => r.repoId === repoParam) : repos[0]
+          const targetDir = pickedRepo?.directory || proj.rootDirectory || ''
+          if (!targetDir) throw new Error('该项目尚未绑定本地 Git 仓库')
+          const commitSha = text(args.commitSha, '待回滚提交 SHA', 64)
+          return json(response, 200, revertWorkspaceSliceCommit(targetDir, commitSha))
         }
         if (action === 'probeInfraBindings') {
           if (Array.isArray(args.items) && args.items.length > 0) {

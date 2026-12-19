@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, extname, join, relative, resolve } from 'node:path'
 
@@ -254,6 +254,312 @@ export function readWorkspaceFile(allowedRoots: string[], rawRelPath: string): W
     isBinary: false,
     language,
     content: textContent,
+  }
+}
+
+export type WorkspaceDiffFile = {
+  path: string
+  status: 'M' | 'A' | 'D' | 'R' | '?'
+  additions: number
+  deletions: number
+  isBinary: boolean
+  diff: string
+  truncated: boolean
+}
+
+export type WorkspaceGitDiffReport = {
+  isGitRepo: boolean
+  rootDirectory: string
+  branch: string
+  headSha: string
+  mode: 'working_tree' | 'commit_range'
+  baseRef: string
+  headRef: string
+  files: WorkspaceDiffFile[]
+  totalAdditions: number
+  totalDeletions: number
+  truncatedFiles: number
+}
+
+const MAX_DIFF_BYTES_PER_FILE = 120 * 1024
+const MAX_DIFF_FILES = 120
+const SAFE_GIT_REF_RX = /^(?:HEAD(?:~\d+)?|[0-9a-f]{7,40})$/i
+
+function runGitText(cwd: string, args: string[], timeout = 10000): { ok: boolean; stdout: string; stderr: string } {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' }
+  delete env.GIT_DIR
+  delete env.GIT_WORK_TREE
+  delete env.GIT_COMMON_DIR
+  try {
+    const stdout = execFileSync('git', ['-C', cwd, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout,
+      maxBuffer: 8 * 1024 * 1024,
+      env,
+      encoding: 'utf8',
+    })
+    return { ok: true, stdout, stderr: '' }
+  } catch (err) {
+    const e = err as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string }
+    return {
+      ok: false,
+      stdout: typeof e.stdout === 'string' ? e.stdout : (e.stdout ? e.stdout.toString('utf8') : ''),
+      stderr: typeof e.stderr === 'string' ? e.stderr : (e.stderr ? e.stderr.toString('utf8') : (e.message ?? '')),
+    }
+  }
+}
+
+function isSensitiveRelPath(relPath: string): boolean {
+  const parts = relPath.replaceAll('\\', '/').split('/').filter(Boolean)
+  if (!parts.length) return true
+  if (parts.some(p => SKIP_DIRS.has(p) || p === '..')) return true
+  return BLOCKED_BASENAME_RX.test(parts[parts.length - 1])
+}
+
+function buildUntrackedUnifiedDiff(absRoot: string, relPath: string): { diff: string; additions: number; isBinary: boolean; truncated: boolean } {
+  try {
+    const abs = resolve(absRoot, relPath)
+    const st = statSync(abs)
+    if (!st.isFile()) return { diff: '', additions: 0, isBinary: false, truncated: false }
+    const ext = extname(relPath).toLowerCase()
+    if (BINARY_EXTS.has(ext)) return { diff: `Binary file ${relPath} added (${st.size} bytes)`, additions: 0, isBinary: true, truncated: false }
+    const buf = readFileSync(abs)
+    for (let i = 0; i < Math.min(buf.length, 4096); i++) {
+      if (buf[i] === 0) return { diff: `Binary file ${relPath} added (${st.size} bytes)`, additions: 0, isBinary: true, truncated: false }
+    }
+    const truncated = buf.length > MAX_DIFF_BYTES_PER_FILE
+    const text = (truncated ? buf.subarray(0, MAX_DIFF_BYTES_PER_FILE) : buf).toString('utf8')
+    const lines = text.split('\n')
+    const header = `--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n`
+    const body = lines.map(l => `+${l}`).join('\n')
+    return { diff: header + body, additions: lines.length, isBinary: false, truncated }
+  } catch {
+    return { diff: '', additions: 0, isBinary: false, truncated: false }
+  }
+}
+
+export function inspectWorkspaceGitDiff(
+  rootDir: string,
+  options: { baseRef?: string; headRef?: string; path?: string } = {},
+): WorkspaceGitDiffReport {
+  const empty: WorkspaceGitDiffReport = {
+    isGitRepo: false,
+    rootDirectory: rootDir || '',
+    branch: '',
+    headSha: '',
+    mode: 'working_tree',
+    baseRef: '',
+    headRef: '',
+    files: [],
+    totalAdditions: 0,
+    totalDeletions: 0,
+    truncatedFiles: 0,
+  }
+  if (!rootDir || !existsSync(rootDir)) return empty
+  let canonicalRoot: string
+  try {
+    canonicalRoot = realpathSync(resolve(rootDir))
+    if (!statSync(canonicalRoot).isDirectory()) return empty
+  } catch {
+    return empty
+  }
+
+  const topCheck = runGitText(canonicalRoot, ['rev-parse', '--is-inside-work-tree'])
+  if (!topCheck.ok || topCheck.stdout.trim() !== 'true') return { ...empty, rootDirectory: canonicalRoot }
+
+  const branchRes = runGitText(canonicalRoot, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  const headRes = runGitText(canonicalRoot, ['rev-parse', '--short=12', 'HEAD'])
+  const hasHead = headRes.ok && Boolean(headRes.stdout.trim())
+  const branch = branchRes.ok ? branchRes.stdout.trim() : ''
+  const headSha = hasHead ? headRes.stdout.trim() : ''
+
+  const rawBase = (options.baseRef ?? '').trim()
+  const rawHead = (options.headRef ?? '').trim()
+  const filterPath = (options.path ?? '').trim().replace(/^\/+/, '')
+
+  const files: WorkspaceDiffFile[] = []
+  let totalAdditions = 0
+  let totalDeletions = 0
+  let truncatedFiles = 0
+
+  if (rawHead) {
+    if (!SAFE_GIT_REF_RX.test(rawHead)) throw new Error('无效的 Git 提交标识（headRef）')
+    if (rawBase && !SAFE_GIT_REF_RX.test(rawBase)) throw new Error('无效的 Git 基线标识（baseRef）')
+    const resolvedBase = rawBase || (runGitText(canonicalRoot, ['rev-parse', '--verify', `${rawHead}~1`]).ok ? `${rawHead}~1` : '')
+    const nameStatusArgs = resolvedBase
+      ? ['diff', '--name-status', '--no-renames', resolvedBase, rawHead]
+      : ['diff-tree', '--no-commit-id', '--name-status', '-r', '--root', rawHead]
+    const numstatArgs = resolvedBase
+      ? ['diff', '--numstat', '--no-renames', resolvedBase, rawHead]
+      : ['diff-tree', '--no-commit-id', '--numstat', '-r', '--root', rawHead]
+    const nsRes = runGitText(canonicalRoot, nameStatusArgs)
+    const numRes = runGitText(canonicalRoot, numstatArgs)
+    const statsMap = new Map<string, { additions: number; deletions: number; isBinary: boolean }>()
+    for (const line of numRes.stdout.split('\n')) {
+      const m = line.match(/^(\d+|-)\t(\d+|-)\t(.+)$/)
+      if (!m) continue
+      const isBinary = m[1] === '-' || m[2] === '-'
+      statsMap.set(m[3].trim(), {
+        additions: isBinary ? 0 : Number(m[1]),
+        deletions: isBinary ? 0 : Number(m[2]),
+        isBinary,
+      })
+    }
+    const entries: { status: 'M' | 'A' | 'D' | 'R'; path: string }[] = []
+    for (const line of nsRes.stdout.split('\n')) {
+      const m = line.match(/^([MADR])[0-9]*\t(.+)$/)
+      if (!m) continue
+      const p = m[2].trim()
+      if (isSensitiveRelPath(p)) continue
+      if (filterPath && p !== filterPath) continue
+      entries.push({ status: m[1] as 'M' | 'A' | 'D' | 'R', path: p })
+    }
+    if (entries.length > MAX_DIFF_FILES) truncatedFiles = entries.length - MAX_DIFF_FILES
+    for (const ent of entries.slice(0, MAX_DIFF_FILES)) {
+      const st = statsMap.get(ent.path) ?? { additions: 0, deletions: 0, isBinary: false }
+      totalAdditions += st.additions
+      totalDeletions += st.deletions
+      const diffArgs = resolvedBase
+        ? ['diff', '--no-color', '-U3', resolvedBase, rawHead, '--', ent.path]
+        : ['show', '--no-color', '--format=', '-U3', rawHead, '--', ent.path]
+      const dRes = runGitText(canonicalRoot, diffArgs)
+      const rawDiff = dRes.stdout || ''
+      const truncated = Buffer.byteLength(rawDiff, 'utf8') > MAX_DIFF_BYTES_PER_FILE
+      const diff = truncated ? rawDiff.slice(0, MAX_DIFF_BYTES_PER_FILE) + '\n... (Diff 过长已截断)' : rawDiff
+      files.push({
+        path: ent.path,
+        status: ent.status,
+        additions: st.additions,
+        deletions: st.deletions,
+        isBinary: st.isBinary,
+        diff,
+        truncated,
+      })
+    }
+    return {
+      isGitRepo: true,
+      rootDirectory: canonicalRoot,
+      branch,
+      headSha,
+      mode: 'commit_range',
+      baseRef: resolvedBase,
+      headRef: rawHead,
+      files,
+      totalAdditions,
+      totalDeletions,
+      truncatedFiles,
+    }
+  }
+
+  // Working tree diff against HEAD (plus untracked files)
+  const porcelain = runGitText(canonicalRoot, ['status', '--porcelain=v1', '-uall'])
+  const numstatArgs = hasHead ? ['diff', '--numstat', 'HEAD'] : ['diff', '--numstat']
+  const numRes = runGitText(canonicalRoot, numstatArgs)
+  const statsMap = new Map<string, { additions: number; deletions: number; isBinary: boolean }>()
+  for (const line of numRes.stdout.split('\n')) {
+    const m = line.match(/^(\d+|-)\t(\d+|-)\t(.+)$/)
+    if (!m) continue
+    const isBinary = m[1] === '-' || m[2] === '-'
+    statsMap.set(m[3].trim(), {
+      additions: isBinary ? 0 : Number(m[1]),
+      deletions: isBinary ? 0 : Number(m[2]),
+      isBinary,
+    })
+  }
+
+  const candidates: { status: 'M' | 'A' | 'D' | 'R' | '?'; path: string }[] = []
+  for (const line of porcelain.stdout.split('\n')) {
+    if (line.length < 4) continue
+    const xy = line.slice(0, 2)
+    let p = line.slice(3).trim()
+    if (p.includes(' -> ')) p = p.split(' -> ').pop()!.trim()
+    if (p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1)
+    if (isSensitiveRelPath(p)) continue
+    if (filterPath && p !== filterPath) continue
+    const status: 'M' | 'A' | 'D' | 'R' | '?' =
+      xy === '??' ? '?' : xy.includes('A') ? 'A' : xy.includes('D') ? 'D' : xy.includes('R') ? 'R' : 'M'
+    candidates.push({ status, path: p })
+  }
+
+  if (candidates.length > MAX_DIFF_FILES) truncatedFiles = candidates.length - MAX_DIFF_FILES
+  for (const cand of candidates.slice(0, MAX_DIFF_FILES)) {
+    if (cand.status === '?') {
+      const u = buildUntrackedUnifiedDiff(canonicalRoot, cand.path)
+      totalAdditions += u.additions
+      files.push({
+        path: cand.path,
+        status: '?',
+        additions: u.additions,
+        deletions: 0,
+        isBinary: u.isBinary,
+        diff: u.diff,
+        truncated: u.truncated,
+      })
+      continue
+    }
+    const st = statsMap.get(cand.path) ?? { additions: 0, deletions: 0, isBinary: false }
+    totalAdditions += st.additions
+    totalDeletions += st.deletions
+    const diffArgs = hasHead
+      ? ['diff', '--no-color', '-U3', 'HEAD', '--', cand.path]
+      : ['diff', '--no-color', '-U3', '--', cand.path]
+    const dRes = runGitText(canonicalRoot, diffArgs)
+    const rawDiff = dRes.stdout || ''
+    const truncated = Buffer.byteLength(rawDiff, 'utf8') > MAX_DIFF_BYTES_PER_FILE
+    const diff = truncated ? rawDiff.slice(0, MAX_DIFF_BYTES_PER_FILE) + '\n... (Diff 过长已截断)' : rawDiff
+    files.push({
+      path: cand.path,
+      status: cand.status,
+      additions: st.additions,
+      deletions: st.deletions,
+      isBinary: st.isBinary,
+      diff,
+      truncated,
+    })
+  }
+
+  return {
+    isGitRepo: true,
+    rootDirectory: canonicalRoot,
+    branch,
+    headSha,
+    mode: 'working_tree',
+    baseRef: hasHead ? 'HEAD' : '',
+    headRef: 'WORKTREE',
+    files,
+    totalAdditions,
+    totalDeletions,
+    truncatedFiles,
+  }
+}
+
+export function revertWorkspaceSliceCommit(
+  repoDir: string,
+  commitSha: string,
+): { ok: true; revertedCommit: string; newHeadSha: string; message: string } {
+  const cleanSha = String(commitSha || '').trim()
+  if (!/^[0-9a-f]{7,40}$/i.test(cleanSha)) throw new Error('无效的提交哈希（需要 7–40 位十六进制 SHA）')
+  if (!repoDir || !existsSync(repoDir)) throw new Error('项目仓库目录不存在')
+  const canonicalRoot = realpathSync(resolve(repoDir))
+  const statusRes = runGitText(canonicalRoot, ['status', '--porcelain'])
+  if (!statusRes.ok) throw new Error('目标目录不是有效的 Git 仓库')
+  if (statusRes.stdout.trim()) {
+    throw new Error('仓库当前存在未提交变更，为避免覆盖本地改动，请先提交或暂存后再执行安全回滚')
+  }
+  const verifyRes = runGitText(canonicalRoot, ['rev-parse', '--verify', `${cleanSha}^{commit}`])
+  if (!verifyRes.ok) throw new Error(`仓库中找不到提交 ${cleanSha}（可能尚未同步回主仓库）`)
+  const fullSha = verifyRes.stdout.trim()
+  const revRes = runGitText(canonicalRoot, ['-c', 'commit.gpgsign=false', 'revert', '--no-edit', fullSha], 15000)
+  if (!revRes.ok) {
+    runGitText(canonicalRoot, ['revert', '--abort'])
+    throw new Error(`安全回滚存在合并冲突，已自动中止并保持仓库原状：${revRes.stderr.trim().slice(0, 220)}`)
+  }
+  const newHead = runGitText(canonicalRoot, ['rev-parse', '--short=12', 'HEAD']).stdout.trim()
+  return {
+    ok: true,
+    revertedCommit: fullSha.slice(0, 12),
+    newHeadSha: newHead,
+    message: `已通过非破坏性 git revert 安全回滚提交 ${fullSha.slice(0, 12)}，新提交为 ${newHead}`,
   }
 }
 

@@ -13,6 +13,7 @@ import {
 } from './diagrams.js'
 import {renderBuildWorkbenchView} from './build-view.js'
 import {renderWorkspaceFilesView} from './files-view.js'
+import {buildCommandPaletteItems, renderCommandPaletteHtml} from './cmdk.js'
 const token = document.querySelector('meta[name=harness-session]').content
 
 ;(() => {
@@ -89,7 +90,192 @@ const filesState = {
   query: '',
   mdMode: 'preview',
   error: '',
+  diffReport: null,
+  loadingDiff: false,
+  activeDiffPath: '',
+  diffRunId: '',
+  diffBaseRef: '',
+  diffHeadRef: '',
 }
+const liveTraceByProject = new Map()
+function pushLiveTrace(projectId, kind, body) {
+  if (!projectId) return
+  const list = liveTraceByProject.get(projectId) ?? []
+  const now = new Date()
+  const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`
+  list.push({ time, kind: String(kind || 'event'), body: String(body || '').slice(0, 320) })
+  if (list.length > 80) list.splice(0, list.length - 80)
+  liveTraceByProject.set(projectId, list)
+  const feed = byId('live-trace-feed')
+  if (feed && projectId === selected) {
+    feed.innerHTML = list.slice(-30).reverse().map(ev =>
+      `<div class="lh-trace-row is-${e(ev.kind)}"><span class="lh-trace-time ds-num">${e(ev.time)}</span><span class="lh-trace-kind">${e(ev.kind)}</span><span class="lh-trace-body">${e(ev.body)}</span></div>`,
+    ).join('')
+  }
+}
+
+async function loadProjectGitDiff(opts = {}) {
+  if (!selected) return
+  if (filesState.projectId !== selected) {
+    filesState.projectId = selected
+    filesState.diffReport = null
+    filesState.activeDiffPath = ''
+  }
+  const runId = opts.runId !== undefined ? String(opts.runId || '') : filesState.diffRunId
+  const baseRef = opts.baseRef !== undefined ? String(opts.baseRef || '') : filesState.diffBaseRef
+  const headRef = opts.headRef !== undefined ? String(opts.headRef || '') : filesState.diffHeadRef
+  filesState.diffRunId = runId
+  filesState.diffBaseRef = baseRef
+  filesState.diffHeadRef = headRef
+  filesState.loadingDiff = true
+  filesState.error = ''
+  if (page === 'files') render()
+  try {
+    const params = {}
+    if (filesState.repoId) params.repo = filesState.repoId
+    if (runId) params.run = runId
+    if (baseRef) params.base = baseRef
+    if (headRef) params.head = headRef
+    const rep = await api(scoped('git-diff', params))
+    if (filesState.projectId !== selected) return
+    filesState.diffReport = rep
+    filesState.loadingDiff = false
+    if (!filesState.activeDiffPath || !rep.files.some(f => f.path === filesState.activeDiffPath)) {
+      filesState.activeDiffPath = rep.files[0]?.path || ''
+    }
+    if (page === 'files') render()
+  } catch (err) {
+    filesState.loadingDiff = false
+    filesState.error = err?.message || String(err)
+    if (page === 'files') render()
+  }
+}
+
+const cmdkState = {
+  open: false,
+  mode: 'all',
+  query: '',
+  selectedIndex: 0,
+  items: [],
+}
+const cmdkDialog = byId('cmdk-dialog')
+
+function renderCommandPalette() {
+  if (!cmdkDialog) return
+  cmdkState.items = buildCommandPaletteItems({
+    selected,
+    board,
+    projects,
+    filesListing: filesState.projectId === selected ? filesState.listing : null,
+    mode: cmdkState.mode,
+    query: cmdkState.query,
+  })
+  if (cmdkState.selectedIndex >= cmdkState.items.length) cmdkState.selectedIndex = Math.max(0, cmdkState.items.length - 1)
+  const container = byId('cmdk-view')
+  if (!container) return
+  const activeInput = byId('cmdk-input')
+  if (!activeInput) {
+    container.innerHTML = renderCommandPaletteHtml(cmdkState)
+    const inp = byId('cmdk-input')
+    if (inp) {
+      inp.focus()
+      inp.setSelectionRange(inp.value.length, inp.value.length)
+    }
+  } else {
+    const listEl = byId('cmdk-list')
+    const tmp = document.createElement('div')
+    tmp.innerHTML = renderCommandPaletteHtml(cmdkState)
+    const freshList = tmp.querySelector('#cmdk-list')
+    if (listEl && freshList) listEl.innerHTML = freshList.innerHTML
+  }
+}
+
+async function openCommandPalette(mode = 'all') {
+  if (!cmdkDialog) return
+  cmdkState.open = true
+  cmdkState.mode = mode
+  cmdkState.query = ''
+  cmdkState.selectedIndex = 0
+  const container = byId('cmdk-view')
+  if (container) container.innerHTML = ''
+  renderCommandPalette()
+  if (!cmdkDialog.open) cmdkDialog.showModal()
+  const inp = byId('cmdk-input')
+  if (inp) inp.focus()
+  if (selected && (filesState.projectId !== selected || !filesState.listing)) {
+    try {
+      await ensureProjectFilesLoaded()
+      if (cmdkDialog.open) renderCommandPalette()
+    } catch { /* ignore */ }
+  }
+}
+
+function closeCommandPalette() {
+  cmdkState.open = false
+  if (cmdkDialog?.open) cmdkDialog.close()
+}
+
+async function runCommandPaletteItem(item) {
+  if (!item?.action) return
+  closeCommandPalette()
+  const a = item.action
+  if (a.type === 'open_file') {
+    filesState.filter = 'all'
+    if (page !== 'files') await navigate('files', selected)
+    await ensureProjectFilesLoaded()
+    await openWorkspaceFileInViewer(a.path)
+    return
+  }
+  if (a.type === 'open_artifact') {
+    await actionForm('viewArtifact', a.stageId, a.issueId || '')
+    return
+  }
+  if (a.type === 'lifecycle') {
+    if (['1', '2', '3'].includes(a.target)) {
+      activePlanStage = Number(a.target)
+      if (page !== 'flow') await navigate('flow', selected)
+      else render()
+    } else if (a.target === 'build') {
+      await navigate('runs', selected)
+    } else if (a.target === 'files') {
+      if (page !== 'files') await navigate('files', selected)
+      await ensureProjectFilesLoaded()
+    }
+    return
+  }
+  if (a.type === 'open_diff') {
+    filesState.filter = 'diff'
+    if (page !== 'files') await navigate('files', selected)
+    await loadProjectGitDiff({ runId: '', baseRef: '', headRef: '' })
+    return
+  }
+  if (a.type === 'host_open_root') {
+    const res = await perform('openProjectFile', { path: '', repoId: filesState.repoId || undefined, mode: 'reveal' })
+    announce(`已在 Finder 中定位：${res.path || res.absPath}`)
+    return
+  }
+  if (a.type === 'upload_source') {
+    fileUploadTargetMode = 'source'
+    byId('dsh-file-picker')?.click()
+    return
+  }
+  if (a.type === 'form') {
+    await actionForm(a.form, a.id || '', '')
+    return
+  }
+  if (a.type === 'toggle_theme') {
+    byId('theme-toggle')?.click()
+    return
+  }
+  if (a.type === 'page') {
+    await navigate(a.page, '')
+    return
+  }
+  if (a.type === 'project') {
+    await navigate('flow', a.projectId)
+  }
+}
+
 let pendingChatAttachments = []
 let fileUploadTargetMode = 'chat'
 
@@ -105,6 +291,11 @@ async function ensureProjectFilesLoaded(force = false) {
     filesState.query = ''
     filesState.filter = 'all'
     filesState.error = ''
+    filesState.diffReport = null
+    filesState.activeDiffPath = ''
+    filesState.diffRunId = ''
+    filesState.diffBaseRef = ''
+    filesState.diffHeadRef = ''
   }
   filesState.loadingList = true
   if (page === 'files') render()
@@ -403,7 +594,7 @@ function projectPage() {
   header({
     name: board.project.name,
     sub: `${office?.company?.name || '工作区'} · ${board.members.length} 位成员`,
-    tools: `${pvTopLink}<button type="button" class="ghost" data-host-open="" data-open-mode="reveal" title="在 Finder 中打开项目目录">${dsIcon('folderOpen', 13)}<span>打开目录</span></button><button type="button" class="ghost" data-form="infraBindingsModal">${dsIcon('plug', 13)}<span>环境</span></button><button type="button" class="ghost" data-page="team">${dsIcon('settings', 13)}<span>设置</span></button>`,
+    tools: `${pvTopLink}<button type="button" class="ghost dsh-cmdk-btn" data-open-cmdk="1" title="快捷搜文件与命令 (⌘K / ⌘P)">${dsIcon('search', 13)}<span>⌘K</span></button><button type="button" class="ghost" data-host-open="" data-open-mode="reveal" title="在 Finder 中打开项目目录">${dsIcon('folderOpen', 13)}<span>打开目录</span></button><button type="button" class="ghost" data-form="infraBindingsModal">${dsIcon('plug', 13)}<span>环境</span></button><button type="button" class="ghost" data-page="team">${dsIcon('settings', 13)}<span>设置</span></button>`,
     tabs: tabs(mainTabs, activeTop),
   })
   if (page === 'files') {
@@ -1702,11 +1893,12 @@ function studioPage(){
   const topTabs=emp?[['dm','消息'],['profile',`成长履历${empMems.length ? ' · ' + empMems.length : ''}`]]:admin?[['roles','岗位与模型'],['employees','专家名册'],['settings','插件与环境']]:global?[]:[['company','消息'],['portfolio','项目']]
   const nav=emp?topTabs.map(([k,t])=>`<button data-person="${e(person)}" data-member-tab="${k}" aria-pressed="${k===page}">${t}</button>`).join(''):tabs(topTabs,page)
   const empSub = emp ? [role.title, role.bound_model ?? role.model, empLive || (empMems.length ? `已掌握 ${empMems.length} 条个人记忆` : '可教她记住你的偏好')].join(' · ') : office.company.name
-  const headerTools = admin
+  const cmdkTopBtn = `<button type="button" class="ghost dsh-cmdk-btn" data-open-cmdk="1" title="快捷搜索与命令 (⌘K)">${dsIcon('search', 13)}<span>⌘K</span></button>`
+  const headerTools = cmdkTopBtn + (admin
     ? button('工作室名称','companyName')
     : emp
       ? button('＋ 主动巡检','companyProactiveJob',emp.id) + button('＋ 教一条记忆','companyEmployeeMemory',emp.id)
-      : (page === 'company' && briefingJob ? `<button type="button" class="ghost" data-quick-action="companyRunProactiveJob" data-id="${e(briefingJob.id)}">${dsIcon('zap', 13)}<span>巡检简报</span></button>` : '')
+      : (page === 'company' && briefingJob ? `<button type="button" class="ghost" data-quick-action="companyRunProactiveJob" data-id="${e(briefingJob.id)}">${dsIcon('zap', 13)}<span>巡检简报</span></button>` : ''))
   header({
     name,
     sub: empSub,
@@ -2082,6 +2274,7 @@ function runsView() {
     buildSliceMode,
     previewState,
     enforceRealLLM,
+    liveTraceEvents: liveTraceByProject.get(selected) ?? [],
     status,
     memberName,
     formatCommit,
@@ -2638,6 +2831,17 @@ async function actionForm(form,key,extra) {
     case 'acceptRun':
     case 'rejectRun': return openForm(form==='acceptRun'?'确认验收':'退回产物','reviewRun',form==='rejectRun'?[field('reason','退回原因',area())]:[],
       {id:key,approve:form==='acceptRun'},task(run(key)?.task_id)?.title)
+    case 'revertCommitConfirm': {
+      const sha = String(key || '').trim()
+      const label = extra ? `「${extra}」` : ''
+      return openForm(
+        '安全回滚切片提交 (git revert)',
+        'revertRunCommit',
+        [],
+        { commitSha: sha, repoId: filesState.repoId || '' },
+        `将对当前仓库执行非破坏性 \`git revert --no-edit ${sha.slice(0, 12)}\` ${label}：会生成一条可审计的新回滚提交，不重写 Git 历史；若存在合并冲突会自动中止并保持原状。`,
+      )
+    }
     case 'syncReleaseMockConfirm': {
       const mFeats = (board.features ?? []).filter(f => f.status === 'mocked_pass').map(f => `${f.id} ${f.title}`)
       const tip = [
@@ -2994,14 +3198,52 @@ document.addEventListener('click',async event => {
         return
       }
     }
+    if (data.openCmdk) {
+      await openCommandPalette('all')
+      return
+    }
+    if (data.cmdkIdx !== undefined) {
+      const it = cmdkState.items[Number(data.cmdkIdx)]
+      if (it) await runCommandPaletteItem(it)
+      return
+    }
+    if (data.openRunDiff) {
+      filesState.filter = 'diff'
+      if (page !== 'files') await navigate('files', selected)
+      await ensureProjectFilesLoaded()
+      await loadProjectGitDiff({ runId: data.openRunDiff, baseRef: '', headRef: '' })
+      return
+    }
+    if (data.openProjectDiff) {
+      filesState.filter = 'diff'
+      if (page !== 'files') await navigate('files', selected)
+      await ensureProjectFilesLoaded()
+      await loadProjectGitDiff({ runId: '', baseRef: '', headRef: '' })
+      return
+    }
+    if (data.selectDiff) {
+      filesState.activeDiffPath = data.selectDiff
+      render()
+      return
+    }
+    if (data.diffLatestCommit) {
+      await loadProjectGitDiff({ runId: '', baseRef: 'HEAD~1', headRef: 'HEAD' })
+      return
+    }
+    if (data.diffResetWorktree) {
+      await loadProjectGitDiff({ runId: '', baseRef: '', headRef: '' })
+      return
+    }
     if (data.openFile) {
       const targetPath = data.openFile
+      filesState.filter = 'all'
       if (page !== 'files') await navigate('files', selected)
       await ensureProjectFilesLoaded()
       await openWorkspaceFileInViewer(targetPath)
       return
     }
     if (data.selectFile) {
+      if (filesState.filter === 'diff') filesState.filter = 'all'
       await openWorkspaceFileInViewer(data.selectFile)
       return
     }
@@ -3019,10 +3261,19 @@ document.addEventListener('click',async event => {
     }
     if (data.filesFilter) {
       filesState.filter = data.filesFilter
+      if (data.filesFilter === 'diff') {
+        await loadProjectGitDiff({ runId: '', baseRef: '', headRef: '' })
+        return
+      }
       render()
       return
     }
     if (data.filesRefresh) {
+      if (filesState.filter === 'diff') {
+        await loadProjectGitDiff({})
+        announce('已刷新 Git 变更 Diff')
+        return
+      }
       await ensureProjectFilesLoaded(true)
       announce('已刷新项目文件树')
       return
@@ -4088,10 +4339,12 @@ function connectEventStream() {
       return
     }
     if (payload.type === 'run_event' && payload.projectId === selected) {
+      const lineBody = String(payload.body ?? (payload.tokens ? `${payload.steps} 步 · ${payload.tokens} tokens` : ''))
+      pushLiveTrace(payload.projectId, payload.kind, lineBody)
       const trace = byId('live-trace')
       if (trace) {
         trace.hidden = false
-        trace.textContent = `[实时执行 · ${payload.kind}] ${String(payload.body ?? (payload.tokens ? `${payload.steps} 步 · ${payload.tokens} tokens` : '')).slice(0, 140)}`
+        trace.textContent = `[实时执行 · ${payload.kind}] ${lineBody.slice(0, 140)}`
       }
       return
     }
@@ -4100,6 +4353,7 @@ function connectEventStream() {
       if (trace && Array.isArray(payload.todos)) {
         const done = payload.todos.filter(t => t.status === 'done').length
         const cur = payload.todos.find(t => t.status === 'in_progress')?.content ?? payload.todos.at(-1)?.content ?? ''
+        pushLiveTrace(payload.projectId, 'todo', `[${done}/${payload.todos.length}] ${cur}`)
         trace.hidden = false
         trace.textContent = `[任务清单 ${done}/${payload.todos.length}] ${cur}`
       }
@@ -4168,8 +4422,72 @@ setInterval(() => {
   )
   const intervalMs = sseHealthy ? (hasActiveWork ? 15000 : 60000) : 12000
   if (Date.now() - lastFallbackRefreshAt < intervalMs) return
-  if (['runs','approvals','chat','dm','company','floor'].includes(page) && !dialog.open && !document.querySelector('#view details[open]') && !byId('compose')?.value && !byId('view').contains(document.activeElement)) {
+  if (['runs','approvals','chat','dm','company','floor'].includes(page) && !dialog.open && !cmdkDialog?.open && !document.querySelector('#view details[open]') && !byId('compose')?.value && !byId('view').contains(document.activeElement)) {
     lastFallbackRefreshAt = Date.now()
     refresh().catch(error => announce(error.message))
   }
 }, 4000)
+
+// Global Cmd+K / Cmd+P Command & Quick-File Palette keyboard & click handlers
+document.addEventListener('keydown', ev => {
+  const isMod = ev.metaKey || ev.ctrlKey
+  const keyLower = String(ev.key || '').toLowerCase()
+  if (isMod && (keyLower === 'k' || keyLower === 'p')) {
+    ev.preventDefault()
+    if (cmdkDialog?.open && ((keyLower === 'k' && cmdkState.mode === 'all') || (keyLower === 'p' && cmdkState.mode === 'files'))) {
+      closeCommandPalette()
+    } else {
+      openCommandPalette(keyLower === 'p' ? 'files' : 'all').catch(err => announce(err.message))
+    }
+    return
+  }
+  if (!cmdkDialog?.open) return
+  if (ev.key === 'Escape') {
+    ev.preventDefault()
+    closeCommandPalette()
+    return
+  }
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault()
+    if (cmdkState.items.length) {
+      cmdkState.selectedIndex = (cmdkState.selectedIndex + 1) % cmdkState.items.length
+      renderCommandPalette()
+      cmdkDialog.querySelector('.cmdk-item.is-selected')?.scrollIntoView({ block: 'nearest' })
+    }
+    return
+  }
+  if (ev.key === 'ArrowUp') {
+    ev.preventDefault()
+    if (cmdkState.items.length) {
+      cmdkState.selectedIndex = (cmdkState.selectedIndex - 1 + cmdkState.items.length) % cmdkState.items.length
+      renderCommandPalette()
+      cmdkDialog.querySelector('.cmdk-item.is-selected')?.scrollIntoView({ block: 'nearest' })
+    }
+    return
+  }
+  if (ev.key === 'Enter') {
+    ev.preventDefault()
+    const picked = cmdkState.items[cmdkState.selectedIndex]
+    if (picked) runCommandPaletteItem(picked).catch(err => announce(err.message))
+  }
+})
+
+cmdkDialog?.addEventListener('input', ev => {
+  if (ev.target?.id === 'cmdk-input') {
+    cmdkState.query = ev.target.value
+    cmdkState.selectedIndex = 0
+    renderCommandPalette()
+  }
+})
+
+cmdkDialog?.addEventListener('click', ev => {
+  if (ev.target === cmdkDialog) {
+    closeCommandPalette()
+    return
+  }
+  const btn = ev.target.closest?.('[data-cmdk-idx]')
+  if (btn) {
+    const it = cmdkState.items[Number(btn.dataset.cmdkIdx)]
+    if (it) runCommandPaletteItem(it).catch(err => announce(err.message))
+  }
+})

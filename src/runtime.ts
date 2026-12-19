@@ -15,6 +15,7 @@ import type { ChatAction } from './company-store.ts'
 import { formatArchitecturePanoramaPrompt, formatDesignPresetPrompt, PAGE_LAYOUT_BLUEPRINTS, resolveDesignPreset } from './design-presets.ts'
 import { formatArchitectureChoicesPrompt, formatScaleProfilePrompt, SCALE_TIER_META } from './specialists.ts'
 import { classifyConnectionProvenance, runNativeAgentLoop } from './agent-loop.ts'
+import { loadRepoAgentInstructions } from './repo-instructions.ts'
 import type { LLMAttestation, UpstreamRepo } from './agent-loop.ts'
 import { extractJsonObject } from './analysis-loop.ts'
 import { MCPPool } from './mcp-client.ts'
@@ -626,6 +627,10 @@ export class Supervisor {
             ].filter(Boolean).join('\n')
           : ''
         const infraContractPrompt = formatInfraContractPrompt(snapshot.infraBindings ?? [])
+        const repoInstructions = loadRepoAgentInstructions(workspace)
+        if (repoInstructions.files.length) {
+          store.record(run.id, 'context', `自动继承仓库工程规范：${repoInstructions.files.map(f => f.path).join('、')}`)
+        }
         const userParts = [
           snapshot.revisionFeedback
             ? `【本轮返工修复指令（最高优先级 · 请直接精准 edit_file 修改目标文件，仅用 node --check 做语法自检后立即调用 submit_deliverable 交卷！严禁在内层沙箱尝试启动 HTTP 服务、curl 本地端口或搜寻 Chrome 二进制，外层门禁会自动启动真实服务并用无头 Chrome CDP 执行 1280x800 + 720x900 分屏验收）】\n${snapshot.revisionFeedback}`
@@ -633,6 +638,7 @@ export class Supervisor {
           `任务目标：${snapshot.objective}`,
           `工程标识：${snapshot.repoId}（基线 ${snapshot.baselineCommit.slice(0, 12)}）`,
           `已登记验收命令：${snapshot.commands.map(c => `${c.id} v${c.version}`).join('、') || '无'}`,
+          repoInstructions.combinedPrompt,
           verticalStoryMetaPrompt,
           uiKitPrompt,
           infraContractPrompt,

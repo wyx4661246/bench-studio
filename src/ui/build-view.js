@@ -12,6 +12,7 @@ export function renderBuildWorkbenchView({
   buildSliceMode,
   previewState,
   enforceRealLLM,
+  liveTraceEvents = [],
   status,
   memberName,
   formatCommit,
@@ -192,6 +193,12 @@ export function renderBuildWorkbenchView({
           actions.push(button('审阅 / 打回', 'stageGateReview', latestRun.id))
         } else {
           actions.push(button('通过', 'acceptRun', latestRun.id), button('退回重修', 'rejectAndRepair', latestRun.id))
+        }
+      }
+      if (latestRun.commit_sha) {
+        actions.push(`<button type="button" class="ghost" data-open-run-diff="${e(latestRun.id)}" title="在文件工作台审阅本切片红绿 Diff">${dsIcon('gitBranch', 12)}<span>Diff</span></button>`)
+        if (st === 'accepted') {
+          actions.push(`<button type="button" class="ghost" data-form="revertCommitConfirm" data-id="${e(latestRun.commit_sha)}" data-extra="${e(t.title || '')}" title="通过非破坏性 git revert 回滚该提交">回滚</button>`)
         }
       }
       if (isFail) actions.push(button('↻ 自动重修', 'rejectAndRepair', latestRun.id))
@@ -412,11 +419,57 @@ export function renderBuildWorkbenchView({
     </div>
   </details>` : ''
 
+  const usage = board.usage ?? {}
+  const repoInst = board.repoInstructions ?? []
+  const cacheRate = Number(usage.cacheHitRate ?? 0)
+  const estUsd = Number(usage.estimatedCostUsd ?? 0)
+  const parBatches = Number(usage.parallelToolBatches ?? 0)
+  const parCalls = Number(usage.parallelToolCalls ?? 0)
+  const byMember = Array.isArray(usage.byMember) ? usage.byMember : []
+  const traceCount = Array.isArray(liveTraceEvents) ? liveTraceEvents.length : 0
+  const traceListHtml = traceCount
+    ? `<div class="lh-trace-feed" id="live-trace-feed">${liveTraceEvents.slice(-30).reverse().map(ev =>
+        `<div class="lh-trace-row is-${e(ev.kind || 'tool')}"><span class="lh-trace-time ds-num">${e(ev.time || '')}</span><span class="lh-trace-kind">${e(ev.kind || 'event')}</span><span class="lh-trace-body">${e(ev.body || '')}</span></div>`,
+      ).join('')}</div>`
+    : `<div class="lh-trace-feed" id="live-trace-feed"><p class="empty">运行切片或发起分析时，这里会通过 SSE 实时滚动展示工具调用、并行读取加速、压缩与门禁事件。</p></div>`
+
+  const observatoryHtml = `<details class="arch-cov-box lh-observatory"${activeRuns.length > 0 ? ' open' : ''}>
+    <summary>
+      <span>
+        ${dsIcon('activity', 13)}
+        <b>成本、缓存与实时执行观测</b>
+        <span class="hero-meta-chip ds-num">预估费用 $${estUsd.toFixed(estUsd < 0.01 && estUsd > 0 ? 4 : 2)}</span>
+        <span class="hero-meta-chip ${cacheRate >= 20 ? 'is-ok' : ''} ds-num">Cache 命中 ${cacheRate.toFixed(1)}%</span>
+        ${parBatches > 0 ? `<span class="hero-meta-chip is-blue ds-num">⚡ 并行只读 ${parBatches} 批 (${parCalls} 次)</span>` : ''}
+        ${repoInst.length ? `<span class="hero-meta-chip is-ok">✓ 已继承 ${e(repoInst.map(r => r.path).join(' / '))}</span>` : ''}
+      </span>
+      <small>展开明细与实时流${traceCount ? ` (${traceCount})` : ''}</small>
+    </summary>
+    <div class="arch-cov-body">
+      <div class="lh-obs-grid">
+        <div class="lh-obs-stat"><span>累计总 Token</span><strong class="ds-num">${Number(usage.totalTokens || totalRunTokens || 0).toLocaleString()}</strong><small class="ds-num">输入 ${(usage.promptTokens || 0).toLocaleString()} · 输出 ${(usage.completionTokens || 0).toLocaleString()}</small></div>
+        <div class="lh-obs-stat"><span>Prompt Cache 命中</span><strong class="ds-num">${cacheRate.toFixed(1)}%</strong><small class="ds-num">命中 ${(usage.cachedInputTokens || 0).toLocaleString()} tok</small></div>
+        <div class="lh-obs-stat"><span>参考费用估算</span><strong class="ds-num">$${estUsd.toFixed(estUsd < 0.01 && estUsd > 0 ? 4 : 2)}</strong><small>按公开单价估算 · Ollama 为 $0</small></div>
+        <div class="lh-obs-stat"><span>只读工具并行加速</span><strong class="ds-num">${parBatches} 批 / ${parCalls} 次</strong><small>多文件 read/search 自动并发</small></div>
+      </div>
+      ${byMember.length ? `<div class="arch-impact-wrap"><table class="trace-table"><thead><tr><th>角色成员</th><th>执行轮次</th><th>累计步数</th><th>Token 消耗</th><th>参考费用</th></tr></thead><tbody>${byMember.map(m => `<tr><td><b>${e(m.name)}</b></td><td class="ds-num">${m.runs}</td><td class="ds-num">${m.steps}</td><td class="ds-num">${m.tokens.toLocaleString()}</td><td class="ds-num">$${Number(m.costUsd || 0).toFixed(4)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      <div class="lh-trace-box">
+        <div class="lh-trace-head">
+          <strong>实时执行与工具轨迹流 (SSE)</strong>
+          <div class="row">
+            <button type="button" class="ghost" data-open-project-diff="1">${dsIcon('gitBranch', 12)}<span>审阅当前仓库 Diff</span></button>
+          </div>
+        </div>
+        ${traceListHtml}
+      </div>
+    </div>
+  </details>`
+
   return `<section class="plan-stage-card dsh-build-stage">
     <div class="plan-stage-head">
       <div>
         <h2>长程开发与外环验收</h2>
-        <p>${e(stageText)} · 累计 <span class="ds-num">${totalRunSteps}</span> 步 / <span class="ds-num">${totalRunTokens.toLocaleString()}</span> tok · 条款 <b class="ds-num">${passingFeats}/${features.length}</b></p>
+        <p>${e(stageText)} · 累计 <span class="ds-num">${totalRunSteps}</span> 步 / <span class="ds-num">${totalRunTokens.toLocaleString()}</span> tok · 预估 <span class="ds-num">$${estUsd.toFixed(estUsd < 0.01 && estUsd > 0 ? 4 : 2)}</span> · 条款 <b class="ds-num">${passingFeats}/${features.length}</b></p>
       </div>
       <div class="row">
         ${syncRepoHtml}
@@ -428,6 +481,7 @@ export function renderBuildWorkbenchView({
     <div id="live-trace" class="live-trace"${activeRuns.length ? '' : ' hidden'}>${activeRuns.length ? '正在实时监听内置 Agent Loop 执行步骤、工具调用与外环质量门禁事件…' : ''}</div>
 
     ${compactControlsBarHtml}
+    ${observatoryHtml}
     ${waveAndBlueprintBarHtml}
     ${stageStopBannerHtml}
     ${taskPoolBoxHtml}

@@ -1,6 +1,6 @@
 {
   "name": "bench-studio",
-  "version": "0.48.0",
+  "version": "0.49.0",
   "description": "Zero-runtime-dependency local multi-agent software engineering harness & studio: structured PRD clarification, 4-view architecture blueprint, vertical story slicing, anti-mock drift ledger, and real browser quality gates.",
   "license": "MIT",
   "type": "module",

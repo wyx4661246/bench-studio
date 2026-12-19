@@ -17,7 +17,7 @@ if (!app.requestSingleInstanceLock()) {
     service = await startApp(process.env.HARNESS_DATA_DIR ?? join(app.getPath('userData'),'workspace'))
     window = new BrowserWindow({
       width:1320,height:900,minWidth:380,minHeight:560,show:false,
-      title:'Harness 工作台',
+      title:'Bench Studio',
       webPreferences:{ sandbox:true,contextIsolation:true,nodeIntegration:false },
     })
     window.webContents.setWindowOpenHandler(() => ({action:'deny'}))
@@ -29,7 +29,7 @@ if (!app.requestSingleInstanceLock()) {
     await window.loadURL(service.url)
   }).catch(async error => {
     const {dialog} = await import('electron')
-    dialog.showErrorBox('Harness 启动失败',error.message)
+    dialog.showErrorBox('Bench Studio 启动失败',error.message)
     app.quit()
   })
   app.on('window-all-closed',() => app.quit())

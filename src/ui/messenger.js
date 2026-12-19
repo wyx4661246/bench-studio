@@ -74,12 +74,23 @@ function sidebar({ office, studios, sid, page, selected, person }) {
   // Footer status pill (shows active model or Planning 2.0 badge in soft DSH blue)
   const gwPill = document.getElementById('dsh-gateway-pill')
   if (gwPill) {
-    const primaryConn = (office?.connections ?? [])[0]
-    const shortModel = primaryConn?.defaultModel
-      ? String(primaryConn.defaultModel).replace(/^deepseek-/i, 'DS-').slice(0, 14)
+    const readyConn = (office?.connections ?? []).find(c => c.credentialReady) ?? (office?.connections ?? [])[0]
+    const needsSetup = Boolean(office?.onboarding?.needsSetup)
+    const shortModel = readyConn?.defaultModel
+      ? String(readyConn.defaultModel).replace(/^deepseek-/i, 'DS-').slice(0, 14)
       : '配置模型'
-    gwPill.innerHTML = `${dsIcon('zap', 12)}<span>${esc(shortModel)}</span>`
+    gwPill.innerHTML = `${dsIcon('zap', 12)}<span>${esc(needsSetup ? '待配模型' : shortModel)}</span>`
+    gwPill.classList.toggle('is-needs-setup', needsSetup)
     gwPill.setAttribute('aria-current', String(page === 'settings'))
+    if (needsSetup) {
+      gwPill.removeAttribute('data-page')
+      gwPill.dataset.form = 'companyModelConnection'
+      gwPill.dataset.id = 'preset:deepseek'
+    } else {
+      delete gwPill.dataset.form
+      delete gwPill.dataset.id
+      gwPill.dataset.page = 'settings'
+    }
   }
 
   // Build unified DSH Workspace Tree inside #inbox
@@ -156,7 +167,7 @@ function sidebar({ office, studios, sid, page, selected, person }) {
 function resolveComposerModelLabel(board, office) {
   if (board?.connectionProvenance?.primaryModel) return board.connectionProvenance.primaryModel
   const firstConn = (office?.connections ?? [])[0]
-  return firstConn?.defaultModel || 'DeepSeek-V4-Flash'
+  return firstConn?.defaultModel || '待配置模型'
 }
 
 function resolveComposerMetricPill(board, office) {

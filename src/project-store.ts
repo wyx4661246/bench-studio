@@ -243,7 +243,11 @@ export class ProjectStore {
         }
         if (version === 31) {
           this.db.exec(readFileSync(new URL('./migrations/032-project-waves-and-blueprints.sql', import.meta.url),'utf8'))
-        } else if (version !== 32) {
+          version = 32
+        }
+        if (version === 32) {
+          this.db.exec(readFileSync(new URL('./migrations/033-model-connection-secrets.sql', import.meta.url),'utf8'))
+        } else if (version !== 33) {
           throw new Error('Unsupported project database version')
         }
       })

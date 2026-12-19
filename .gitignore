@@ -1,6 +1,12 @@
 node_modules/
 out/
+coverage/
 .DS_Store
+.env
+.env.local
+.env.*.local
+.infra-vault.key
+*.log
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

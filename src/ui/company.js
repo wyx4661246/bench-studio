@@ -1,5 +1,48 @@
 export const companyPages = {company:'工作室总览',roles:'岗位预设',employees:'员工名册',portfolio:'项目中心'}
 
+export const MODEL_PROVIDER_PRESETS = {
+  deepseek: {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    name: 'DeepSeek 主连接',
+    protocol: 'openai',
+    baseUrl: 'https://api.deepseek.com/v1',
+    credentialEnv: 'DEEPSEEK_API_KEY',
+    defaultModel: 'deepseek-chat',
+    thinking: true,
+  },
+  openai: {
+    id: 'openai',
+    label: 'OpenAI / 兼容网关',
+    name: 'OpenAI 主连接',
+    protocol: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    credentialEnv: 'OPENAI_API_KEY',
+    defaultModel: 'gpt-4o',
+    thinking: false,
+  },
+  anthropic: {
+    id: 'anthropic',
+    label: 'Anthropic Claude',
+    name: 'Claude 主连接',
+    protocol: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    credentialEnv: 'ANTHROPIC_API_KEY',
+    defaultModel: 'claude-sonnet-4-5',
+    thinking: true,
+  },
+  ollama: {
+    id: 'ollama',
+    label: '本机 Ollama（免 Key）',
+    name: '本机 Ollama',
+    protocol: 'ollama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    credentialEnv: '',
+    defaultModel: 'qwen2.5-coder:14b',
+    thinking: false,
+  },
+}
+
 const PROTOCOLS = [
   ['openai','OpenAI 兼容（DeepSeek / OpenAI / 网关）'],
   ['anthropic','Anthropic（Claude）'],
@@ -44,7 +87,9 @@ export function companyInterface({e,button,block,empty,tag,small,item,p,field,op
     const rows = conns.map(c => {
       const probeText = c.probe?.reachable === true ? `已连通 · ${c.probe.returnedModel ?? c.defaultModel}`
         : c.probe?.reachable === false ? `探测失败 · ${c.probe.error ?? ''}`
-        : c.probe?.credentialAvailable ? '凭据就绪' : c.protocol === 'ollama' ? '本机模式' : `待设置 ${c.credentialEnv}`
+        : c.hasStoredSecret ? `本地加密凭据就绪 (${c.secretPreview || '已保存'})`
+        : c.credentialReady ? (c.protocol === 'ollama' ? '本机模式就绪' : '环境变量凭据就绪')
+        : `待配置 Key（可直接编辑加密填写或设置 ${c.credentialEnv || 'API Key'}）`
       const catalogList = Array.isArray(c.catalog) ? c.catalog : []
       const chatModels = catalogList.filter(m => m.chat !== false)
       const l3Count = chatModels.filter(m => m.tier === 'L3').length
@@ -197,23 +242,40 @@ export function companyInterface({e,button,block,empty,tag,small,item,p,field,op
     switch(action) {
       case 'companyName': return openForm('工作室设置',action,[field('name','工作室名称',{value:company.name})],{expected:company.revision})
       case 'companyModelConnection': {
-        const c = connections.find(x => x.id === key)
+        const presetKey = typeof key === 'string' && key.startsWith('preset:') ? key.slice('preset:'.length) : ''
+        const preset = presetKey && Object.hasOwn(MODEL_PROVIDER_PRESETS, presetKey) ? MODEL_PROVIDER_PRESETS[presetKey] : null
+        const c = preset ? null : connections.find(x => x.id === key)
+        const defaults = c ?? preset ?? MODEL_PROVIDER_PRESETS.deepseek
         const catalogOptions = (Array.isArray(c?.catalog) ? c.catalog : []).filter(m => m.chat !== false)
         const datalist = catalogOptions.length
           ? `<datalist id="conn-model-list">${catalogOptions.map(m => `<option value="${e(m.id)}">${e(`[${m.tierLabel || m.tier || 'L2'}] ${m.id}`)}</option>`).join('')}</datalist>`
           : ''
+        const presetStrip = !c
+          ? `<div class="dsh-preset-bar" role="group" aria-label="快捷选择模型厂商">${Object.values(MODEL_PROVIDER_PRESETS).map(pr =>
+              `<button type="button" class="dsh-preset-chip${(preset?.id ?? 'deepseek') === pr.id ? ' is-active' : ''}" data-model-preset="${e(pr.id)}">${e(pr.label)}</button>`
+            ).join('')}</div>`
+          : ''
         return openForm(c ? '编辑模型连接' : '添加模型连接', action, [
-          field('name','连接名称',{value:c?.name ?? 'DeepSeek 主连接',placeholder:'例如 DeepSeek / Claude 网关'}),
-          field('protocol','接口协议',{choices:PROTOCOLS,value:c?.protocol ?? 'openai'}),
-          field('baseUrl','Base URL',{value:c?.baseUrl ?? 'https://api.deepseek.com/v1',placeholder:'https://api.deepseek.com/v1'}),
-          field('credentialEnv','API Key 环境变量名（Ollama 可留空）',{required:false,value:c?.credentialEnv ?? 'DEEPSEEK_API_KEY',placeholder:'DEEPSEEK_API_KEY'}),
-          field('defaultModel','默认模型 ID',{value:c?.defaultModel ?? 'deepseek-chat',placeholder:'deepseek-v4-pro / deepseek-reasoner / claude-sonnet-4-5',list:catalogOptions.length?'conn-model-list':''}),
+          ...(presetStrip ? [presetStrip] : []),
+          field('name','连接名称',{value:defaults.name ?? 'DeepSeek 主连接',placeholder:'例如 DeepSeek / Claude 网关'}),
+          field('protocol','接口协议',{choices:PROTOCOLS,value:defaults.protocol ?? 'openai'}),
+          field('baseUrl','Base URL',{value:defaults.baseUrl ?? 'https://api.deepseek.com/v1',placeholder:'https://api.deepseek.com/v1'}),
+          field('apiKey','API Key（推荐直接填写，AES-256-GCM 仅本机加密保存；Ollama 可留空）',{
+            type:'password',
+            required:false,
+            value:'',
+            placeholder:c?.hasStoredSecret ? `已本机加密保存（${c.secretPreview || '***'}），留空保持不变` : 'sk-...（留空则自动读取下方环境变量）',
+            help:'密钥仅保存在本机应用数据目录，绝不写入项目代码仓库或提交记录。',
+          }),
+          field('credentialEnv','或使用环境变量名（可选，优先于本地保存密钥）',{required:false,value:defaults.credentialEnv ?? '',placeholder:'DEEPSEEK_API_KEY'}),
+          field('defaultModel','默认模型 ID',{value:defaults.defaultModel ?? 'deepseek-chat',placeholder:'deepseek-v4-pro / deepseek-reasoner / claude-sonnet-4-5',list:catalogOptions.length?'conn-model-list':''}),
           ...(datalist ? [datalist] : []),
-          checkbox('thinking','为规划、审查与编码开启推理思考（推荐）', c ? c.thinking : true),
+          ...(c?.hasStoredSecret ? [checkbox('clearStoredSecret','清除当前连接已本地加密保存的 API Key', false)] : []),
+          checkbox('thinking','为规划、审查与编码开启推理思考（推荐）', c ? c.thinking : (defaults.thinking !== false)),
           checkbox('smartBindRoles','保存后按推荐等级智能分配 5 个岗位（L3→研发/产品/测试，L1→PM/运营）', !c),
           checkbox('fetchCatalog','保存时自动拉取并分级模型目录 (/v1/models)', true),
           checkbox('liveTest','保存时发送一次真实往返探测', false),
-        ], { id: c?.id ?? '' }, '支持 L3 旗舰推理 / L2 均衡主力 / L1 极速交互 3 级推荐路由；若任务首轮失败自动重修时还会自动升档至 L3。')
+        ], { id: c?.id ?? '' }, '支持浏览器零配置直填 Key（本地加密保存）或读取环境变量；保存后可按 L3/L2/L1 推荐等级自动绑定全部岗位。')
       }
       case 'companyRoleModel': {
         const r = roles.find(x => x.id === key)

@@ -756,12 +756,13 @@ html, body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  padding: 24px 24px 10vh;
+  justify-content: flex-start;
+  padding: 20px 24px 32px;
   overflow-y: auto;
 }
 .dsh-hero-center {
   width: min(100%, 760px);
+  margin-block: auto;
   display: grid;
   gap: 14px;
 }
@@ -2553,4 +2554,153 @@ details.section[open] > summary { margin-bottom: 12px; }
 }
 @media (pointer: coarse) {
   #studio-messenger button, #dialog button { min-height: 44px; }
+}
+
+/* First-Run Onboarding Card & Model Provider Presets */
+.dsh-onboard-card {
+  width: 100%;
+  max-width: 780px;
+  border: 1px solid var(--ds-border-subtle);
+  border-radius: var(--ds-radius-lg);
+  background: var(--ds-bg-surface);
+  padding: 16px 18px 14px;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: var(--ds-shadow-border);
+}
+.dsh-lobby-onboard {
+  padding: 12px 20px 0;
+  display: flex;
+  justify-content: center;
+}
+.dsh-onboard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.dsh-onboard-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dsh-onboard-title strong {
+  font-size: var(--ds-text-md);
+  font-weight: 600;
+  color: var(--ds-ink-primary);
+}
+.dsh-onboard-badge {
+  font-size: var(--ds-text-xs);
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-bg-subtle);
+  color: var(--ds-ink-secondary);
+  border: 1px solid var(--ds-border-subtle);
+}
+.dsh-onboard-badge.is-done {
+  color: var(--ds-success-ink);
+  border-color: var(--ds-success-border);
+  background: var(--ds-success-soft);
+}
+.dsh-onboard-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.dsh-onboard-step {
+  border: 1px solid var(--ds-border-subtle);
+  border-radius: var(--ds-radius-md);
+  padding: 12px;
+  background: var(--ds-bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dsh-onboard-step.is-done {
+  border-color: var(--ds-success-border);
+}
+.dsh-onboard-step-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+.dsh-onboard-step-top b {
+  display: block;
+  font-size: var(--ds-text-sm);
+  color: var(--ds-ink-primary);
+  margin-bottom: 2px;
+}
+.dsh-onboard-step-top small {
+  display: block;
+  font-size: var(--ds-text-xs);
+  line-height: 1.45;
+  color: var(--ds-ink-secondary);
+}
+.dsh-onboard-num {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--ds-radius-pill);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--ds-text-xs);
+  font-weight: 700;
+  background: var(--ds-bg-surface);
+  color: var(--ds-ink-primary);
+  border: 1px solid var(--ds-border-subtle);
+}
+.dsh-onboard-step.is-done .dsh-onboard-num {
+  background: var(--ds-success-soft);
+  color: var(--ds-success-ink);
+  border-color: var(--ds-success-border);
+}
+.dsh-onboard-actions,
+.dsh-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dsh-preset-bar {
+  margin-bottom: 4px;
+}
+.dsh-preset-chip {
+  font-size: var(--ds-text-xs);
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: var(--ds-radius-md);
+  border: 1px solid var(--ds-border-subtle);
+  background: var(--ds-bg-surface);
+  color: var(--ds-ink-primary);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.dsh-preset-chip:hover,
+.dsh-preset-chip.is-active {
+  border-color: var(--ds-accent-border);
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent-ink);
+}
+.dsh-onboard-foot {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--ds-text-xs);
+  color: var(--ds-ink-muted);
+  line-height: 1.45;
+}
+#studio-messenger .dsh-version-pill.is-needs-setup {
+  border: 1px solid var(--ds-warn-border);
+  color: var(--ds-warn-ink);
+  background: var(--ds-warn-soft);
+}
+@media (max-width: 760px) {
+  .dsh-onboard-steps {
+    grid-template-columns: 1fr;
+  }
 }

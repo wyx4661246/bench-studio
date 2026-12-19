@@ -105,6 +105,9 @@ export async function startApp(root: string, port = 0) {
         response.end(body)
         return
       }
+      if (request.method === 'GET' && url.pathname === '/api/health') {
+        return json(response, 200, { ok: true, service: 'bench-studio', version: '0.47.0', node: process.version })
+      }
       if (request.method === 'GET' && url.pathname === '/api/prototype-view') {
         const auth = request.headers['x-harness-session'] ?? url.searchParams.get('token')
         if (auth !== token) return json(response,403,{error:'工作台会话无效，请刷新页面'})
@@ -239,17 +242,30 @@ export async function startApp(root: string, port = 0) {
           if (action === 'companyModelConnection') {
             const protocol = choice(args.protocol, ['openai','anthropic','ollama'] as const) as ModelProtocol
             const credentialEnv = args.credentialEnv ? text(args.credentialEnv,'凭据变量名',80) : ''
+            const existingId = args.id ? id(args.id) : undefined
+            const rawApiKey = typeof args.apiKey === 'string' ? args.apiKey.trim() : ''
+            const effectiveApiKey = args.clearStoredSecret === true
+              ? ''
+              : (rawApiKey || (existingId ? store.resolveModelConnectionSecret(existingId) : ''))
             const probe = await probeModelConnection({
+              ...(existingId ? { id: existingId } : {}),
               protocol,
               baseUrl: text(args.baseUrl,'服务地址',500),
               credentialEnv,
+              ...(effectiveApiKey ? { apiKey: effectiveApiKey } : {}),
               defaultModel: text(args.defaultModel,'默认模型',200),
               thinking: args.thinking !== false,
             }, args.liveTest === true)
             let catalog: { id: string; chat: boolean }[] | undefined
             if (args.liveTest === true || args.fetchCatalog === true) {
               try {
-                catalog = await fetchModelCatalog({ protocol, baseUrl: probe.baseUrl, credentialEnv })
+                catalog = await fetchModelCatalog({
+                  ...(existingId ? { id: existingId } : {}),
+                  protocol,
+                  baseUrl: probe.baseUrl,
+                  credentialEnv,
+                  ...(effectiveApiKey ? { apiKey: effectiveApiKey } : {}),
+                })
               } catch (err) { warnNonFatal('server:fetch-model-catalog', err) }
             }
             return json(response,200,store.companyCommand(action,commandId,{...args,baseUrl:probe.baseUrl,probe,...(catalog ? { catalog } : {})}))
@@ -259,6 +275,7 @@ export async function startApp(root: string, port = 0) {
             const conn = store.getModelConnection(connId)
             if (!conn) throw new Error('找不到该模型连接')
             const catalog = await fetchModelCatalog({
+              id: connId,
               protocol: conn.protocol,
               baseUrl: conn.baseUrl,
               credentialEnv: conn.credentialEnv,
@@ -279,6 +296,7 @@ export async function startApp(root: string, port = 0) {
             const results: Record<string, ModelBenchmark> = {}
             for (const modelId of targets) {
               results[modelId] = await benchmarkModelCapability({
+                id: connId,
                 protocol: conn.protocol,
                 baseUrl: conn.baseUrl,
                 credentialEnv: conn.credentialEnv,
@@ -458,10 +476,30 @@ export async function startApp(root: string, port = 0) {
   }
 }
 
+export function defaultDataDir(): string {
+  if (process.env.HARNESS_DATA_DIR?.trim()) return process.env.HARNESS_DATA_DIR.trim()
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? process.cwd()
+  if (process.platform === 'darwin') return join(home, 'Library', 'Application Support', 'Agent Team Harness')
+  if (process.platform === 'win32') return join(process.env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'Bench Studio')
+  return join(process.env.XDG_DATA_HOME ?? join(home, '.local', 'share'), 'bench-studio')
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === new URL(import.meta.url).pathname) {
-  const dir = process.env.HARNESS_DATA_DIR ?? join(process.env.HOME ?? process.cwd(),'Library','Application Support','Agent Team Harness')
-  const app = await startApp(dir,Number(process.env.HARNESS_PORT ?? 0))
-  console.log(app.url)
+  const dir = defaultDataDir()
+  const requestedPort = process.env.HARNESS_PORT !== undefined ? Number(process.env.HARNESS_PORT) : 4190
+  let app
+  try {
+    app = await startApp(dir, requestedPort)
+  } catch (error) {
+    if (requestedPort !== 0 && (error as NodeJS.ErrnoException)?.code === 'EADDRINUSE' && process.env.HARNESS_PORT === undefined) {
+      app = await startApp(dir, 0)
+    } else {
+      throw error
+    }
+  }
+  console.log(`\nBench Studio is running at ${app.url}`)
+  console.log(`Data directory: ${dir}`)
+  console.log('Open the URL in your browser to configure a model provider (DeepSeek / OpenAI / Anthropic / Ollama) or export DEEPSEEK_API_KEY.\n')
   for (const signal of ['SIGINT','SIGTERM'] as const) {
     process.once(signal,() => void app.close().catch(error => { console.error(error); process.exitCode = 1 }))
   }

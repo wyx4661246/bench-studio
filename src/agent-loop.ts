@@ -179,12 +179,39 @@ export function validateConnectionUrl(protocol: ModelProtocol, baseUrl: string) 
   throw new Error('远端服务地址必须使用 HTTPS，仅本机地址允许 HTTP')
 }
 
-function readSecret(connection: { protocol: ModelProtocol; credentialEnv: string }): string {
-  if (connection.protocol === 'ollama' && !connection.credentialEnv) return ''
+type ConnectionSecretResolver = (connectionId: string) => string
+const secretResolvers = new Set<ConnectionSecretResolver>()
+
+export function registerConnectionSecretResolver(resolver: ConnectionSecretResolver): () => void {
+  secretResolvers.add(resolver)
+  return () => { secretResolvers.delete(resolver) }
+}
+
+function lookupRegisteredSecret(connectionId?: string): string {
+  if (!connectionId) return ''
+  for (const fn of secretResolvers) {
+    try {
+      const value = fn(connectionId)
+      if (value) return value
+    } catch { /* ignore closed/unrelated store */ }
+  }
+  return ''
+}
+
+function resolveOptionalSecret(connection: { id?: string; protocol: ModelProtocol; credentialEnv: string; apiKey?: string }): string {
+  if (typeof connection.apiKey === 'string' && connection.apiKey.trim()) return connection.apiKey.trim()
+  if (connection.credentialEnv && process.env[connection.credentialEnv]) return process.env[connection.credentialEnv] ?? ''
+  const stored = lookupRegisteredSecret(connection.id)
+  if (stored) return stored
+  return ''
+}
+
+function readSecret(connection: { id?: string; protocol: ModelProtocol; credentialEnv: string; apiKey?: string }): string {
+  const secret = resolveOptionalSecret(connection)
+  if (secret) return secret
+  if (connection.protocol === 'ollama') return ''
   if (!connection.credentialEnv) return ''
-  const key = process.env[connection.credentialEnv] ?? ''
-  if (!key) throw new Error(`尚未配置环境变量 ${connection.credentialEnv}`)
-  return key
+  throw new Error(`尚未配置 API Key（可在工作台模型连接中本地加密填写，或设置环境变量 ${connection.credentialEnv}）`)
 }
 
 function redact(text: string, secret: string) {
@@ -200,12 +227,14 @@ function openAIBase(baseUrl: string, protocol: ModelProtocol) {
 }
 
 export async function fetchModelCatalog(connection: {
+  id?: string
   protocol: ModelProtocol
   baseUrl: string
   credentialEnv: string
+  apiKey?: string
 }): Promise<ModelCatalogEntry[]> {
   const baseUrl = validateConnectionUrl(connection.protocol, connection.baseUrl)
-  const secret = connection.credentialEnv ? (process.env[connection.credentialEnv] ?? '') : ''
+  const secret = resolveOptionalSecret(connection)
 
   if (connection.protocol === 'ollama') {
     const root = baseUrl.replace(/\/v1$/, '')
@@ -248,9 +277,11 @@ export async function fetchModelCatalog(connection: {
 }
 
 export async function benchmarkModelCapability(connection: {
+  id?: string
   protocol: ModelProtocol
   baseUrl: string
   credentialEnv: string
+  apiKey?: string
 }, modelId: string): Promise<ModelBenchmark> {
   const baseUrl = validateConnectionUrl(connection.protocol, connection.baseUrl)
   const started = Date.now()
@@ -267,7 +298,7 @@ export async function benchmarkModelCapability(connection: {
   try {
     const resp = await callProvider(
       {
-        id: 'bench',
+        id: connection.id ?? 'bench',
         name: 'bench',
         protocol: connection.protocol,
         baseUrl,
@@ -305,16 +336,19 @@ export async function benchmarkModelCapability(connection: {
 }
 
 export async function probeModelConnection(connection: {
+  id?: string
   protocol: ModelProtocol
   baseUrl: string
   credentialEnv: string
+  apiKey?: string
   defaultModel: string
   thinking?: boolean
 }, liveCheck = false) {
   const baseUrl = validateConnectionUrl(connection.protocol, connection.baseUrl)
-  const credentialAvailable = connection.protocol === 'ollama' && !connection.credentialEnv
+  const effectiveSecret = resolveOptionalSecret(connection)
+  const credentialAvailable = connection.protocol === 'ollama'
     ? true
-    : Boolean(connection.credentialEnv && process.env[connection.credentialEnv])
+    : Boolean(effectiveSecret)
   const prov = classifyConnectionProvenance({
     protocol: connection.protocol,
     baseUrl,
@@ -345,28 +379,43 @@ export async function probeModelConnection(connection: {
   }
   if (!liveCheck || !credentialAvailable) return result
   try {
-    const response = await callProvider({
-      id: 'probe',
+    const probeConn: NativeConnection & { apiKey?: string } = {
+      id: connection.id ?? 'probe',
       name: 'probe',
       protocol: connection.protocol,
       baseUrl,
       credentialEnv: connection.credentialEnv,
+      ...(effectiveSecret ? { apiKey: effectiveSecret } : {}),
       model: connection.defaultModel,
       thinking: false,
       toolProfile: 'readonly',
-    }, 'Respond with OK.', [{ role: 'user', content: 'ping' }], [], undefined, undefined)
+    }
+    const response = await callProvider(
+      probeConn,
+      'Respond with OK.',
+      [{ role: 'user', content: 'ping' }],
+      [],
+      undefined,
+      undefined,
+    )
     result.reachable = Boolean(response.text.trim() || response.model)
     result.returnedModel = response.model ?? connection.defaultModel
     if (response.quotaStepDown) {
       result.quotaWarning = '账户余额濒临耗尽（标准 8K 预扣费已失败，仅够极短探测响应；长程编码任务将因余额不足被网关拒绝，请及时充值）'
     }
     try {
-      const cat = await fetchModelCatalog({ protocol: connection.protocol, baseUrl, credentialEnv: connection.credentialEnv })
+      const cat = await fetchModelCatalog({
+        id: connection.id,
+        protocol: connection.protocol,
+        baseUrl,
+        credentialEnv: connection.credentialEnv,
+        ...(effectiveSecret ? { apiKey: effectiveSecret } : {}),
+      })
       result.catalogCount = cat.length
     } catch (err) { warnNonFatal('agent-loop:catalog-optional', err) }
   } catch (error) {
     result.reachable = false
-    result.error = error instanceof Error ? error.message : String(error)
+    result.error = redact(error instanceof Error ? error.message : String(error), effectiveSecret)
   }
   return result
 }

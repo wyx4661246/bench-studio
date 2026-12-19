@@ -1,5 +1,5 @@
 import {replyBubble,proactiveBubble,renderChatMarkdown,sidebar,header,tabButton,card,contact,bubble,composer,projectThread} from './messenger.js'
-import {companyInterface,companyPages} from './company.js'
+import {companyInterface,companyPages,MODEL_PROVIDER_PRESETS} from './company.js'
 import {dsIcon} from './ui-kit.js'
 import {renderDocumentMarkdown} from './markdown.js'
 import {
@@ -172,6 +172,56 @@ function renderAttachTray() {
   tray.innerHTML = pendingChatAttachments.map((att, idx) =>
     `<span class="dsh-attach-pill">${dsIcon('paperclip', 12)}<b>${e(att.name)}</b><small class="ds-num">${(att.size / 1024).toFixed(1)} KB</small><button type="button" class="dsh-attach-del" data-remove-attach="${idx}" aria-label="移除附件">×</button></span>`,
   ).join('') + (selected ? '<span class="dsh-attach-hint">发送时自动收录至项目资料库并注入上下文</span>' : '<span class="dsh-attach-hint">将随本条消息一并发送给专家</span>')
+}
+
+function renderFirstRunOnboarding() {
+  const ob = office?.onboarding
+  if (!ob) return ''
+  let dismissed = false
+  try { dismissed = localStorage.getItem('bench_onboarding_dismissed') === '1' } catch {}
+  if (!ob.needsSetup && (ob.projectCount > 0 || dismissed)) return ''
+  const step1Done = ob.hasReadyConnection
+  const step2Done = ob.projectCount > 0
+  const doneCount = (step1Done ? 1 : 0) + (step2Done ? 1 : 0)
+  return `<section class="dsh-onboard-card" aria-label="首次启动快速配置引导">
+    <div class="dsh-onboard-head">
+      <div class="dsh-onboard-title">
+        <strong>快速开始 · 30 秒激活 Bench Studio</strong>
+        <span class="dsh-onboard-badge${doneCount === 2 ? ' is-done' : ''}">已完成 ${doneCount} / 2</span>
+      </div>
+      ${step1Done ? '<button type="button" class="ghost dsh-onboard-dismiss" data-dismiss-onboarding="1">收起引导</button>' : ''}
+    </div>
+    <div class="dsh-onboard-steps">
+      <div class="dsh-onboard-step${step1Done ? ' is-done' : ''}">
+        <div class="dsh-onboard-step-top">
+          <span class="dsh-onboard-num">${step1Done ? '✓' : '1'}</span>
+          <div>
+            <b>接入大模型网关</b>
+            <small>${step1Done ? `已就绪 ${ob.readyConnectionCount} 个模型连接，可直接协同对话与编码` : '任选厂商填 Key（本地 AES-256-GCM 加密，免重启）或一键连本机 Ollama'}</small>
+          </div>
+        </div>
+        <div class="dsh-onboard-actions">
+          ${Object.values(MODEL_PROVIDER_PRESETS).map(pr =>
+            `<button type="button" class="dsh-preset-chip" data-form="companyModelConnection" data-id="preset:${e(pr.id)}">${e(pr.label)}</button>`
+          ).join('')}
+        </div>
+      </div>
+      <div class="dsh-onboard-step${step2Done ? ' is-done' : ''}">
+        <div class="dsh-onboard-step-top">
+          <span class="dsh-onboard-num">${step2Done ? '✓' : '2'}</span>
+          <div>
+            <b>发起首个工程项目</b>
+            <small>${step2Done ? `当前工作室已有 ${ob.projectCount} 个项目` : '自动走通「需求澄清 → PRD 定盘 → 架构设计 → 长程切片开发 → 文件交付」'}</small>
+          </div>
+        </div>
+        <div class="dsh-onboard-actions">
+          <button type="button" class="sm-primary" data-form="companyIssue">${dsIcon('folderPlus', 13)}<span>新建工程项目</span></button>
+          <button type="button" class="secondary" data-page="roles">岗位与模型路由</button>
+        </div>
+      </div>
+    </div>
+    <p class="dsh-onboard-foot">${dsIcon('shield', 12)}<span>安全说明：API Key 仅使用 AES-256-GCM 加密保存在本机应用目录，永不写入代码仓库；长程开发默认开启防 Mock 漂移与真浏览器冒烟门禁。</span></p>
+  </section>`
 }
 
 function renderLifecycleRail() {
@@ -1838,14 +1888,16 @@ function studioPage(){
         '@Maya 盘点当前工作室项目的 PRD 与架构边界，给出下一波次演进优先级建议',
         '记住：所有新项目统一采用克制无套娃卡片设计，写操作强制配备幂等键与乐观版本锁',
       ]
+      const onboardingHtml = renderFirstRunOnboarding()
       if (!room.length) {
         return `<div class="dsh-hero-stage is-empty">
           <div class="dsh-hero-center">
             <div class="dsh-hero-brand">
               <span class="sm-brand is-hero" aria-hidden="true"><i></i><i></i><i></i></span>
               <h2 class="dsh-hero-title">探索未至之境</h2>
-              <span class="dsh-preview-badge">Planning 2.0</span>
+              <span class="dsh-preview-badge">Bench Studio</span>
             </div>
+            ${onboardingHtml}
             ${heroContexts}
             ${composer(name, null, office)}
             <div class="dsh-starter-pills">
@@ -1855,7 +1907,7 @@ function studioPage(){
           <div id="message-list" class="sm-thread" hidden></div>
         </div>`
       }
-      return `<div class="dsh-lobby-compact">${heroContexts}</div><div id="message-list" class="sm-thread">${roomHtml}</div>` + composer(name, null, office)
+      return `${onboardingHtml ? `<div class="dsh-lobby-onboard">${onboardingHtml}</div>` : ''}<div class="dsh-lobby-compact">${heroContexts}</div><div id="message-list" class="sm-thread">${roomHtml}</div>` + composer(name, null, office)
     }
 
     return quickChips + `<div id="message-list" class="sm-thread">${links?bubble('工作室简报','',null,`当前有 ${projects.length} 个项目。`,links):''}${roomHtml}${!links&&!room.length?empty(emp?'点上方任意一条快捷指令，或直接发消息让'+emp.name+'帮你查资料、审方案、记偏好。':'在总群记录目标，或直接 @某位员工 指派工作。'):''}</div>`+composer(name, null, office)
@@ -2072,7 +2124,8 @@ function memory() {
 
 function field(name,label,options={}) {
   const { value='', type='text', required=true, choices, help='', placeholder='', list='' } = options
-  const attributes = `name="${e(name)}"${required ? ' required' : ''}${list ? ` list="${e(list)}"` : ''}`
+  const autoAttr = type === 'password' ? ' autocomplete="off"' : ''
+  const attributes = `name="${e(name)}"${required ? ' required' : ''}${list ? ` list="${e(list)}"` : ''}${autoAttr}`
   const control = choices ? `<select ${attributes}>${choices.map(([key,title])=>`<option value="${e(key)}"${String(key)===String(value)?' selected':''}>${e(title)}</option>`).join('')}</select>` :
     ['area','json','lines'].includes(type) ? `<textarea ${attributes} data-shape="${type}" placeholder="${e(placeholder)}">${e(type==='json' && typeof value==='object' ? pretty(value) : value)}</textarea>` :
     `<input ${attributes} type="${type}" value="${e(value)}" placeholder="${e(placeholder)}">`
@@ -3152,6 +3205,27 @@ document.addEventListener('click',async event => {
       render()
       return
     }
+    if (button.dataset.dismissOnboarding) {
+      try { localStorage.setItem('bench_onboarding_dismissed', '1') } catch {}
+      render()
+      return
+    }
+    if (button.dataset.modelPreset) {
+      const pr = MODEL_PROVIDER_PRESETS[button.dataset.modelPreset]
+      const form = button.closest('form')
+      if (pr && form) {
+        const setVal = (n, v) => { const el = form.querySelector(`[name="${n}"]`); if (el) el.value = v }
+        setVal('name', pr.name)
+        setVal('protocol', pr.protocol)
+        setVal('baseUrl', pr.baseUrl)
+        setVal('credentialEnv', pr.credentialEnv)
+        setVal('defaultModel', pr.defaultModel)
+        const thinkEl = form.querySelector('input[name="thinking"]')
+        if (thinkEl) thinkEl.checked = pr.thinking !== false
+        form.querySelectorAll('[data-model-preset]').forEach(b => b.classList.toggle('is-active', b === button))
+      }
+      return
+    }
     if (button.dataset.page) {
       const target=button.dataset.page
       return await navigate(target,Object.hasOwn(workspacePages,target)?'':selected)
@@ -3824,6 +3898,10 @@ document.addEventListener('submit',async event=>{
       args.smartBindRoles = values.get('smartBindRoles') === 'on'
       args.fetchCatalog = values.get('fetchCatalog') === 'on'
       args.liveTest = values.get('liveTest') === 'on'
+      args.clearStoredSecret = values.get('clearStoredSecret') === 'on'
+      const rawKey = String(values.get('apiKey') ?? '').trim()
+      if (rawKey) args.apiKey = rawKey
+      else delete args.apiKey
     }
     if (action==='companyMCPServer') {
       args.enabled = values.get('enabled') === 'on'

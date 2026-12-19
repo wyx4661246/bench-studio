@@ -343,15 +343,34 @@ const CHROME_CANDIDATES = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
   '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
   '/usr/bin/chromium',
   '/usr/bin/chromium-browser',
 ]
 
 function findChrome(): string | null {
+  const fromEnv = process.env.CHROME_PATH?.trim()
+  if (fromEnv && existsSync(fromEnv)) return fromEnv
   for (const p of CHROME_CANDIDATES) {
     if (existsSync(p)) return p
   }
   return null
+}
+
+function chromeLaunchArgs(cdpPort: number, profileDir: string): string[] {
+  return [
+    '--headless=new',
+    '--disable-gpu',
+    ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] : []),
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--window-size=1280,840',
+    `--remote-debugging-port=${cdpPort}`,
+    `--user-data-dir=${profileDir}`,
+    'about:blank',
+  ]
 }
 
 async function allocateFreePort(): Promise<number> {
@@ -435,18 +454,7 @@ export async function runBrowserRuntimeSmoke(
 
   const cdpPort = await allocateFreePort()
   const profileDir = mkdtempSync(join(tmpdir(), 'harness-cdp-'))
-  const child = spawn(chrome, [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-extensions',
-    '--disable-background-networking',
-    '--window-size=1280,840',
-    `--remote-debugging-port=${cdpPort}`,
-    `--user-data-dir=${profileDir}`,
-    'about:blank',
-  ], { stdio: 'ignore' })
+  const child = spawn(chrome, chromeLaunchArgs(cdpPort, profileDir), { stdio: 'ignore' })
 
   const consoleErrors: string[] = []
   const pageErrors: string[] = []
@@ -1119,18 +1127,7 @@ export async function runLocalBrowserScenario(
 
   const cdpPort = await allocateFreePort()
   const profileDir = mkdtempSync(join(tmpdir(), 'harness-cdp-act-'))
-  const child = spawn(chrome, [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-extensions',
-    '--disable-background-networking',
-    '--window-size=1280,840',
-    `--remote-debugging-port=${cdpPort}`,
-    `--user-data-dir=${profileDir}`,
-    'about:blank',
-  ], { stdio: 'ignore' })
+  const child = spawn(chrome, chromeLaunchArgs(cdpPort, profileDir), { stdio: 'ignore' })
 
   const consoleErrors: string[] = []
   const pageErrors: string[] = []

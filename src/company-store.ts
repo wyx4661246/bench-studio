@@ -6,8 +6,9 @@ import { choice, id, ids, integer, object, text } from './contracts.ts'
 import type { Input } from './contracts.ts'
 import { planningSkills } from './presets.ts'
 import type { AnalysisKind } from './presets.ts'
-import { validateConnectionUrl } from './agent-loop.ts'
+import { registerConnectionSecretResolver, validateConnectionUrl } from './agent-loop.ts'
 import type { ModelProtocol, NativeConnection, ToolProfile } from './agent-loop.ts'
+import { decryptInfraSecret, encryptInfraSecret, maskInfraSecret } from './infra-contract.ts'
 import { detectHostOSInfo } from './os-tools.ts'
 import { validateMCPCommand } from './mcp-client.ts'
 import type { MCPServerConfig, MCPToolInfo } from './mcp-client.ts'
@@ -223,6 +224,30 @@ export function defaultToolProfileForRole(roleId: string): ToolProfile {
 
 export class CompanyStore extends ProjectStore {
   #preemptedReplies = new Set<string>()
+  #unregisterSecretResolver: (() => void) | null = null
+
+  constructor(path: string) {
+    super(path)
+    this.#unregisterSecretResolver = registerConnectionSecretResolver(connId => this.resolveModelConnectionSecret(connId))
+  }
+
+  override close() {
+    this.#unregisterSecretResolver?.()
+    this.#unregisterSecretResolver = null
+    super.close()
+  }
+
+  resolveModelConnectionSecret(connectionId: string): string {
+    if (!connectionId) return ''
+    try {
+      const row = this.db.prepare('SELECT secret_ciphertext FROM model_connections WHERE id=?').get(connectionId)
+      const cipher = String(row?.secret_ciphertext ?? '')
+      if (!cipher) return ''
+      return decryptInfraSecret(this.storageDir, cipher)
+    } catch {
+      return ''
+    }
+  }
 
   consumePreemptedReplies(): string[] {
     if (!this.#preemptedReplies.size) return []
@@ -390,29 +415,49 @@ export class CompanyStore extends ProjectStore {
     return { id: poolId, cancelled: true }
   }
   listModelConnections() {
-    return this.db.prepare('SELECT * FROM model_connections ORDER BY updated_at DESC, id').all().map(row => ({
-      id: String(row.id),
-      name: String(row.name),
-      protocol: String(row.protocol) as ModelProtocol,
-      baseUrl: String(row.base_url),
-      credentialEnv: String(row.credential_env),
-      defaultModel: String(row.default_model),
-      thinking: Boolean(row.thinking),
-      probe: JSON.parse(String(row.probe || '{}')),
-      catalog: enrichCatalog(JSON.parse(String(row.catalog || '[]'))),
-      updatedAt: String(row.updated_at),
-    }))
+    return this.db.prepare('SELECT * FROM model_connections ORDER BY updated_at DESC, id').all().map(row => {
+      const credentialEnv = String(row.credential_env)
+      const hasStoredSecret = Boolean(String(row.secret_ciphertext ?? '').trim())
+      const protocol = String(row.protocol) as ModelProtocol
+      const credentialReady = protocol === 'ollama'
+        || hasStoredSecret
+        || Boolean(credentialEnv && process.env[credentialEnv])
+      return {
+        id: String(row.id),
+        name: String(row.name),
+        protocol,
+        baseUrl: String(row.base_url),
+        credentialEnv,
+        hasStoredSecret,
+        secretPreview: String(row.secret_preview ?? ''),
+        credentialReady,
+        defaultModel: String(row.default_model),
+        thinking: Boolean(row.thinking),
+        probe: JSON.parse(String(row.probe || '{}')),
+        catalog: enrichCatalog(JSON.parse(String(row.catalog || '[]'))),
+        updatedAt: String(row.updated_at),
+      }
+    })
   }
 
   getModelConnection(connectionId: string) {
     const row = this.db.prepare('SELECT * FROM model_connections WHERE id=?').get(connectionId)
     if (!row) return null
+    const credentialEnv = String(row.credential_env)
+    const hasStoredSecret = Boolean(String(row.secret_ciphertext ?? '').trim())
+    const protocol = String(row.protocol) as ModelProtocol
+    const credentialReady = protocol === 'ollama'
+      || hasStoredSecret
+      || Boolean(credentialEnv && process.env[credentialEnv])
     return {
       id: String(row.id),
       name: String(row.name),
-      protocol: String(row.protocol) as ModelProtocol,
+      protocol,
       baseUrl: String(row.base_url),
-      credentialEnv: String(row.credential_env),
+      credentialEnv,
+      hasStoredSecret,
+      secretPreview: String(row.secret_preview ?? ''),
+      credentialReady,
       defaultModel: String(row.default_model),
       thinking: Boolean(row.thinking),
       probe: JSON.parse(String(row.probe || '{}')),
@@ -1485,9 +1530,18 @@ export class CompanyStore extends ProjectStore {
       FROM company_assignments a JOIN members m ON m.project_id=a.project_id AND m.id=a.member_id
       JOIN role_versions r ON r.project_id=m.project_id AND r.id=m.role_id AND r.version=m.role_version
       JOIN member_capacity c ON c.project_id=m.project_id AND c.id=m.id`).all()
+    const projects = this.listProjects()
+    const readyConnectionCount = connections.filter(c => c.credentialReady).length
     return {
       company:this.db.prepare('SELECT name,revision FROM company').get(),
-      roles,employees,assignments,projects:this.listProjects(),
+      roles,employees,assignments,projects,
+      onboarding: {
+        connectionCount: connections.length,
+        readyConnectionCount,
+        hasReadyConnection: readyConnectionCount > 0,
+        projectCount: projects.length,
+        needsSetup: readyConnectionCount === 0,
+      },
       ownerPreferences:this.listOwnerPreferences(),
       employeeMemories:this.listEmployeeMemories(),
       employeeKnowledge:this.listEmployeeKnowledge(),
@@ -1506,7 +1560,9 @@ export class CompanyStore extends ProjectStore {
   }
 
   companyCommand(action: string, commandId: string, args: Input) {
-    return this.command(action,[commandId],args,() => {
+    const rawApiKey = typeof args.apiKey === 'string' ? args.apiKey.trim() : ''
+    const sanitizedArgs: Input = rawApiKey ? { ...args, apiKey: '[REDACTED]' } : args
+    return this.command(action,[commandId],sanitizedArgs,() => {
       switch (action) {
         case 'companyMessage': {
           const employeeId = args.employeeId ? id(args.employeeId) : null
@@ -1537,12 +1593,24 @@ export class CompanyStore extends ProjectStore {
             ? enrichCatalog((args.catalog as { id: string; chat?: boolean; benchmark?: ModelBenchmark }[]).slice(0, 200), existingConn?.catalog ?? [])
             : (existingConn?.catalog ?? [])
           const catalogJson = JSON.stringify(enrichedCatalog)
-          this.db.prepare(`INSERT INTO model_connections(id,name,protocol,base_url,credential_env,default_model,thinking,probe,catalog,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+          const existingSecretRow = this.db.prepare('SELECT secret_ciphertext, secret_preview FROM model_connections WHERE id=?').get(key)
+          let secretCiphertext = String(existingSecretRow?.secret_ciphertext ?? '')
+          let secretPreview = String(existingSecretRow?.secret_preview ?? '')
+          if (args.clearStoredSecret === true) {
+            secretCiphertext = ''
+            secretPreview = ''
+          } else if (rawApiKey) {
+            if (rawApiKey.length > 500) throw new Error('API Key 长度过长')
+            secretCiphertext = encryptInfraSecret(this.storageDir, rawApiKey)
+            secretPreview = maskInfraSecret(rawApiKey)
+          }
+          this.db.prepare(`INSERT INTO model_connections(id,name,protocol,base_url,credential_env,default_model,thinking,probe,catalog,secret_ciphertext,secret_preview,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,base_url=excluded.base_url,
             credential_env=excluded.credential_env,default_model=excluded.default_model,thinking=excluded.thinking,
-            probe=excluded.probe,catalog=CASE WHEN ? THEN excluded.catalog ELSE model_connections.catalog END,updated_at=CURRENT_TIMESTAMP`)
-            .run(key,text(args.name,'连接名称',100),protocol,baseUrl,credentialEnv,defaultModel,thinking,probe,catalogJson,hasCatalog ? 1 : 0)
+            probe=excluded.probe,catalog=CASE WHEN ? THEN excluded.catalog ELSE model_connections.catalog END,
+            secret_ciphertext=excluded.secret_ciphertext,secret_preview=excluded.secret_preview,updated_at=CURRENT_TIMESTAMP`)
+            .run(key,text(args.name,'连接名称',100),protocol,baseUrl,credentialEnv,defaultModel,thinking,probe,catalogJson,secretCiphertext,secretPreview,hasCatalog ? 1 : 0)
           if (args.smartBindRoles === true) {
             const roles = this.db.prepare('SELECT DISTINCT id FROM company_roles').all().map(r => String(r.id))
             const recs = recommendBindingsForRoles(enrichedCatalog, defaultModel, roles)

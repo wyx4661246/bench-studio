@@ -325,8 +325,8 @@ test('v0.43 Reference Repo Teardown + Multi-Wave Evolution (Wave 1 Release -> Wa
     assert.ok(bp.matchedPatternCodes.includes('P21'))
     assert.ok(bp.vaultDrafts.length >= 2)
 
-    const fdeClonedPath = '/Users/wyx/.gemini/antigravity/brain/094291bb-e123-4d68-8dbd-5e15414e4eb7/scratch/FDE-Stack'
-    if (existsSync(fdeClonedPath)) {
+    const fdeClonedPath = process.env.BENCH_REFERENCE_REPO_PATH?.trim() || ''
+    if (fdeClonedPath && existsSync(fdeClonedPath)) {
       const fdeBp = analyzeReferenceRepoBlueprint(fdeClonedPath, { repoLabel: 'FDE-Stack' })
       assert.equal(fdeBp.complexityTier, 'enterprise_deep')
       assert.ok(fdeBp.totals.totalLines > 20000)

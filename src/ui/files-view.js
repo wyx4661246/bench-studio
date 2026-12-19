@@ -8,6 +8,14 @@ function formatBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`
 }
 
+function compactRootLabel(rawPath) {
+  const clean = String(rawPath || '').trim()
+  if (!clean) return '未绑定目录'
+  const parts = clean.split(/[\\/]+/).filter(Boolean)
+  if (parts.length <= 2) return clean
+  return `…/${parts.slice(-2).join('/')}`
+}
+
 function fileIconName(kind, ext) {
   if (ext === '.md' || kind === 'doc') return 'fileText'
   if (kind === 'test') return 'checkCircle'
@@ -257,7 +265,7 @@ export function renderWorkspaceFilesView({
       </div>
 
       <footer class="dsh-files-foot">
-        <span class="dsh-files-root" title="${e(listing?.rootDirectory || board.project.rootDirectory || '')}">${e(listing?.rootDirectory || board.project.rootDirectory || '未绑定目录')}</span>
+        <span class="dsh-files-root" title="${e(listing?.rootDirectory || board.project.rootDirectory || '')}">${e(compactRootLabel(listing?.rootDirectory || board.project.rootDirectory || ''))}</span>
         <button type="button" class="secondary dsh-upload-btn" data-trigger-file-upload="source">${dsIcon('upload', 13)}<span>上传本机文件</span></button>
       </footer>
     </aside>

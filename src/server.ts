@@ -106,7 +106,7 @@ export async function startApp(root: string, port = 0) {
         return
       }
       if (request.method === 'GET' && url.pathname === '/api/health') {
-        return json(response, 200, { ok: true, service: 'bench-studio', version: '0.47.0', node: process.version })
+        return json(response, 200, { ok: true, service: 'bench-studio', version: '0.48.0', node: process.version })
       }
       if (request.method === 'GET' && url.pathname === '/api/prototype-view') {
         const auth = request.headers['x-harness-session'] ?? url.searchParams.get('token')

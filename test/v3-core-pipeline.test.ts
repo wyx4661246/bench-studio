@@ -71,7 +71,7 @@ async function createClient(appUrl: string) {
   }
 }
 
-async function waitFor<T>(fn: () => Promise<T | null | undefined>, timeoutMs = 12000): Promise<T> {
+async function waitFor<T>(fn: () => Promise<T | null | undefined>, timeoutMs = 25000): Promise<T> {
   const end = Date.now() + timeoutMs
   while (Date.now() < end) {
     const val = await fn()

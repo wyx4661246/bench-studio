@@ -149,9 +149,17 @@ test('v54: demo seed populates multi-agent capabilities, reviews, reply_meta, an
     assert.match(tvJs, /export function renderProjectRelayStrip/)
     assert.match(tvJs, /export function renderTeamCommandView/)
 
+    const o3Res = await fetch(`${app.url}/office-3d.js`)
+    assert.equal(o3Res.status, 200)
+    assert.match(o3Res.headers.get('content-type') || '', /javascript/)
+    const o3Js = await o3Res.text()
+    assert.match(o3Js, /export function extractOfficeSceneSnapshot/)
+    assert.match(o3Js, /export function mountOffice3DCanvas/)
+
     const uiFiles = [
       'app.js',
       'team-view.js',
+      'office-3d.js',
       'build-view.js',
       'messenger.js',
       'files-view.js',
@@ -171,13 +179,73 @@ test('v54: demo seed populates multi-agent capabilities, reviews, reply_meta, an
     const appJs = readFileSync(join(process.cwd(), 'src', 'ui', 'app.js'), 'utf8')
     assert.match(appJs, /renderTeamCommandView/)
     assert.match(appJs, /renderProjectRelayStrip/)
+    assert.match(appJs, /mountOffice3DCanvas/)
     assert.match(appJs, /dsh-lobby-agents/)
 
     const messengerJs = readFileSync(join(process.cwd(), 'src', 'ui', 'messenger.js'), 'utf8')
     assert.match(messengerJs, /dsh-reply-meta/)
+    assert.match(messengerJs, /renderCompactOfficeChat/)
   } finally {
     process.env.HOME = origHome
     await app.close()
     rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('v55: extractOfficeSceneSnapshot maps roles into architectural zones, handoffs & Ask gate flags', async () => {
+  const { extractOfficeSceneSnapshot } = await import('../src/ui/office-3d.js')
+  const snap = extractOfficeSceneSnapshot({
+    roster: [
+      { member: { id: 'm1', name: 'Maya' }, emp: { id: 'e1' }, companyRoleId: 'product', roleTitle: 'Product', toolProfile: 'readonly', tierShort: 'L3', isActive: false, activeLabel: '', stats: {} },
+      { member: { id: 'm2', name: 'Ethan' }, emp: { id: 'e2' }, companyRoleId: 'engineering', roleTitle: 'Eng', toolProfile: 'scoped_write', tierShort: 'L1', isActive: true, activeLabel: '', stats: {} },
+      { member: { id: 'm3', name: 'Claire' }, emp: { id: 'e3' }, companyRoleId: 'qa', roleTitle: 'QA', toolProfile: 'qa_verify', tierShort: 'L3', isActive: false, activeLabel: '', stats: { highFindingsCount: 2 } },
+    ],
+    board: {
+      project: { name: 'Demo Office' },
+      toolApprovals: [{ id: 'ap1', status: 'pending', tool_name: 'edit_file' }],
+      messages: [{ id: 'msg1', member_id: 'm1', body: 'Handing off to @Ethan', reply_name: 'Maya', reply_body: 'Check @Ethan build' }],
+      stageReviews: [],
+      featureSummary: { total: 3, passing: 2 },
+    },
+    liveTraceEvents: [{ kind: 'tool', body: 'edit_file src/server.mjs' }],
+  })
+  assert.equal(snap.agents.length, 3)
+  assert.equal(snap.pendingAskCount, 1)
+  const ethan = snap.agents.find((a: { name: string }) => a.name === 'Ethan')
+  assert.ok(ethan)
+  assert.equal(ethan.zone, 'build')
+  assert.equal(ethan.hasPendingAsk, true)
+  assert.equal(ethan.activeBubble, 'edit_file src/server.mjs')
+  const claire = snap.agents.find((a: { name: string }) => a.name === 'Claire')
+  assert.equal(claire?.zone, 'qa')
+  assert.equal(claire?.highCatches, 2)
+  assert.equal(snap.handoffs.length, 1)
+  assert.equal(snap.handoffs[0].fromId, 'm1')
+  assert.equal(snap.handoffs[0].toId, 'm2')
+})
+
+test('v55: renderInlineMarkdown preserves balanced <code> tags around @mentions and EN i18n covers dynamic replies/composer', async () => {
+  const { renderInlineMarkdown } = await import('../src/ui/markdown.js')
+  const { translatePhraseToEn } = await import('../src/ui/i18n.js')
+
+  const rendered = renderInlineMarkdown('Triggered `@Claire` (`qa_verify`) and `@Ethan`.', { mode: 'chat' })
+  const openCode = (rendered.match(/<code\b/g) || []).length
+  const closeCode = (rendered.match(/<\/code>/g) || []).length
+  assert.equal(openCode, 3)
+  assert.equal(closeCode, 3)
+  assert.ok(!rendered.includes('</code<'))
+  assert.ok(!rendered.includes('</code</span>'))
+
+  const samplePhrases = [
+    '回复失败 · 请在全局配置添加模型连接（或在团队设置连接执行器），再重新发送。',
+    '显式 @Maya 点名直达',
+    '工作区内协同',
+    '待配置模型',
+    '产品经理 · readonly · claude-sonnet-4-5',
+    '发给 Support Copilot (Demo)…（支持按专业自动路由、一句话跨角色拆单、点击 ＋ 附带本机文件，或 @同事 接力）',
+  ]
+  for (const s of samplePhrases) {
+    const out = translatePhraseToEn(s)
+    assert.ok(!/[\u4e00-\u9fff]/.test(out), `Expected full EN translation for "${s}", got "${out}"`)
   }
 })

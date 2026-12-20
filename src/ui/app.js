@@ -1,4 +1,4 @@
-import {replyBubble,proactiveBubble,renderChatMarkdown,sidebar,header,tabButton,card,contact,bubble,composer,projectThread} from './messenger.js'
+import {replyBubble,proactiveBubble,renderChatMarkdown,renderCompactOfficeChat,sidebar,header,tabButton,card,contact,bubble,composer,projectThread} from './messenger.js'
 import {companyInterface,companyPages,MODEL_PROVIDER_PRESETS} from './company.js'
 import {dsIcon} from './ui-kit.js'
 import {renderDocumentMarkdown} from './markdown.js'
@@ -13,7 +13,8 @@ import {
 } from './diagrams.js'
 import {renderBuildWorkbenchView} from './build-view.js'
 import {renderWorkspaceFilesView} from './files-view.js'
-import {renderProjectRelayStrip, renderTeamCommandView} from './team-view.js'
+import {renderProjectRelayStrip, renderTeamCommandView, resolveProjectMembers} from './team-view.js'
+import {extractOfficeSceneSnapshot, mountOffice3DCanvas} from './office-3d.js'
 import {buildCommandPaletteItems, renderCommandPaletteHtml} from './cmdk.js'
 import {getUiLang, setUiLang, applyDomI18n} from './i18n.js'
 const token = document.querySelector('meta[name=harness-session]').content
@@ -47,6 +48,7 @@ const token = document.querySelector('meta[name=harness-session]').content
     const next = getUiLang() === 'en' ? 'zh' : 'en'
     setUiLang(next)
     applyDomI18n(document.body, next)
+    if (byId('bench-office-3d-canvas')) render()
     if (cmdkDialog?.open) renderCommandPalette()
   })
 })()
@@ -87,6 +89,10 @@ let archShowDiff = false
 let lastArchExportCtx = null
 let buildSliceMode = 'vertical_story'
 let enforceRealLLM = true
+let teamDisplayMode = 'office'
+let officeSelectedMemberId = ''
+let officeCleanup = null
+let officeControls = null
 const filesState = {
   projectId: '',
   repoId: '',
@@ -626,7 +632,7 @@ function projectPage() {
     ['approvals', pendingTotal ? `审批 (${pendingTotal})` : '审批'],
     ['chat','对话'],
   ]
-  const activeTop = ['flow','meetings','floor','ops'].includes(page) ? 'flow' : ['runs','board'].includes(page) ? 'runs' : ['files','deliverables'].includes(page) ? 'files' : ['sources','memory','team'].includes(page) ? 'team' : page
+  const activeTop = ['flow','meetings','ops'].includes(page) ? 'flow' : ['runs','board'].includes(page) ? 'runs' : ['files','deliverables'].includes(page) ? 'files' : ['sources','memory','team','floor'].includes(page) ? 'team' : page
   const pvTopLink = previewState?.running
     ? `<a class="button-link dsh-top-pv" href="${e(previewState.url)}" target="_blank" rel="noopener">${dsIcon('external', 13)}<span>运行预览</span></a>`
     : ''
@@ -643,15 +649,8 @@ function projectPage() {
       onRenderMarkdown: renderMarkdown,
     })
   }
-  if(page==='floor'){
-    const seats=board.members.map(m=>{
-      const role=board.roles.find(r=>r.id===m.role_id && r.version===m.role_version)
-      const current=board.runs.find(r=>r.member_id===m.id && ['running','preparing','queued'].includes(r.status))
-      const analysis=board.analyses.find(a=>a.member_id===m.id && ['running','queued'].includes(a.state))
-      return contact(m.name,(role?.title??'成员')+' · '+(current?task(current.task_id)?.title:analysis?analysisKinds[analysis.kind]:'空闲'),
-        m.employee_id?`data-person="${e(m.employee_id)}"`:`data-form="member" data-id="${e(m.id)}"`,avatarMark(m.name),board.companyBindings.find(b=>b.local_role===m.role_id)?.role_id)
-    }).join('')
-    return block('项目成员',`<div class="sm-floor">${seats||empty('尚未派驻成员。')}</div>`)
+  if (page === 'floor') {
+    return renderLifecycleRail() + renderProjectRelayStrip({ board, office, page: 'team' }) + team('office')
   }
   if(page==='flow'){
     const gateLabels = { standard: '严谨模式 · 3 停点（需求 → 架构设计 → 最终交付）', milestone: '里程碑全审（每阶段 Check + 评审 + 拍板）', fast: '极速模式 · 2 停点（需求 → 最终交付）' }
@@ -2180,6 +2179,7 @@ function studioPage(){
       const heroContexts = `<div class="dsh-hero-contexts">
         <button type="button" class="dsh-ctx-chip" data-form="studioCreate">${dsIcon('folder', 14)}<span>${e(office.company?.name || '默认工作区')}</span>${dsIcon('chevronDown', 12)}</button>
         <button type="button" class="dsh-ctx-chip" data-page="employees">${dsIcon('bot', 14)}<span>${(office.employees ?? []).length || 5} 位专家协同</span>${dsIcon('chevronDown', 12)}</button>
+        ${projects.length ? `<button type="button" class="dsh-ctx-chip is-proj" data-open-3d-office="${e(projects[0].projectId)}">${dsIcon('grid', 13)}<span>3D 办公室</span></button>` : ''}
         ${projects.slice(0, 3).map(pr => `<button type="button" class="dsh-ctx-chip is-proj" data-project="${e(pr.projectId)}">${dsIcon('layers', 13)}<span>${e(pr.name)}</span></button>`).join('')}
       </div>`
       const starterPrompts = [
@@ -2220,8 +2220,36 @@ function studioPage(){
   if(page==='search')return `<form class="row" data-submit="studioSearch"><input name="query" aria-label="搜索记录" placeholder="输入项目、工单、资料或消息关键词" value="${e(searchTerm)}" required><button>搜索</button></form><div id="search-hits"></div>`
   return officeUI.view(page,office)
 }
+function buildOfficeScene() {
+  if (!selected || !board) return null
+  const roster = resolveProjectMembers(board, office)
+  return extractOfficeSceneSnapshot({
+    roster,
+    board,
+    liveTraceEvents: liveTraceByProject.get(selected) ?? [],
+  })
+}
+
+function selectOfficeMember(memberId) {
+  officeSelectedMemberId = String(memberId || '')
+  try {
+    const raw = sessionStorage.getItem(draftKey())
+    if (raw) {
+      const d = JSON.parse(raw)
+      if (d && typeof d === 'object') {
+        d.memberId = officeSelectedMemberId
+        sessionStorage.setItem(draftKey(), JSON.stringify(d))
+      }
+    }
+  } catch { /* ignore */ }
+  render()
+}
+
 function render(){
   rememberScroll()
+  officeCleanup?.()
+  officeCleanup = null
+  officeControls = null
   sidebar({office,studios,sid,page,selected,person})
   const view=byId('view')
   const isChat=['chat','company','dm'].includes(page)
@@ -2232,6 +2260,24 @@ function render(){
     ensureProjectFilesLoaded()
   }
   renderAttachTray()
+  const officeCanvas = byId('bench-office-3d-canvas')
+  if (officeCanvas && selected && board) {
+    const sceneData = buildOfficeScene()
+    if (sceneData) {
+      officeCleanup = mountOffice3DCanvas({
+        canvas: officeCanvas,
+        sceneData,
+        selectedMemberId: officeSelectedMemberId,
+        lang: getUiLang(),
+        onSelectMember(nextId) {
+          selectOfficeMember(nextId)
+        },
+        onControlsReady(ctrl) {
+          officeControls = ctrl
+        },
+      })
+    }
+  }
   const log=byId('message-list')
   if(log){
     log.dataset.room=roomKey()
@@ -2388,11 +2434,16 @@ function approvals() {
     block('发布包',releases || empty('暂无发布申请。'))
 }
 
-function team() {
+function team(forcedMode) {
   return renderTeamCommandView({
     board,
     office,
     selected,
+    teamMode: forcedMode ?? teamDisplayMode,
+    selectedOfficeMemberId: officeSelectedMemberId,
+    liveTraceEvents: liveTraceByProject.get(selected) ?? [],
+    analysisKinds,
+    status,
     formatCommit,
     block,
     button,
@@ -2400,6 +2451,7 @@ function team() {
     small,
     p,
     empty,
+    renderOfficeChatHtml: renderCompactOfficeChat,
   })
 }
 
@@ -3645,6 +3697,25 @@ document.addEventListener('click',async event => {
       const target=button.dataset.page
       return await navigate(target,Object.hasOwn(workspacePages,target)?'':selected)
     }
+    if (button.dataset.teamMode) {
+      teamDisplayMode = button.dataset.teamMode === 'matrix' ? 'matrix' : 'office'
+      if (page === 'floor' && teamDisplayMode === 'matrix') return await navigate('team', selected)
+      render()
+      return
+    }
+    if (button.dataset.officeSelect !== undefined) {
+      const targetId = button.dataset.officeSelect
+      selectOfficeMember(targetId && targetId === officeSelectedMemberId ? '' : targetId)
+      return
+    }
+    if (button.dataset.officeCam) {
+      officeControls?.[button.dataset.officeCam]?.()
+      return
+    }
+    if (button.dataset.open3dOffice) {
+      teamDisplayMode = 'office'
+      return await navigate('floor', button.dataset.open3dOffice)
+    }
     if (button.dataset.projectMention) {
       const targetName = button.dataset.projectMention.trim()
       if (selected && page !== 'chat') await navigate('chat', selected)
@@ -4541,6 +4612,8 @@ function connectEventStream() {
         trace.hidden = false
         trace.textContent = `[实时执行 · ${payload.kind}] ${lineBody.slice(0, 140)}`
       }
+      const nextScene = buildOfficeScene()
+      if (nextScene && officeControls) officeControls.update({ sceneData: nextScene, selectedMemberId: officeSelectedMemberId })
       return
     }
     if (payload.type === 'run_delta' && payload.projectId === selected && payload.kind === 'shell' && payload.chunk) {
@@ -4561,6 +4634,8 @@ function connectEventStream() {
         trace.textContent = `[Ask 审批暂停] ${payload.toolName} (Step ${payload.step || 1}) 等待人工批准…`
       }
       announce(`🛡️ Ask 权限审批暂停：${payload.toolName} (Step ${payload.step || 1}) 等待放行`)
+      const nextScene = buildOfficeScene()
+      if (nextScene && officeControls) officeControls.update({ sceneData: nextScene, selectedMemberId: officeSelectedMemberId })
       scheduleSSERefresh()
       return
     }
@@ -4625,6 +4700,7 @@ async function refreshPendingReplies() {
       const reply=rows.find(row=>row.id===el.dataset.reply)
       if(reply && el.isConnected && reply.reply_state!==el.dataset.state)el.outerHTML=replyBubble(reply)
     }
+    if(log)applyDomI18n(log)
     if(atEnd)log.scrollTop=log.scrollHeight
   }finally{pollingReplies=false}
 }

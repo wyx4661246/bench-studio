@@ -190,6 +190,11 @@ export function renderTeamCommandView({
   board,
   office,
   selected,
+  teamMode = 'office',
+  selectedOfficeMemberId = '',
+  liveTraceEvents = [],
+  analysisKinds = {},
+  status,
   formatCommit,
   block,
   button,
@@ -197,10 +202,30 @@ export function renderTeamCommandView({
   small,
   p,
   empty,
+  renderOfficeChatHtml,
 }) {
   const roster = resolveProjectMembers(board, office)
   const reviews = board.stageReviews ?? []
   const poolItems = board.taskPool?.items ?? []
+  const pendingToolApprovals = (board.toolApprovals ?? []).filter(a => a.status === 'pending')
+  const mode = teamMode === 'matrix' ? 'matrix' : 'office'
+
+  const modeBarHtml = `<div class="dsh-team-mode-bar">
+    <div class="dsh-team-mode-left">
+      <div class="dsh-seg-group" role="tablist" aria-label="团队视图切换">
+        <button type="button" class="dsh-seg-btn${mode === 'office' ? ' is-active' : ''}" data-team-mode="office" role="tab" aria-selected="${mode === 'office'}">${dsIcon('grid', 13)}<span>3D 办公室</span></button>
+        <button type="button" class="dsh-seg-btn${mode === 'matrix' ? ' is-active' : ''}" data-team-mode="matrix" role="tab" aria-selected="${mode === 'matrix'}">${dsIcon('listChecks', 13)}<span>能力矩阵与拓扑</span></button>
+      </div>
+      <span class="hero-meta-chip">3 区域物理隔离</span>
+      <span class="hero-meta-chip ds-num"><span>智能体</span> <b>${roster.length}</b></span>
+    </div>
+    <div class="row">
+      <button type="button" class="secondary" data-page="employees">工作室专家名册</button>
+      ${button('从工作室增派员工', 'companyAssign')}
+      <button type="button" class="secondary" data-form="enqueueRoleTaskForm">＋ 派入任务池</button>
+      <button type="button" class="secondary" data-page="roles">全局岗位与模型路由</button>
+    </div>
+  </div>`
 
   // 1. Judge / Player Separation Topology
   const topoGroups = [
@@ -382,5 +407,115 @@ export function renderTeamCommandView({
     </div>
   </details>`
 
-  return topoHtml + matrixSection + reviewSection + settingsSection
+  const activeOfficeMember = roster.find(r => r.member.id === selectedOfficeMemberId) ?? null
+  const fs = board.featureSummary ?? { total: 0, passing: 0 }
+  const latestTrace = liveTraceEvents.length ? liveTraceEvents[liveTraceEvents.length - 1] : null
+  const activeCount = roster.filter(r => r.isActive).length
+
+  const inspectorHtml = activeOfficeMember
+    ? (() => {
+        const r = activeOfficeMember
+        const { member: m, emp, stats } = r
+        const highCount = Number(stats.highFindingsCount ?? 0)
+        const pendingApproval = pendingToolApprovals[0] ?? null
+        const showInlineApprove = Boolean(pendingApproval && r.companyRoleId === 'engineering')
+        return `<div class="dsh-office-inspector">
+          <div class="dsh-office-insp-head">
+            <div class="dsh-member-id">
+              <span class="sm-avatar av-${e(r.companyRoleId || 'project')}">${e(Array.from(m.name || '?')[0].toUpperCase())}</span>
+              <div>
+                <div class="dsh-member-name-row">
+                  <strong>${e(m.name)}</strong>
+                  <span class="hero-meta-chip">${e(r.roleTitle)}</span>
+                  <span class="hero-meta-chip ${r.autonomyMeta.tone}">${e(r.autonomyMeta.label)}</span>
+                </div>
+                <small class="dsh-member-model ds-num"><span>${e(shortModelName(r.model))}</span> · <span>${e(r.tierShort)}</span></small>
+              </div>
+            </div>
+            <span class="hero-meta-chip ${r.isActive ? 'is-blue' : 'is-ok'}">${e(r.isActive ? (r.activeLabel || '工作中') : '空闲待命')}</span>
+          </div>
+          <p class="dsh-office-insp-spec">${e(emp?.specialty || r.localRole?.instructions?.slice(0, 95) || '专职团队协同成员')}</p>
+          <div class="dsh-member-caps">
+            <code class="dsh-reply-chip">${e(r.profileMeta.code)}</code>
+            <span class="hero-meta-chip ds-num"><span>记忆</span> <b>${r.memoriesCount}</b></span>
+            <span class="hero-meta-chip ds-num"><span>私有 SOP</span> <b>${r.knowledgeCount}</b></span>
+            ${highCount > 0 ? `<span class="hero-meta-chip is-warn ds-num"><span>高危拦截</span> <b>${highCount}</b></span>` : ''}
+          </div>
+          ${showInlineApprove ? `<div class="dsh-office-ask-box">
+            <small>Ask 审批待放行：<code>${e(pendingApproval.tool_name)}</code></small>
+            <div class="row">
+              <button type="button" class="sm-primary" data-quick-action="decideToolApproval" data-id="${e(pendingApproval.id)}" data-extra="approved">批准本次</button>
+              <button type="button" class="secondary" data-quick-action="decideToolApproval" data-id="${e(pendingApproval.id)}" data-extra="approved_session">本轮免批</button>
+            </div>
+          </div>` : ''}
+          <div class="dsh-office-insp-actions">
+            ${emp ? `<button type="button" class="secondary" data-person="${e(emp.id)}" data-member-tab="profile">成长履历</button>` : ''}
+            <button type="button" class="secondary" data-form="enqueueRoleTaskForm" data-id="${e(m.id)}">派任务池</button>
+            ${button('工程授权', 'member', m.id)}
+          </div>
+        </div>`
+      })()
+    : `<div class="dsh-office-inspector">
+        <div class="dsh-office-insp-head">
+          <strong>实时办公大厅 · 接力协同</strong>
+          <span class="hero-meta-chip ${activeCount > 0 ? 'is-blue' : 'is-ok'} ds-num">${activeCount > 0 ? `${activeCount} 位执行中` : '全员在线就绪'}</span>
+        </div>
+        <div class="dsh-office-kpi-row ds-num">
+          <span><span>已通过条款</span> <b>${fs.passing}/${fs.total}</b></span>
+          <span><span>跨角色评审</span> <b>${reviews.length}</b></span>
+          <span><span>待审审批</span> <b>${pendingToolApprovals.length}</b></span>
+        </div>
+        ${latestTrace ? `<div class="dsh-office-trace-line ds-num"><code>${e(latestTrace.kind || 'event')}</code> <span>${e(latestTrace.body || '')}</span></div>` : ''}
+        <div class="dsh-office-quick-prompts">
+          <button type="button" class="secondary" data-dm-prompt="@Maya 审一下当前 V1 范围与遗漏">@Maya 审一下当前 V1 范围与遗漏</button>
+          <button type="button" class="secondary" data-dm-prompt="@Ethan 汇报当前切片与风险边界">@Ethan 汇报当前切片与风险边界</button>
+          <button type="button" class="secondary" data-dm-prompt="@Claire 对最新交付跑独立 QA 核验">@Claire 对最新交付跑独立 QA 核验</button>
+        </div>
+      </div>`
+
+  const officeChatBody = typeof renderOfficeChatHtml === 'function'
+    ? renderOfficeChatHtml({ board, office, status, analysisKinds, defaultMemberId: selectedOfficeMemberId, limit: 14 })
+    : ''
+
+  const officeShellHtml = `<div class="dsh-office-shell">
+    <div class="dsh-office-stage">
+      <div class="dsh-office-hud">
+        <div class="dsh-office-hud-left">
+          <span class="hero-meta-chip">${dsIcon('compass', 12)}<span>3D 等轴测实时工位</span></span>
+          ${pendingToolApprovals.length ? `<button type="button" class="dsh-office-warn-btn" data-page="approvals">⚠ Ask 审批 (${pendingToolApprovals.length})</button>` : ''}
+        </div>
+        <div class="dsh-office-cam-bar">
+          <button type="button" class="ghost" data-office-cam="rotate" title="旋转 90°">${dsIcon('refresh', 12)}<span>旋转视角</span></button>
+          <button type="button" class="ghost" data-office-cam="zoomOut" aria-label="缩小">−</button>
+          <button type="button" class="ghost" data-office-cam="zoomIn" aria-label="放大">+</button>
+          <button type="button" class="ghost" data-office-cam="reset">重置视角</button>
+        </div>
+      </div>
+      <canvas id="bench-office-3d-canvas" class="dsh-office-canvas" aria-label="Bench Studio 3D 协同办公室"></canvas>
+      <div class="dsh-office-legend">
+        <button type="button" class="dsh-legend-pill${!selectedOfficeMemberId ? ' is-selected' : ''}" data-office-select="">全景群聊</button>
+        ${roster.map(r => `<button type="button" class="dsh-legend-pill${selectedOfficeMemberId === r.member.id ? ' is-selected' : ''}" data-office-select="${e(r.member.id)}">
+          <span class="sm-avatar av-${e(r.companyRoleId || 'project')}">${e(Array.from(r.member.name || '?')[0].toUpperCase())}</span>
+          <span>${e(r.member.name)}</span>
+          ${r.isActive ? '<span class="presence-dot" aria-hidden="true"></span>' : ''}
+        </button>`).join('')}
+      </div>
+    </div>
+    <aside class="dsh-office-drawer" aria-label="工位详情与实时协同聊天">
+      ${inspectorHtml}
+      <div class="dsh-office-chat">
+        <div class="dsh-office-chat-head">
+          <strong>实时协作对话</strong>
+          <button type="button" class="ghost" data-page="chat"><span>打开完整对话</span> ›</button>
+        </div>
+        ${officeChatBody}
+      </div>
+    </aside>
+  </div>`
+
+  if (mode === 'office') {
+    return modeBarHtml + officeShellHtml
+  }
+
+  return modeBarHtml + topoHtml + matrixSection + reviewSection + settingsSection
 }

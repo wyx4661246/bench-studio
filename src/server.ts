@@ -33,6 +33,7 @@ const assets = {
   '/build-view.js':['build-view.js','text/javascript; charset=utf-8'],
   '/files-view.js':['files-view.js','text/javascript; charset=utf-8'],
   '/team-view.js':['team-view.js','text/javascript; charset=utf-8'],
+  '/office-3d.js':['office-3d.js','text/javascript; charset=utf-8'],
   '/cmdk.js':['cmdk.js','text/javascript; charset=utf-8'],
   '/company.js':['company.js','text/javascript; charset=utf-8'],
   '/messenger.js':['messenger.js','text/javascript; charset=utf-8'],

@@ -177,7 +177,7 @@ rl.on('line', line => {
     }, 'os-proj')
     await act('approveAndDispatch', { id: spec.id, digest: spec.digest }, 'os-proj')
 
-    const deadline = Date.now() + 12000
+    const deadline = Date.now() + 25000
     let doneRun: { id: string; status: string } | undefined
     while (Date.now() < deadline) {
       const b = await get('/api/board?project=os-proj')

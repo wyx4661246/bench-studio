@@ -25,7 +25,7 @@ export function renderInlineMarkdown(raw, { mode = 'doc' } = {}) {
   s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
   if (mode === 'chat') {
-    s = s.replace(/([@＠][^\s@＠，。！？：:；;、（）()]{1,12})/g, '<span class="chat-mention">$1</span>')
+    s = s.replace(/([@＠][^\s@＠<>《》"'`，。！？：:；;、（）()[\]]{1,12})/g, '<span class="chat-mention">$1</span>')
   } else {
     s = s.replace(/\[P0\]/g, '<span class="md-pill p0">P0</span>')
     s = s.replace(/\[P1\]/g, '<span class="md-pill p1">P1</span>')

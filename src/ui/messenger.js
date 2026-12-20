@@ -182,7 +182,9 @@ function resolveComposerMetricPill(board, office) {
   return `${empCount || 5}A · ${projCount}P`
 }
 
-function composer(name, board, office = null) {
+function composer(name, board, office = null, opts = {}) {
+  const defaultMemberId = opts.defaultMemberId || ''
+  const compact = Boolean(opts.compact)
   const modelLabel = resolveComposerModelLabel(board, office)
   const metricText = resolveComposerMetricPill(board, office)
 
@@ -218,10 +220,10 @@ function composer(name, board, office = null) {
          ${dsIcon('users', 13)}
          <select name="memberId" aria-label="提及成员">
            <option value="">智能意图路由</option>
-           ${board.members.map(x => `<option value="${esc(x.id)}">@${esc(x.name)}</option>`).join('')}
+           ${board.members.map(x => `<option value="${esc(x.id)}"${x.id === defaultMemberId ? ' selected' : ''}>@${esc(x.name)}</option>`).join('')}
          </select>
        </label>
-       <button type="button" class="dsh-ghost-pill" data-form="enqueueRoleTaskForm">${dsIcon('layers', 13)}<span>派任务池</span></button>`
+       ${compact ? '' : `<button type="button" class="dsh-ghost-pill" data-form="enqueueRoleTaskForm">${dsIcon('layers', 13)}<span>派任务池</span></button>`}`
     : `${plusMenu}
        <button type="button" class="dsh-ghost-pill" data-form="companyIssue">${dsIcon('shield', 13)}<span>工作区内立项 ▾</span></button>`
 
@@ -303,9 +305,8 @@ function replyBubble(m) {
     bubble(m.reply_name, m.reply_model, m.replied_at, body, actionButtons, false, '', metaHtml) + '</div>'
 }
 
-function projectThread({ board, status, analysisKinds, pending, preview }) {
+function buildProjectMessageRecords({ board, status, analysisKinds, includeTasks = true }) {
   const records = []
-  const issueOf = id => board.issues.find(i => i.id === id)
   const member = id => board.members.find(m => m.id === id)
   const author = id => {
     const m = member(id)
@@ -356,28 +357,43 @@ function projectThread({ board, status, analysisKinds, pending, preview }) {
     const attached = i ? card('REQ', i.title, '需求记录', `data-form="issueDetails" data-id="${esc(i.id)}"`) : ''
     records.push([m.created_at, bubble('我', m.member_id ? '@' + (member(m.member_id)?.name ?? '成员') : '负责人', m.created_at, m.body, attached, true) + replyBubble(m)])
   }
-  const latestDoneByKind = new Map()
-  for (const a of board.analyses) {
-    if (a.state === 'done') {
-      const prev = latestDoneByKind.get(a.kind)
-      if (!prev || String(a.created_at) >= String(prev)) latestDoneByKind.set(a.kind, a.created_at)
+  if (includeTasks) {
+    const latestDoneByKind = new Map()
+    for (const a of board.analyses) {
+      if (a.state === 'done') {
+        const prev = latestDoneByKind.get(a.kind)
+        if (!prev || String(a.created_at) >= String(prev)) latestDoneByKind.set(a.kind, a.created_at)
+      }
+    }
+    for (const a of board.analyses) {
+      if (a.state === 'failed' && latestDoneByKind.has(a.kind) && String(latestDoneByKind.get(a.kind)) >= String(a.created_at)) {
+        continue
+      }
+      const [name, role, tint] = author(a.member_id)
+      records.push([a.created_at, bubble(name, role, a.created_at, analysisExcerpt(a),
+        card('记录', analysisKinds[a.kind], status(a.state), `data-form="analysis" data-id="${esc(a.id)}"`), false, tint)])
+    }
+    for (const r of board.runs) {
+      const t = board.tasks.find(t => t.id === r.task_id)
+      const [name, role, tint] = author(r.member_id)
+      const round = r.attempt && r.attempt > 1 ? ` · 第 ${r.attempt} 轮` : ''
+      const usage = r.tokens_used > 0 ? ` · ${r.steps_count || 0} 步 · ${r.tokens_used} tok` : ''
+      records.push([r.created_at, bubble(name, role, r.created_at, r.detail, card('DEV', t?.title ?? '执行交接', status(r.status) + round + usage + (r.commit_sha ? ' · ' + r.commit_sha.slice(0, 9) : ''), `data-form="runDetails" data-id="${esc(r.id)}"`), false, tint)])
     }
   }
-  for (const a of board.analyses) {
-    if (a.state === 'failed' && latestDoneByKind.has(a.kind) && String(latestDoneByKind.get(a.kind)) >= String(a.created_at)) {
-      continue
-    }
-    const [name, role, tint] = author(a.member_id)
-    records.push([a.created_at, bubble(name, role, a.created_at, analysisExcerpt(a),
-      card('记录', analysisKinds[a.kind], status(a.state), `data-form="analysis" data-id="${esc(a.id)}"`), false, tint)])
-  }
-  for (const r of board.runs) {
-    const t = board.tasks.find(t => t.id === r.task_id)
-    const [name, role, tint] = author(r.member_id)
-    const round = r.attempt && r.attempt > 1 ? ` · 第 ${r.attempt} 轮` : ''
-    const usage = r.tokens_used > 0 ? ` · ${r.steps_count || 0} 步 · ${r.tokens_used} tok` : ''
-    records.push([r.created_at, bubble(name, role, r.created_at, r.detail, card('DEV', t?.title ?? '执行交接', status(r.status) + round + usage + (r.commit_sha ? ' · ' + r.commit_sha.slice(0, 9) : ''), `data-form="runDetails" data-id="${esc(r.id)}"`), false, tint)])
-  }
+  return records.sort((a, b) => a[0].localeCompare(b[0])).map(x => x[1])
+}
+
+function renderCompactOfficeChat({ board, office, status, analysisKinds, defaultMemberId = '', limit = 16 }) {
+  const rows = buildProjectMessageRecords({ board, status, analysisKinds, includeTasks: false }).slice(-limit).join('')
+  return '<div id="live-trace" class="live-trace" hidden></div>' +
+    `<div class="sm-thread dsh-office-thread" id="message-list">${rows || '<div class="dsh-empty-thread"><h3>办公室频道就绪</h3><p>点击左侧 3D 工位或直接输入消息，与专家面对面讨论或下发任务。</p></div>'}</div>` +
+    composer(board.project.name, board, office, { compact: true, defaultMemberId })
+}
+
+function projectThread({ board, status, analysisKinds, pending, preview }) {
+  const issueOf = id => board.issues.find(i => i.id === id)
+  const rows = buildProjectMessageRecords({ board, status, analysisKinds, includeTasks: true }).join('')
 
   // Distilled, single compact status strip instead of 4 loud stacked banners!
   const waiting = board.proposals.find(x => x.status === 'pending')
@@ -427,7 +443,6 @@ function projectThread({ board, status, analysisKinds, pending, preview }) {
   }
 
   const bannerWrap = banners.length ? `<div class="conv-banners">${banners.join('')}</div>` : ''
-  const rows = records.sort((a, b) => a[0].localeCompare(b[0])).map(x => x[1]).join('')
   return bannerWrap + '<div id="live-trace" class="live-trace" hidden></div>' + `<div class="sm-thread" id="message-list">${rows || '<div class="dsh-empty-thread"><h3>开始构建或探讨需求</h3><p>直接描述目标、追问设计细节，或 @某位专家 协同推进。</p></div>'}</div>` + composer(board.project.name, board)
 }
 
@@ -452,4 +467,4 @@ function proactiveBubble(m, tint = '') {
   return `<div data-reply="${esc(m.id)}" data-state="done"><article class="sm-line is-proactive">${badge(first(m.reply_name), tint)}<div><span class="sm-sender"><strong>${esc(m.reply_name)}</strong><span class="sm-role-meta">${esc(m.reply_model)}</span><time>${esc(clock)}</time></span><div class="sm-bubble is-md"><div class="proactive-tag">${esc(kindLabel)} · ${esc(title)}</div>${renderChatMarkdown(m.reply_body)}</div>${actionButtons}</div></article></div>`
 }
 
-export { replyBubble, proactiveBubble, renderChatMarkdown, esc, badge, contact, tabButton, card, bubble, header, sidebar, composer, projectThread }
+export { replyBubble, proactiveBubble, renderChatMarkdown, renderCompactOfficeChat, esc, badge, contact, tabButton, card, bubble, header, sidebar, composer, projectThread }

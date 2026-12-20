@@ -17,7 +17,9 @@ import { analysisPacket, analysisProtocol, canonicalizePlanRules, correctionPack
 import type { AnalysisKind } from './presets.ts'
 import { classifyConnectionProvenance, estimateRunCostUsd } from './agent-loop.ts'
 import { ensureDemoProjectSeeded } from './demo-seed.ts'
-import type { LLMAttestation, LLMCallKind, NativeConnection, UpstreamRepo } from './agent-loop.ts'
+import type { ExecutionPermissionMode, LLMAttestation, LLMCallKind, NativeConnection, UpstreamRepo } from './agent-loop.ts'
+import { loadWorkspaceHooks } from './hooks.ts'
+import { loadWorkspaceMCPConfigs } from './mcp-client.ts'
 import { loadRepoAgentInstructions } from './repo-instructions.ts'
 import { cleanupWorkspaceWorktree, detectProjectStack } from './brownfield.ts'
 import { pickEscalationModel } from './model-tiers.ts'
@@ -315,6 +317,9 @@ export class TeamStore extends CompanyStore {
         case 'runInteractionDesign': return this.#runInteractionDesign(projectId, args)
         case 'approveStageGate': return this.#approveStageGate(projectId, args)
         case 'setGateMode': return this.#setGateMode(projectId, args)
+        case 'setPermissionMode': return this.#setPermissionMode(projectId, args)
+        case 'decideToolApproval': return this.#decideToolApproval(projectId, args)
+        case 'rewindCheckpoint': return this.#rewindCheckpoint(projectId, args)
         case 'resumeFromCheckpoint': return this.#resumeFromCheckpoint(projectId, args)
         case 'setConstitution': return this.#setConstitution(projectId, args)
         case 'rejectAndRepair': return this.#rejectAndRepair(projectId, args)
@@ -2302,6 +2307,19 @@ export class TeamStore extends CompanyStore {
         WHERE a.run_id IN (SELECT id FROM analysis_runs WHERE project_id=? ORDER BY rowid DESC LIMIT 50) ORDER BY a.run_id,a.attempt`),
       operations:rows('SELECT * FROM operations_plans WHERE project_id=? ORDER BY id'),
       feedback:rows('SELECT * FROM feedback WHERE project_id=? ORDER BY rowid DESC LIMIT 100'),
+      permissionMode: this.getPermissionMode(projectId),
+      toolApprovals: this.listToolApprovals(projectId),
+      recentCheckpoints: rows('SELECT id,run_id,step,tool_name,touched_path,summary,tree_commit,created_at FROM run_checkpoints WHERE project_id=? ORDER BY rowid DESC LIMIT 30'),
+      hooksCount: (() => {
+        const firstRepo = this.listRepositories(projectId)[0]
+        const targetDir = firstRepo?.directory || project.rootDirectory
+        return loadWorkspaceHooks(targetDir).length
+      })(),
+      workspaceMcpServers: (() => {
+        const firstRepo = this.listRepositories(projectId)[0]
+        const targetDir = firstRepo?.directory || project.rootDirectory
+        return loadWorkspaceMCPConfigs(targetDir).map(c => ({ id: c.id, name: c.name, transport: c.transport || 'stdio', source: c.source || '.mcp.json' }))
+      })(),
       notices,cursor,
     }
   }
@@ -2322,7 +2340,8 @@ export class TeamStore extends CompanyStore {
     }
     const todos = safeJsonParse<unknown[]>(run.todos, [], 'team-store:run-detail-todos')
     const qualityReport = safeJsonParse<Record<string, unknown>>(run.quality_report, {}, 'team-store:run-detail-qr')
-    return { ...run, todos, qualityReport, diffStat, diff, snapshot:{ ...snapshot,sources:snapshot.sources.map(({label,digest}) => ({label,digest})) },records,checks }
+    const checkpoints = this.listRunCheckpoints(projectId, runId)
+    return { ...run, todos, qualityReport, diffStat, diff, snapshot:{ ...snapshot,sources:(snapshot.sources ?? []).map(({label,digest}) => ({label,digest})) },records,checks,checkpoints }
   }
 
   queued() {
@@ -2686,6 +2705,7 @@ export class TeamStore extends CompanyStore {
         this.db.prepare("UPDATE work_runs SET status='unknown',detail=? WHERE id=?").run(detail,String(row.id))
         this.record(String(row.id),'unknown',detail)
       }
+      this.db.prepare("UPDATE tool_approvals SET status='rejected', decision_reason='服务重启，原挂起审批已关闭', decided_at=CURRENT_TIMESTAMP WHERE status='pending'").run()
     })
   }
 
@@ -5948,6 +5968,152 @@ export class TeamStore extends CompanyStore {
       createdTasks,
       scheduledRuns,
       gateMode,
+    }
+  }
+
+  getPermissionMode(projectId: string): ExecutionPermissionMode {
+    const row = this.db.prepare('SELECT permission_mode FROM project_pipelines WHERE project_id=? ORDER BY updated_at DESC LIMIT 1').get(projectId)
+    const raw = String(row?.permission_mode ?? 'auto')
+    return (raw === 'plan' || raw === 'ask' || raw === 'auto') ? raw : 'auto'
+  }
+
+  #setPermissionMode(projectId: string, a: Input) {
+    const mode = choice(a.permissionMode ?? a.mode ?? 'auto', ['plan', 'ask', 'auto'] as const) as ExecutionPermissionMode
+    const existing = this.db.prepare('SELECT issue_id FROM project_pipelines WHERE project_id=? ORDER BY updated_at DESC LIMIT 1').get(projectId)
+    if (existing?.issue_id) {
+      this.db.prepare('UPDATE project_pipelines SET permission_mode=?, updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND issue_id=?')
+        .run(mode, projectId, String(existing.issue_id))
+    } else {
+      const latestIssue = this.db.prepare('SELECT id FROM issues WHERE project_id=? ORDER BY priority, rowid DESC LIMIT 1').get(projectId)
+      if (latestIssue?.id) {
+        const existingProj = this.#project(projectId)
+        const stack = detectProjectStack(existingProj.rootDirectory)
+        this.db.prepare(`INSERT INTO project_pipelines(project_id,issue_id,mode,stage,gate_mode,constitution,permission_mode,updated_at)
+          VALUES (?,?,'auto','planning','standard',?,?,CURRENT_TIMESTAMP)`)
+          .run(projectId, String(latestIssue.id), stack.constitutionId, mode)
+      }
+    }
+    const labels: Record<ExecutionPermissionMode, string> = {
+      plan: 'Plan 只读规划模式（严禁写文件与执行命令）',
+      ask: 'Ask 人机确认模式（写入文件与执行 Shell 前暂停弹窗确认）',
+      auto: 'Auto 授权目录自动执行（遵守白名单与安全围栏）',
+    }
+    this.postProjectNote(projectId, `__AGENT__:permission:运行权限模式已切换为 **${labels[mode]}**`, null)
+    return { projectId, permissionMode: mode }
+  }
+
+  createToolApproval(input: {
+    projectId: string
+    runId: string
+    step: number
+    toolName: string
+    args: Record<string, unknown>
+    riskLevel: 'low' | 'medium' | 'high'
+    previewDiff: string
+  }) {
+    const approvalId = randomUUID()
+    this.db.prepare(`
+      INSERT INTO tool_approvals(id,project_id,run_id,step,tool_name,args_json,risk_level,preview_diff,status)
+      VALUES (?,?,?,?,?,?,?,?,'pending')
+    `).run(
+      approvalId,
+      input.projectId,
+      input.runId,
+      input.step,
+      input.toolName,
+      JSON.stringify(input.args ?? {}),
+      input.riskLevel,
+      input.previewDiff.slice(0, 8000),
+    )
+    return approvalId
+  }
+
+  listToolApprovals(projectId: string) {
+    return this.db.prepare(`
+      SELECT id, project_id, run_id, step, tool_name, args_json, risk_level, preview_diff, status, decision_reason, created_at, decided_at
+      FROM tool_approvals
+      WHERE project_id = ?
+      ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, rowid DESC
+      LIMIT 40
+    `).all(projectId)
+  }
+
+  #decideToolApproval(projectId: string, a: Input) {
+    const approvalId = id(a.id)
+    const decision = choice(a.decision ?? 'approved', ['approved', 'approved_session', 'rejected'] as const)
+    const reason = typeof a.reason === 'string' ? a.reason.trim().slice(0, 1000) : ''
+    const row = this.db.prepare('SELECT id, run_id, status FROM tool_approvals WHERE project_id=? AND id=?').get(projectId, approvalId)
+    if (!row) throw new Error('找不到该工具审批请求')
+    if (String(row.status) !== 'pending') {
+      return { id: approvalId, status: String(row.status), runId: String(row.run_id), decision: String(row.status), reason }
+    }
+    this.db.prepare(`
+      UPDATE tool_approvals
+      SET status = ?, decision_reason = ?, decided_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND project_id = ?
+    `).run(decision, reason, approvalId, projectId)
+    this.record(String(row.run_id), 'approval', `负责人已裁决工具审批 ${approvalId.slice(0, 8)}：${decision}${reason ? ` (${reason})` : ''}`)
+    return { id: approvalId, runId: String(row.run_id), decision, reason }
+  }
+
+  recordRunCheckpoint(input: {
+    projectId: string
+    runId: string
+    step: number
+    toolName: string
+    touchedPath?: string
+    summary?: string
+    treeCommit: string
+  }) {
+    const ckId = randomUUID()
+    this.db.prepare(`
+      INSERT INTO run_checkpoints(id,project_id,run_id,step,tool_name,touched_path,summary,tree_commit)
+      VALUES (?,?,?,?,?,?,?,?)
+    `).run(
+      ckId,
+      input.projectId,
+      input.runId,
+      input.step,
+      input.toolName,
+      String(input.touchedPath ?? ''),
+      String(input.summary ?? `${input.toolName} @ step ${input.step}`).slice(0, 300),
+      input.treeCommit,
+    )
+    return ckId
+  }
+
+  listRunCheckpoints(projectId: string, runId: string) {
+    return this.db.prepare(`
+      SELECT id, project_id, run_id, step, tool_name, touched_path, summary, tree_commit, created_at
+      FROM run_checkpoints
+      WHERE project_id = ? AND run_id = ?
+      ORDER BY step DESC, rowid DESC
+      LIMIT 60
+    `).all(projectId, runId)
+  }
+
+  #rewindCheckpoint(projectId: string, a: Input) {
+    const runId = id(a.runId)
+    const checkpointId = id(a.checkpointId)
+    const run = this.run(projectId, runId)
+    const ck = this.db.prepare('SELECT id, step, tool_name, touched_path, tree_commit FROM run_checkpoints WHERE project_id=? AND run_id=? AND id=?')
+      .get(projectId, runId, checkpointId)
+    if (!ck) throw new Error('找不到指定的执行检查点')
+    const targetDir = run.workspace && existsSync(run.workspace)
+      ? run.workspace
+      : (this.listRepositories(projectId).find(r => r.repoId === parse<Snapshot>(run.snapshot).repoId)?.directory ?? '')
+    if (!targetDir || !existsSync(targetDir)) throw new Error('运行工作区不存在，无法恢复该检查点')
+    const treeCommit = String(ck.tree_commit)
+    readGit(targetDir, 'cat-file', '-e', `${treeCommit}^{commit}`)
+    readGit(targetDir, 'read-tree', '-u', '--reset', treeCommit)
+    this.record(runId, 'checkpoint', `已回退恢复工作区到 Step ${Number(ck.step)} 检查点 (${treeCommit.slice(0, 12)} · ${String(ck.tool_name)})`)
+    return {
+      ok: true,
+      runId,
+      checkpointId,
+      step: Number(ck.step),
+      toolName: String(ck.tool_name),
+      treeCommit,
     }
   }
 

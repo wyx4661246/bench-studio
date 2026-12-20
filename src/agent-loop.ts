@@ -23,9 +23,11 @@ import { loadSkillByName, listSkillSummaries } from './skills-loader.ts'
 import { runLocalBrowserScenario } from './quality-gates.ts'
 import type { BrowserActionStep } from './quality-gates.ts'
 import { runPostEditDiagnostics } from './brownfield.ts'
+import { executeWorkspaceHooks } from './hooks.ts'
 
 export type ModelProtocol = 'openai' | 'anthropic' | 'ollama'
 export type ToolProfile = 'readonly' | 'scoped_write' | 'qa_verify'
+export type ExecutionPermissionMode = 'plan' | 'ask' | 'auto'
 
 export type NativeConnection = {
   id: string
@@ -147,6 +149,7 @@ export async function executeToolCallsBatch<TCall extends { name: string }, TRes
   options?: {
     onParallelBatch?: (batch: TCall[]) => void
     shouldStopAfter?: (res: TResult) => boolean
+    signal?: AbortSignal
   },
 ): Promise<{ results: { call: TCall; result: TResult }[]; parallelBatches: number; parallelCalls: number }> {
   const results: { call: TCall; result: TResult }[] = []
@@ -154,6 +157,7 @@ export async function executeToolCallsBatch<TCall extends { name: string }, TRes
   let parallelCalls = 0
   let i = 0
   while (i < toolCalls.length) {
+    if (options?.signal?.aborted) throw new Error('运行已被中止')
     if (PARALLEL_READONLY_TOOLS.has(toolCalls[i].name)) {
       let end = i
       while (end < toolCalls.length && PARALLEL_READONLY_TOOLS.has(toolCalls[end].name)) end++
@@ -162,7 +166,10 @@ export async function executeToolCallsBatch<TCall extends { name: string }, TRes
         parallelBatches++
         parallelCalls += slice.length
         options?.onParallelBatch?.(slice)
-        const settled = await Promise.all(slice.map((tc, offset) => runOne(tc, i + offset)))
+        const settled = await Promise.all(slice.map((tc, offset) => {
+          if (options?.signal?.aborted) return Promise.reject(new Error('运行已被中止'))
+          return runOne(tc, i + offset)
+        }))
         for (let k = 0; k < slice.length; k++) {
           results.push({ call: slice[k], result: settled[k] })
           if (options?.shouldStopAfter?.(settled[k])) return { results, parallelBatches, parallelCalls }
@@ -180,6 +187,11 @@ export async function executeToolCallsBatch<TCall extends { name: string }, TRes
   return { results, parallelBatches, parallelCalls }
 }
 
+export type ToolApprovalDecision = {
+  decision: 'approved' | 'approved_session' | 'rejected'
+  reason?: string
+}
+
 export type AgentLoopOptions = {
   connection: NativeConnection
   systemPrompt: string
@@ -193,12 +205,22 @@ export type AgentLoopOptions = {
   mcpPool?: MCPPool
   allowWebFetch?: boolean
   disableTools?: boolean
+  permissionMode?: ExecutionPermissionMode
+  enableHooks?: boolean
   maxSteps?: number
   maxContextChars?: number
   signal?: AbortSignal
   onEvent?: (kind: string, body: string) => void
   onDelta?: (delta: StreamDelta) => void
   onTodo?: (todos: TodoItem[]) => void
+  onApprovalRequired?: (req: {
+    step: number
+    toolName: string
+    args: Record<string, unknown>
+    riskLevel: 'low' | 'medium' | 'high'
+    previewDiff: string
+  }) => Promise<ToolApprovalDecision>
+  onStepCheckpoint?: (info: { step: number; toolName: string; touchedPath?: string }) => Promise<void> | void
   sandboxRunner?: (
     executable: string,
     args: string[],
@@ -796,12 +818,13 @@ const TOOL_SPECS = [
 export const BUILTIN_TOOL_NAMES: readonly string[] = TOOL_SPECS.map(t => t.name)
 
 function toolsForProfile(profile: ToolProfile, hasWorkspace: boolean, opts?: AgentLoopOptions) {
+  const effectiveProfile: ToolProfile = opts?.permissionMode === 'plan' ? 'readonly' : profile
   const list: { name: string; description: string; parameters: Record<string, unknown> }[] = []
   if (hasWorkspace) {
     const netTools = opts?.allowWebFetch !== false ? ['web_search', 'web_fetch'] : []
-    const allowed = profile === 'readonly'
-      ? new Set(['list_files', 'find_files', 'read_file', 'grep_search', 'git_status', 'git_diff', 'os_info', 'load_skill', ...netTools])
-      : profile === 'qa_verify'
+    const allowed = effectiveProfile === 'readonly'
+      ? new Set(['list_files', 'find_files', 'read_file', 'grep_search', 'git_status', 'git_diff', 'os_info', 'load_skill', 'submit_deliverable', ...netTools])
+      : effectiveProfile === 'qa_verify'
         ? new Set(['list_files', 'find_files', 'read_file', 'grep_search', 'run_shell', 'run_check', 'git_status', 'git_diff', 'os_info', 'load_skill', 'browser_interact', 'update_todo', 'submit_deliverable'])
         : new Set(TOOL_SPECS.filter(t => opts?.allowWebFetch !== false || (t.name !== 'web_fetch' && t.name !== 'web_search')).map(t => t.name))
     for (const spec of TOOL_SPECS) {
@@ -818,12 +841,43 @@ function toolsForProfile(profile: ToolProfile, hasWorkspace: boolean, opts?: Age
       list.push({ name: wf.name, description: wf.description, parameters: wf.parameters as unknown as Record<string, unknown> })
     }
   }
-  if (opts?.mcpPool && opts?.allowWebFetch !== false) {
+  if (opts?.mcpPool) {
     for (const mt of opts.mcpPool.listExposedTools()) {
       list.push({
         name: mt.exposedName,
         description: `[MCP ${mt.serverName}] ${mt.description || mt.name}`,
         parameters: mt.inputSchema ?? { type: 'object', properties: {} },
+      })
+    }
+    const resList = opts.mcpPool.listResources()
+    if (resList.length) {
+      list.push({
+        name: 'mcp_read_resource',
+        description: `读取已挂载 MCP 服务资源（当前可用 ${resList.length} 项：${resList.slice(0, 6).map(r => `${r.serverId}:${r.info.uri}`).join(', ')}）`,
+        parameters: {
+          type: 'object',
+          properties: {
+            server_id: { type: 'string', description: '可选 MCP 服务 ID（不填则自动匹配 URI 所属服务）' },
+            uri: { type: 'string', description: '资源 URI' },
+          },
+          required: ['uri'],
+        },
+      })
+    }
+    const prList = opts.mcpPool.listPrompts()
+    if (prList.length) {
+      list.push({
+        name: 'mcp_get_prompt',
+        description: `获取已挂载 MCP 服务的模板 Prompt（可用：${prList.slice(0, 6).map(p => `${p.serverId}:${p.info.name}`).join(', ')}）`,
+        parameters: {
+          type: 'object',
+          properties: {
+            server_id: { type: 'string', description: '可选 MCP 服务 ID（不填则自动匹配 Prompt 所属服务）' },
+            name: { type: 'string', description: 'Prompt 名称' },
+            arguments: { type: 'object', description: '可选模板参数键值对' },
+          },
+          required: ['name'],
+        },
       })
     }
   }
@@ -1155,6 +1209,39 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Pr
     } catch (error) {
       return { output: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) }
     }
+  }
+
+  if (call.name === 'mcp_read_resource' && opts.mcpPool) {
+    try {
+      const uri = String(args.uri ?? '')
+      const explicitSid = String(args.server_id ?? '').trim()
+      const matched = explicitSid
+        ? explicitSid
+        : (opts.mcpPool.listResources().find(r => r.info.uri === uri)?.serverId ?? '')
+      const text = await opts.mcpPool.readResource(matched, uri)
+      return { output: text.slice(0, maxToolOutput) }
+    } catch (error) {
+      return { output: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) }
+    }
+  }
+
+  if (call.name === 'mcp_get_prompt' && opts.mcpPool) {
+    try {
+      const pName = String(args.name ?? '')
+      const explicitSid = String(args.server_id ?? '').trim()
+      const matched = explicitSid
+        ? explicitSid
+        : (opts.mcpPool.listPrompts().find(p => p.info.name === pName)?.serverId ?? '')
+      const rawArgs = (args.arguments && typeof args.arguments === 'object') ? args.arguments as Record<string, string> : {}
+      const text = await opts.mcpPool.getPrompt(matched, pName, rawArgs)
+      return { output: text.slice(0, maxToolOutput) }
+    } catch (error) {
+      return { output: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) }
+    }
+  }
+
+  if (opts.permissionMode === 'plan' && new Set(['write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file', 'run_shell', 'run_check', 'browser_interact']).has(call.name)) {
+    return { output: JSON.stringify({ error: `当前处于 Plan 只读规划模式，禁止执行写入或命令工具 ${call.name}。请先输出方案或切回 Ask / Auto 模式。` }) }
   }
 
   if (!workspace) return { output: JSON.stringify({ error: '当前运行没有绑定工作区目录' }) }
@@ -1927,21 +2014,70 @@ async function callProvider(
   throw new Error('模型调用重试耗尽')
 }
 
+export function inferModelContextLimitChars(model: string): number {
+  const m = (model || '').toLowerCase()
+  if (/claude|opus|sonnet|haiku|gemini-2|gemini-3/.test(m)) return 320_000
+  if (/deepseek|gpt-4o|gpt-5|o1|o3|o4/.test(m)) return 220_000
+  if (/qwen|llama|mistral|codellama|gemma|phi/.test(m)) return 72_000
+  return defaultMaxContextChars
+}
+
+const MUTATING_OR_SHELL_TOOLS = new Set([
+  'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file', 'run_shell', 'run_check',
+])
+
+const WORKSPACE_MUTATING_TOOLS = new Set([
+  'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file', 'run_shell',
+])
+
+function buildToolApprovalPreview(call: ToolCall): { riskLevel: 'low' | 'medium' | 'high'; previewDiff: string } {
+  const a = call.arguments ?? {}
+  if (call.name === 'delete_file' || call.name === 'run_shell') {
+    const body = call.name === 'delete_file'
+      ? `DELETE ${String(a.path ?? '')}`
+      : `$ ${String(a.command ?? '')}${a.cwd ? ` (cwd=${String(a.cwd)})` : ''}`
+    return { riskLevel: 'high', previewDiff: body.slice(0, 1800) }
+  }
+  if (call.name === 'edit_file') {
+    return {
+      riskLevel: 'medium',
+      previewDiff: `--- a/${String(a.path ?? '')}\n+++ b/${String(a.path ?? '')}\n- ${String(a.old_text ?? '').slice(0, 600)}\n+ ${String(a.new_text ?? '').slice(0, 600)}`,
+    }
+  }
+  if (call.name === 'apply_patch' && Array.isArray(a.hunks)) {
+    const hunks = (a.hunks as { old_text?: unknown; new_text?: unknown }[]).slice(0, 5)
+    return {
+      riskLevel: 'medium',
+      previewDiff: `PATCH ${String(a.path ?? '')} (${a.hunks.length} hunks)\n` +
+        hunks.map((h, i) => `@@ hunk ${i + 1} @@\n- ${String(h.old_text ?? '').slice(0, 240)}\n+ ${String(h.new_text ?? '').slice(0, 240)}`).join('\n'),
+    }
+  }
+  if (call.name === 'write_file') {
+    const content = String(a.content ?? '')
+    return {
+      riskLevel: 'medium',
+      previewDiff: `WRITE ${String(a.path ?? '')} (${Buffer.byteLength(content)} bytes)\n${content.slice(0, 800)}`,
+    }
+  }
+  return { riskLevel: 'medium', previewDiff: `${call.name} ${JSON.stringify(a).slice(0, 800)}` }
+}
+
 export function compactMessagesIfNeeded(
   messages: Record<string, unknown>[],
   maxChars: number,
   touchedFiles: Set<string> = new Set(),
   isAnthropic = false,
+  semanticSummary?: string,
 ): { compacted: boolean; beforeChars: number; afterChars: number } {
   const measure = () => JSON.stringify(messages).length
   const beforeChars = measure()
-  if (beforeChars <= maxChars || messages.length <= 7) {
+  if (beforeChars <= maxChars) {
     return { compacted: false, beforeChars, afterChars: beforeChars }
   }
 
-  // Phase 1: shrink older tool outputs beyond the latest 14 messages (~3-4 multi-tool steps) so active working set never thrashes
-  const keepTail = 14
-  const cutoff = messages.length - keepTail
+  // Phase 1: shrink older tool outputs beyond the latest 12 messages so active working set never thrashes
+  const keepTail = Math.min(12, Math.max(4, messages.length - 1))
+  const cutoff = Math.max(1, messages.length - keepTail)
   for (let i = 1; i < cutoff; i++) {
     const m = messages[i]
     if (!isAnthropic && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 500) {
@@ -1955,22 +2091,64 @@ export function compactMessagesIfNeeded(
     }
   }
 
-  // Phase 2: if still over budget, fold middle turns into one compact summary block while keeping first prompt + clean tail boundary
+  // Phase 2: fold middle turns into a semantic handoff block while preserving messages[0] + valid tool_call boundaries
   let afterChars = measure()
   if (afterChars > maxChars && messages.length > keepTail + 2) {
     let tailStart = messages.length - keepTail
-    // Ensure we never orphan a tool response without its preceding assistant tool_calls
     while (tailStart > 1 && (!isAnthropic ? messages[tailStart].role === 'tool' : messages[tailStart].role === 'user' && Array.isArray(messages[tailStart].content))) {
       tailStart--
     }
     if (tailStart > 2) {
       const removed = tailStart - 1
-      const summary = `[上下文自动压缩：已折叠早期 ${removed} 条历史消息。已修改文件：${[...touchedFiles].join('、') || '暂无'}。请优先推进代码编写与落盘，切勿反复重复 read_file 同一批已读文件。]`
+      const fallbackText = `[上下文自动压缩：已折叠早期 ${removed} 条历史消息。已修改文件：${[...touchedFiles].join('、') || '暂无'}。请继续推进编码与验证，切勿反复重读已读文件。]`
+      const summary = semanticSummary?.trim()
+        ? `[上下文语义交接摘要（已折叠 ${removed} 条早期消息；修改文件：${[...touchedFiles].join('、') || '无'}）]\n${semanticSummary.trim()}`
+        : fallbackText
       messages.splice(1, removed, { role: 'user', content: summary })
       afterChars = measure()
     }
   }
+
+  // Phase 3: guard against massive initial user prompt overflowing small context windows
+  if (afterChars > maxChars && typeof messages[0]?.content === 'string') {
+    const budget0 = Math.max(4000, Math.floor(maxChars * 0.55))
+    if (messages[0].content.length > budget0) {
+      messages[0] = {
+        ...messages[0],
+        content: `${messages[0].content.slice(0, budget0)}\n\n...(早期参考附录已按模型窗口上限自动截断，核心目标与契约见上下文及工作区文件)`,
+      }
+      afterChars = measure()
+    }
+  }
   return { compacted: afterChars < beforeChars, beforeChars, afterChars }
+}
+
+async function generateSemanticCompactionSummary(
+  opts: AgentLoopOptions,
+  messages: Record<string, unknown>[],
+  touchedFiles: Set<string>,
+): Promise<string | undefined> {
+  if (messages.length < 8) return undefined
+  const digest = messages.slice(1, -6).map((m, idx) => {
+    const role = String(m.role ?? 'msg')
+    const raw = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')
+    return `${idx + 1}. [${role}] ${raw.slice(0, 260).replace(/\s+/g, ' ')}`
+  }).join('\n').slice(0, 8000)
+  if (!digest.trim()) return undefined
+  try {
+    const conn: NativeConnection = { ...opts.connection, thinking: false }
+    const res = await callProvider(
+      conn,
+      'You compress engineering agent history concisely. Output bullet points preserving: 1) current subgoal, 2) files modified/checked, 3) confirmed interface/test facts or errors, 4) exact next action. Max 180 words.',
+      [{ role: 'user', content: `Touched files: ${[...touchedFiles].join(', ') || 'none'}\n\nHistory excerpt:\n${digest}` }],
+      [],
+      opts.signal,
+    )
+    const clean = res.text.trim()
+    return clean.length >= 20 ? clean.slice(0, 1400) : undefined
+  } catch {
+    return undefined
+  }
 }
 
 export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
@@ -1982,11 +2160,13 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
 }> {
   const loopStartedAt = Date.now()
   const maxSteps = opts.maxSteps ?? (opts.workspace ? 25 : 4)
-  const maxContextChars = opts.maxContextChars ?? defaultMaxContextChars
+  const maxContextChars = opts.maxContextChars ?? inferModelContextLimitChars(opts.connection.model)
   const tools = opts.disableTools ? [] : toolsForProfile(opts.connection.toolProfile, Boolean(opts.workspace), opts)
   const isAnthropic = opts.connection.protocol === 'anthropic'
   const messages: Record<string, unknown>[] = [{ role: 'user', content: opts.userPrompt }]
   const touchedFiles = new Set<string>()
+  const recentToolSignatures: string[] = []
+  let sessionAutoApproved = opts.permissionMode !== 'ask'
   let totalTokens = 0
   let promptTokens = 0
   let completionTokens = 0
@@ -2044,18 +2224,19 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
   for (let step = 1; step <= maxSteps; step++) {
     if (opts.signal?.aborted) throw new Error('运行已被中止')
 
-    if (step > 3) {
-      const comp = compactMessagesIfNeeded(messages, maxContextChars, touchedFiles, isAnthropic)
+    if (step > 2 && JSON.stringify(messages).length > maxContextChars) {
+      const semantic = messages.length > 10 ? await generateSemanticCompactionSummary(opts, messages, touchedFiles) : undefined
+      const comp = compactMessagesIfNeeded(messages, maxContextChars, touchedFiles, isAnthropic, semantic)
       if (comp.compacted) {
-        opts.onEvent?.('compaction', `[第 ${step} 步] 上下文自动压缩：${comp.beforeChars} → ${comp.afterChars} 字符`)
+        opts.onEvent?.('compaction', `[第 ${step} 步] 上下文自动压缩（${semantic ? 'LLM 语义摘要' : '窗口折叠'}）：${comp.beforeChars} → ${comp.afterChars} 字符`)
       }
     }
 
-    const stripReadonlyTools = step === maxSteps && maxSteps > 1 && opts.connection.toolProfile === 'readonly' && tools.length > 0
+    const stripReadonlyTools = step === maxSteps && maxSteps > 1 && (opts.connection.toolProfile === 'readonly' || opts.permissionMode === 'plan') && tools.length > 0
     if (stripReadonlyTools) {
       messages.push({
         role: 'user',
-        content: '研究步数已达上限，本轮不再提供工具调用。请停止调用任何工具，直接依据已掌握信息输出最终完整交付结果（严格按要求的 JSON 格式）。',
+        content: '研究步数已达上限，本轮不再提供工具调用。请停止调用任何工具，直接依据已掌握信息输出最终完整交付结果。',
       })
     }
     const stepTools = stripReadonlyTools ? [] : tools
@@ -2078,12 +2259,36 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
         opts.onEvent?.('output', `[第 ${step} 步] 输出达到长度上限或思考未输出工具调用，已自动续写引导（第 ${truncationNudges} 次）`)
         messages.push({
           role: 'user',
-          content: '上一轮思考过长导致未输出工具调用。请保持思考非常简短，立即分批逐个文件调用 write_file 落盘（每轮写 1-2 个文件即可），完成后运行验收并 submit_deliverable。',
+          content: '上一轮思考过长导致未输出工具调用。请保持思考非常简短，立即分批调用 edit_file / apply_patch / write_file 落盘，完成后运行验收并 submit_deliverable。',
         })
         continue
       }
+      if (opts.workspace && opts.enableHooks !== false) {
+        await executeWorkspaceHooks(opts.workspace, 'Stop', { toolOutput: lastText, signal: opts.signal })
+      }
       opts.onEvent?.('output', `[第 ${step} 步] ${lastText.slice(0, 600)}`)
       return { answer: lastText, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
+    }
+
+    // Doom-loop circuit breaker: catch identical consecutive tool retries before burning full step budget
+    let doomInterventionNote = ''
+    for (const tc of reply.toolCalls) {
+      const sig = `${tc.name}:${JSON.stringify(tc.arguments ?? {})}`
+      recentToolSignatures.push(sig)
+      if (recentToolSignatures.length > 10) recentToolSignatures.shift()
+      let sameCount = 0
+      for (let idx = recentToolSignatures.length - 1; idx >= 0; idx--) {
+        if (recentToolSignatures[idx] === sig) sameCount++
+        else break
+      }
+      if (sameCount >= 4) {
+        opts.onEvent?.('doom_loop', `[第 ${step} 步] 🔴 Doom-Loop 熔断中止：连续 ${sameCount} 次重复相同调用 ${tc.name}`)
+        throw new Error(`Doom-Loop 熔断：连续 ${sameCount} 次重复调用 ${tc.name}(${JSON.stringify(tc.arguments).slice(0, 120)}) 无进展，已强制终止循环。`)
+      }
+      if (sameCount === 3) {
+        opts.onEvent?.('doom_loop', `[第 ${step} 步] ⚠️ Doom-Loop 预警：连续 3 次相同调用 ${tc.name}，注入策略切换纠偏指令`)
+        doomInterventionNote = `\n[DOOM_LOOP_INTERVENTION] 注意：你已连续 3 次调用完全相同的工具参数 (${tc.name})，第 4 次重复将被强制熔断终止！请先用 read_file / grep_search 检查真实上下文，或切换完全不同的方案。`
+      }
     }
 
     const runStepTools = async () => {
@@ -2091,12 +2296,67 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
         reply.toolCalls,
         async tc => {
           opts.onEvent?.('tool', `[第 ${step} 步] 调用 ${tc.name}(${JSON.stringify(tc.arguments).slice(0, 220)})`)
+          if (opts.workspace && opts.enableHooks !== false) {
+            const preHook = await executeWorkspaceHooks(opts.workspace, 'PreToolUse', {
+              toolName: tc.name,
+              toolInput: tc.arguments,
+              signal: opts.signal,
+            })
+            if (preHook.blocked) {
+              const blockedOut = JSON.stringify({ error: `PreToolUse Hook 拦截：${preHook.reason || '策略阻止执行'}` })
+              opts.onEvent?.('hook', `[第 ${step} 步] 🛑 PreToolUse 拦截 ${tc.name}: ${preHook.reason || ''}`)
+              return { output: blockedOut }
+            }
+          }
+          if (opts.permissionMode === 'ask' && !sessionAutoApproved && MUTATING_OR_SHELL_TOOLS.has(tc.name)) {
+            if (!opts.onApprovalRequired) {
+              return { output: JSON.stringify({ error: `Ask 权限模式要求人类确认 ${tc.name}，但当前通道未绑定审批处理器。` }) }
+            }
+            const { riskLevel, previewDiff } = buildToolApprovalPreview(tc)
+            opts.onEvent?.('approval', `[第 ${step} 步] ⏸ 等待人工确认 ${tc.name} (${riskLevel})`)
+            const dec = await opts.onApprovalRequired({
+              step,
+              toolName: tc.name,
+              args: tc.arguments,
+              riskLevel,
+              previewDiff,
+            })
+            if (dec.decision === 'approved_session') {
+              sessionAutoApproved = true
+              opts.onEvent?.('approval', `[第 ${step} 步] ✅ 用户已授权本轮会话自动放行后续修改`)
+            } else if (dec.decision === 'rejected') {
+              const rejOut = JSON.stringify({ error: `用户拒绝执行 ${tc.name}：${dec.reason || '未获授权，请调整方案或改为只读调研'}` })
+              opts.onEvent?.('approval', `[第 ${step} 步] ❌ 用户拒绝 ${tc.name}：${dec.reason || ''}`)
+              return { output: rejOut }
+            } else {
+              opts.onEvent?.('approval', `[第 ${step} 步] ✅ 用户批准执行 ${tc.name}`)
+            }
+          }
+
           const res = await executeTool(tc, opts, step)
           if (res.touched) touchedFiles.add(res.touched)
+          if (opts.workspace && opts.enableHooks !== false) {
+            const postHook = await executeWorkspaceHooks(opts.workspace, 'PostToolUse', {
+              toolName: tc.name,
+              toolInput: tc.arguments,
+              toolOutput: res.output,
+              signal: opts.signal,
+            })
+            if (postHook.systemMessages.length) {
+              res.output = `${res.output}\n[PostToolUse Hook]: ${postHook.systemMessages.join(' | ')}`.slice(0, maxToolOutput)
+            }
+          }
+          if (WORKSPACE_MUTATING_TOOLS.has(tc.name) && (res.touched || tc.name === 'run_shell') && opts.onStepCheckpoint) {
+            try { await opts.onStepCheckpoint({ step, toolName: tc.name, touchedPath: res.touched }) } catch { /* non-fatal */ }
+          }
+          if (doomInterventionNote) {
+            res.output = `${res.output}${doomInterventionNote}`.slice(0, maxToolOutput)
+          }
           opts.onEvent?.('tool', `[第 ${step} 步] ${tc.name} → ${res.output.slice(0, 300)}`)
           return res
         },
         {
+          signal: opts.signal,
           onParallelBatch: batch => {
             opts.onEvent?.('tool', `[第 ${step} 步] ⚡ 并行执行 ${batch.length} 项只读工具：${batch.map(b => b.name).join(' · ')}`)
           },
@@ -2121,7 +2381,12 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
       const executed = await runStepTools()
       const toolResults: Record<string, unknown>[] = []
       for (const { call: tc, result: res } of executed) {
-        if (res.submitted) return { answer: res.submitted, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
+        if (res.submitted) {
+          if (opts.workspace && opts.enableHooks !== false) {
+            await executeWorkspaceHooks(opts.workspace, 'Stop', { toolOutput: res.submitted, signal: opts.signal })
+          }
+          return { answer: res.submitted, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
+        }
         toolResults.push({ type: 'tool_result', tool_use_id: tc.id, content: res.output })
       }
       messages.push({ role: 'user', content: toolResults })
@@ -2138,7 +2403,12 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
       })
       const executed = await runStepTools()
       for (const { call: tc, result: res } of executed) {
-        if (res.submitted) return { answer: res.submitted, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
+        if (res.submitted) {
+          if (opts.workspace && opts.enableHooks !== false) {
+            await executeWorkspaceHooks(opts.workspace, 'Stop', { toolOutput: res.submitted, signal: opts.signal })
+          }
+          return { answer: res.submitted, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
+        }
         messages.push({ role: 'tool', tool_call_id: tc.id, content: res.output })
       }
     }

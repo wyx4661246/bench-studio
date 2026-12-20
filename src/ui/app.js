@@ -538,8 +538,13 @@ async function api(path, body) {
 const scoped = (path,extra={}) => '/api/' + path + '?' + new URLSearchParams({project:selected,...extra})
 function announce(message) { byId('announcement').textContent = message }
 function pendingCount() {
-  return board ? board.analysisQuestions.length + board.proposals.filter(x => x.status === 'pending').length +
-    board.interrupts.filter(x => x.status === 'pending').length + board.releases.filter(x => x.state === 'pending').length : 0
+  if (!board) return 0
+  const pipe = (board.pipelines ?? [])[0]
+  const clarifyCount = (board.clarificationSessions ?? []).filter(c => c.state === 'awaiting_user').length
+  const toolAppCount = (board.toolApprovals ?? []).filter(a => a.status === 'pending').length
+  return board.analysisQuestions.length + board.proposals.filter(x => x.status === 'pending').length +
+    board.interrupts.filter(x => x.status === 'pending').length + board.releases.filter(x => x.state === 'pending').length +
+    clarifyCount + toolAppCount + (pipe?.pending_gate_run_id ? 1 : 0)
 }
 
 const officeUI = companyInterface({e,button,block,empty,tag,small,item,p,field,openForm,openDetail})
@@ -605,18 +610,20 @@ async function refresh() {
 const renderer={chat:()=>projectThread({board,status,analysisKinds,pending:pendingCount(),preview:previewState}),board:boardView,approvals,team,sources:sourcesView,runs:runsView,meetings,memory}
 const tabs=(entries,active)=>entries.map(([key,label])=>tabButton(key,label,active)).join('')
 const subnav=(entries)=>'<div class="subnav">'+tabs(entries,page)+'</div>'
-const deliveryTabs=[['board','任务看板'],['runs','运行记录']]
+const deliveryTabs=[['runs','运行记录'],['board','任务看板']]
 function projectPage() {
   const inDelivery=deliveryTabs.some(([key])=>key===page)
   const activeRunCount = (board.runs ?? []).filter(r => ['queued','preparing','running'].includes(r.status)).length
   const fileBadgeCount = filesState.projectId === selected && filesState.listing ? filesState.listing.entries.length : 0
+  const pendingTotal = pendingCount()
   const mainTabs=[
     ['flow','设计工作台'],
     ['runs', activeRunCount ? `长程开发 (${activeRunCount})` : '长程开发'],
     ['files', fileBadgeCount ? `文件 (${fileBadgeCount})` : '文件'],
+    ['approvals', pendingTotal ? `审批待办 (${pendingTotal})` : '审批待办'],
     ['chat','协作对话'],
   ]
-  const activeTop = ['flow','meetings','floor','ops','approvals'].includes(page) ? 'flow' : ['runs','board'].includes(page) ? 'runs' : ['files','deliverables'].includes(page) ? 'files' : ['sources','memory'].includes(page) ? 'team' : page
+  const activeTop = ['flow','meetings','floor','ops'].includes(page) ? 'flow' : ['runs','board'].includes(page) ? 'runs' : ['files','deliverables'].includes(page) ? 'files' : ['sources','memory'].includes(page) ? 'team' : page
   const pvTopLink = previewState?.running
     ? `<a class="button-link dsh-top-pv" href="${e(previewState.url)}" target="_blank" rel="noopener">${dsIcon('external', 13)}<span>运行预览</span></a>`
     : ''
@@ -1904,12 +1911,14 @@ function projectPage() {
       `${a.check_status === 'passed' ? '✓ 通过' : a.check_status === 'failed' ? '✗ 未过' : '待核验'} · ${a.check_detail || a.path || a.stage_id}`,
       `data-form="viewArtifact" data-id="${e(a.stage_id)}" data-extra="${e(a.issue_id)}"`
     )).join('')
-    return subnav(filesNav) +
+    return renderLifecycleRail() + subnav(filesNav) +
       block('各阶段落盘交付文档与报告', artifactCards || empty('暂无已落盘的阶段产物文档。'))
   }
-  if(page==='runs') return renderLifecycleRail() + runsView()
+  if(page==='runs') return renderLifecycleRail() + subnav(deliveryTabs) + runsView()
+  if(page==='board') return renderLifecycleRail() + subnav(deliveryTabs) + renderer.board()
+  if(page==='approvals') return renderLifecycleRail() + renderer.approvals()
   if(page==='chat') return renderLifecycleRail() + renderer.chat()
-  return (inDelivery?subnav(deliveryTabs):['sources','memory'].includes(page)?subnav(filesNav):'')+renderer[page]()
+  return (inDelivery?renderLifecycleRail()+subnav(deliveryTabs):['sources','memory'].includes(page)?renderLifecycleRail()+subnav(filesNav):'')+renderer[page]()
 }
 function studioPage(){
   const emp=office.employees.find(x=>x.id===person)
@@ -2094,9 +2103,17 @@ function studioPage(){
         </div>`
       : ''
     const roomHtml = room.map(m => {
-      if (String(m.body ?? '').startsWith('__PROACTIVE__:')) {
+      const bodyStr = String(m.body ?? '')
+      if (bodyStr.startsWith('__PROACTIVE__:')) {
         const senderEmp = office.employees.find(x => x.name === m.reply_name)
         return proactiveBubble(m, senderEmp?.role_id ?? emp?.role_id ?? '')
+      }
+      if (bodyStr.startsWith('__SUBTASK__:')) {
+        const rest = bodyStr.slice('__SUBTASK__:'.length)
+        const sep = rest.indexOf(':')
+        const targetName = sep >= 0 ? rest.slice(0, sep) : (m.reply_name || '专家')
+        const subQ = sep >= 0 ? rest.slice(sep + 1) : rest
+        return `<div class="subtask-dispatch-note"><span class="hero-meta-chip is-blue">协同拆单</span> <b>@${e(targetName)}</b> <span>${e(subQ)}</span></div>` + replyBubble(m)
       }
       return bubble('我','负责人',m.created_at,m.body,'',true)+replyBubble(m)
     }).join('')
@@ -2264,6 +2281,30 @@ function boardView() {
 }
 
 function approvals() {
+  const toolApprovals = (board.toolApprovals ?? []).map(a => {
+    const tName = task(run(a.run_id)?.task_id)?.title ?? a.run_id?.slice(0, 8) ?? '执行'
+    const actBtns = a.status === 'pending'
+      ? `<button type="button" class="sm-primary" data-quick-action="decideToolApproval" data-id="${e(a.id)}" data-extra="approved">批准本次</button>` +
+        `<button type="button" class="secondary" data-quick-action="decideToolApproval" data-id="${e(a.id)}" data-extra="approved_session">本轮免批</button>` +
+        button('拒绝', 'rejectToolApproval', a.id)
+      : ''
+    return item(`${a.tool_name} · Step ${a.step}`,
+      `${tag(a.status)} <span class="hero-meta-chip${a.risk_level === 'high' ? ' is-warn' : ''}">${e(a.risk_level)}</span> ${small(tName)}` +
+      (a.preview_diff ? `<pre class="dsh-approval-preview">${e(a.preview_diff)}</pre>` : '') +
+      (a.decision_reason ? p(`审批备注：${a.decision_reason}`) : ''),
+      actBtns)
+  }).join('')
+  const pendingClarify = (board.clarificationSessions ?? []).filter(c => c.state === 'awaiting_user').map(c =>
+    item(`Gate 0 多维需求澄清 (${(c.questions ?? []).length} 项待拍板)`,
+      tag('pending') + p(c.focus || '已梳理出关键产品取舍分叉，点击填写澄清后生成高质量 PRD。'),
+      `<button type="button" class="secondary" data-quick-action="submitClarifyRecommended" data-id="${e(c.id)}">按推荐直出 PRD</button><button type="button" class="sm-primary" data-page="flow">填写澄清单</button>`)).join('')
+  const activePipe = (board.pipelines ?? [])[0]
+  const pendingGateRun = activePipe?.pending_gate_run_id ? board.runs.find(r => r.id === activePipe.pending_gate_run_id && r.status === 'ready') : null
+  const stageGates = pendingGateRun
+    ? item(`阶段停点待拍板 · ${task(pendingGateRun.task_id)?.title ?? pendingGateRun.id}`,
+        tag('pending') + p(pendingGateRun.detail || '阶段产物与自动化核验已完成，等待负责人拍板放行。'),
+        `<button type="button" class="sm-primary" data-form="stageGateConfirm" data-id="${e(pendingGateRun.id)}">审阅拍板</button>`)
+    : ''
   const specs = board.proposals.map(x => {
     const parsed = JSON.parse(x.content)
     const hasChoices = Boolean(parsed.defaultInclusions?.length || parsed.clarifications?.length || parsed.milestones?.length)
@@ -2278,8 +2319,14 @@ function approvals() {
   const releases = board.releases.map(x => item('本地发布包',tag(x.state)+details('发布清单',pretty(JSON.parse(x.manifest)))+(x.receipt ? pre(x.receipt) : ''),
     x.state==='pending' ? button('批准导出','approveRelease',x.id)+button('拒绝','rejectRelease',x.id) : '')).join('')
   const questions=board.analysisQuestions.map(q=>item(memberName(q.member_id)+' · '+analysisKinds[q.kind],p(q.detail),button('答复并重开分析','answerAnalysis',q.id))).join('')
-  return (questions?block('成员等你确认',questions):'')+block('方案',specs || empty('暂无方案审批。')) + block('客诉插单',interrupts || empty('暂无插单申请。')) + block('组合联调',board.integrations.map(x=>item('联调回执',tag(x.state)+details('候选组合与命令',x.manifest+'\n'+x.command)+(x.output?pre(x.output):''))).join('') || empty('多工程发布组合需取得联调回执。'))
-    + block('发布包',releases || empty('暂无发布申请。'))
+  return (questions?block('成员等你确认',questions):'')+
+    (pendingClarify?block('Gate 0 需求澄清待确认',pendingClarify):'')+
+    (stageGates?block('阶段停点待确认',stageGates):'')+
+    block('工具执行审批 (Ask Mode)', toolApprovals || empty('暂无工具审批记录（切换长程开发权限为「Ask 逐次」后，高风险写入与 Shell 命令将在此暂停确认）。'))+
+    block('方案',specs || empty('暂无方案审批。')) +
+    block('客诉插单',interrupts || empty('暂无插单申请。')) +
+    block('组合联调',board.integrations.map(x=>item('联调回执',tag(x.state)+details('候选组合与命令',x.manifest+'\n'+x.command)+(x.output?pre(x.output):''))).join('') || empty('多工程发布组合需取得联调回执。'))+
+    block('发布包',releases || empty('暂无发布申请。'))
 }
 
 function team() {
@@ -2671,6 +2718,11 @@ async function actionForm(form,key,extra) {
         }),
       ], {}, '严谨模式会在编码前自动停在 Stage 2 架构设计（docs/02-design.md）等你评审拍板；里程碑全审会在每个阶段完成后暂停确认。')
     }
+    case 'rejectToolApproval': {
+      return openForm('拒绝工具执行 (Ask Mode)', 'decideToolApproval', [
+        field('reason', '拒绝原因或修正建议（将回传给 Agent 继续调整思路）', optional(area('', '例如：请勿修改 production 配置，只更新测试夹具。'))),
+      ], { id: key, decision: 'rejected' })
+    }
     case 'stageGateConfirm': {
       const r = run(key)
       if (!r) return openDetail('阶段停点确认', empty('未找到待确认的阶段运行。'))
@@ -2852,11 +2904,16 @@ async function actionForm(form,key,extra) {
       const todoBlock = Array.isArray(result.todos) && result.todos.length
         ? `<div class="todo-list">${result.todos.map(t => `<div class="todo-row"><span>${t.status === 'done' ? '✓' : t.status === 'in_progress' ? '▶' : t.status === 'failed' ? '✗' : '○'}</span><span>${e(t.content)}</span>${tag(t.status)}</div>`).join('')}</div>`
         : ''
+      const checkpointsBlock = Array.isArray(result.checkpoints) && result.checkpoints.length
+        ? `<div class="todo-list"><strong>步骤检查点与 Git 时光回溯 (${result.checkpoints.length})</strong>${result.checkpoints.map(ck =>
+            `<div class="todo-row"><span>🔖</span><span><b>Step ${ck.step} · <code>${e(ck.tool_name)}</code></b> ${e(ck.touched_path || ck.summary || '')} <small class="ds-num">${e(String(ck.tree_commit || '').slice(0, 10))}</small></span><button type="button" class="secondary" data-quick-action="rewindCheckpoint" data-id="${e(ck.id)}" data-extra="${e(result.id)}">回退到此步</button></div>`,
+          ).join('')}</div>`
+        : ''
       const diffBlock = result.diff ? details(`代码改动 Diff${result.diffStat ? ' · ' + result.diffStat.split('\n').at(-1)?.trim() : ''}`, result.diffStat + '\n\n' + result.diff) : ''
       const openWsBtn = result.workspace ? `<button type="button" class="secondary" data-quick-action="openPath" data-id="${e(result.workspace)}">打开工作区目录 ↗</button>` : ''
       const retroBtn = ['failed', 'rejected', 'ready', 'accepted'].includes(result.status) ? button('沉淀为 SKILL.md', 'promoteRetroSkill') : ''
       return openDetail('运行证据',tag(result.status)+small(` ${result.steps_count || 0} 步 · ${(result.tokens_used || 0).toLocaleString()} tok`)+p(result.detail)+small(result.workspace)+`<div class="row">${openWsBtn}${retroBtn}</div>`+
-        gateBlock+todoBlock+diffBlock+
+        gateBlock+todoBlock+checkpointsBlock+diffBlock+
         details('生效配置',pretty(result.snapshot))+result.checks.map(x=>details(`${x.command_id} v${x.command_version} · ${x.passed ? '通过' : '失败'}`,x.output)).join('')+
         pre(result.records.map(x=>`[${x.kind}] ${x.body}`).join('\n')))
     }
@@ -3478,6 +3535,17 @@ document.addEventListener('click',async event => {
         return
       }
     }
+    if (button.dataset.permissionMode) {
+      const pm = button.dataset.permissionMode
+      await perform('setPermissionMode', { permissionMode: pm })
+      const lbls = {
+        plan: '🔍 Plan 只读模式（拦截文件写入与 Shell）',
+        ask: '🛡️ Ask 逐次审批模式（写文件/Shell 暂停待确认）',
+        auto: '⚡ Auto 自动模式（沙箱工作区内自动放行）',
+      }
+      announce(`已切换运行权限模式为：${lbls[pm] || pm}`)
+      return
+    }
     if (button.dataset.gateMode) {
       const gm = button.dataset.gateMode
       await perform('setGateMode', { gateMode: gm })
@@ -3796,6 +3864,18 @@ document.addEventListener('click',async event => {
         announce(`已打开本地路径：${data.id}`)
         return
       }
+      if (qa === 'decideToolApproval') {
+        const decision = data.extra || 'approved'
+        await perform('decideToolApproval', { id: data.id, decision })
+        announce(decision === 'approved_session' ? '✅ 已允许本轮所有同类工具调用免审批继续执行' : decision === 'rejected' ? '⛔ 已拒绝该工具调用' : '✅ 已批准本次工具执行，Agent 正在继续推进…')
+        return
+      }
+      if (qa === 'rewindCheckpoint') {
+        const res = await perform('rewindCheckpoint', { runId: data.extra, checkpointId: data.id })
+        if (dialog.open) dialog.close()
+        announce(`⏪ 已无损回退工作区到 Step ${res.step} 检查点 (${res.toolName})`)
+        return
+      }
       if (qa === 'deleteFeature') {
         await perform('deleteFeature', { id: data.id, issueId: data.extra || undefined })
         if (dialog.open) dialog.close()
@@ -4055,10 +4135,10 @@ document.addEventListener('submit',async event=>{
     if (action === 'runProductResearch') {
       const fd = new FormData(form)
       const focus = String(fd.get('focus') ?? '').trim()
+      activePlanStage = 1
+      activeStep1Sub = 'sources'
       await perform('runProductResearch', { focus })
-      activePlanStage = 0
       announce('🔎 已唤醒 Maya 执行 Stage 0 行业与竞品调研（同步生成 5 维能力清单），完成后自动收录进资料库…')
-      await refresh()
       return
     }
     if (action === 'discoverCapabilities') {
@@ -4400,11 +4480,29 @@ function connectEventStream() {
       return
     }
     if (payload.type === 'run_delta' && payload.projectId === selected && payload.kind === 'shell' && payload.chunk) {
+      const snippet = String(payload.chunk).trim().slice(-140)
+      if (snippet) pushLiveTrace(payload.projectId, 'shell', `[step ${payload.step || 1}] ${snippet}`)
       const trace = byId('live-trace')
       if (trace) {
         trace.hidden = false
-        trace.textContent = `[Shell 实时流 · step ${payload.step || 1}] ${String(payload.chunk).trim().slice(-140)}`
+        trace.textContent = `[Shell 实时流 · step ${payload.step || 1}] ${snippet}`
       }
+      return
+    }
+    if (payload.type === 'tool_approval_needed' && payload.projectId === selected) {
+      pushLiveTrace(payload.projectId, 'approval', `[Ask Mode] ${payload.toolName} @ step ${payload.step || 1} 等待放行`)
+      const trace = byId('live-trace')
+      if (trace) {
+        trace.hidden = false
+        trace.textContent = `[Ask 审批暂停] ${payload.toolName} (Step ${payload.step || 1}) 等待人工批准…`
+      }
+      announce(`🛡️ Ask 权限审批暂停：${payload.toolName} (Step ${payload.step || 1}) 等待放行`)
+      scheduleSSERefresh()
+      return
+    }
+    if (payload.type === 'run_checkpoint' && payload.projectId === selected) {
+      pushLiveTrace(payload.projectId, 'checkpoint', `Step ${payload.step || 1} 检查点已落盘 (${payload.toolName}${payload.touchedPath ? ' · ' + payload.touchedPath : ''})`)
+      scheduleSSERefresh()
       return
     }
     if (payload.type === 'run_todo' && payload.projectId === selected) {

@@ -1,6 +1,6 @@
 {
   "name": "bench-studio",
-  "version": "0.51.0",
+  "version": "0.52.0",
   "description": "Stop AI coding agents from faking tests and hiding behind mocks. Zero-dependency Node 22 multi-agent engineering harness with SHA-256 locked QA anchors, anti-mock drift ledger, 4-view architecture sandbox, and headless Chrome CDP gates.",
   "license": "MIT",
   "type": "module",

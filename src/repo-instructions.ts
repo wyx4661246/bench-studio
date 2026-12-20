@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 
 export const REPO_INSTRUCTION_CANDIDATES = [
@@ -22,12 +22,57 @@ export type RepoInstructionsBundle = {
 }
 
 const MAX_PER_FILE_CHARS = 5000
-const MAX_TOTAL_CHARS = 12000
+const MAX_TOTAL_CHARS = 14000
+const SKIP_SCAN_DIRS = new Set([
+  '.git', 'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', '.nuxt', 'target', 'coverage',
+])
+
+function discoverInstructionRelativePaths(canonicalRoot: string): string[] {
+  const ordered: string[] = [...REPO_INSTRUCTION_CANDIDATES]
+  const seen = new Set<string>(ordered)
+  const addIfAbsent = (rel: string) => {
+    if (!seen.has(rel)) {
+      seen.add(rel)
+      ordered.push(rel)
+    }
+  }
+
+  // .claude/rules/*.md (standard rule fragments)
+  const rulesDir = join(canonicalRoot, '.claude', 'rules')
+  if (existsSync(rulesDir)) {
+    try {
+      for (const ent of readdirSync(rulesDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (ent.isFile() && /\.md$/i.test(ent.name)) {
+          addIfAbsent(`.claude/rules/${ent.name}`)
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  // Monorepo nested AGENTS.md / CLAUDE.md (depth <= 2)
+  const scanSubdirs = (dir: string, relPrefix: string, depth: number) => {
+    if (depth > 2) return
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const ent of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!ent.isDirectory() || ent.name.startsWith('.') || SKIP_SCAN_DIRS.has(ent.name)) continue
+      const nextRel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name
+      const nextAbs = join(dir, ent.name)
+      for (const target of ['AGENTS.md', 'CLAUDE.md']) {
+        if (existsSync(join(nextAbs, target))) addIfAbsent(`${nextRel}/${target}`)
+      }
+      if (depth < 2) scanSubdirs(nextAbs, nextRel, depth + 1)
+    }
+  }
+  scanSubdirs(canonicalRoot, '', 1)
+  return ordered
+}
 
 /**
  * Safely discovers and loads standard repository-level AI engineering instruction files
- * (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`)
- * strictly contained within `repoRoot` (blocking symlink escapes and oversized files).
+ * (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`,
+ * `.claude/rules/*.md`, and nested package `AGENTS.md`) strictly contained within `repoRoot`
+ * (blocking symlink escapes and oversized files).
  */
 export function loadRepoAgentInstructions(repoRoot: string | null | undefined): RepoInstructionsBundle {
   const empty: RepoInstructionsBundle = { files: [], totalBytes: 0, combinedPrompt: '' }
@@ -46,7 +91,7 @@ export function loadRepoAgentInstructions(repoRoot: string | null | undefined): 
   let usedChars = 0
   let totalBytes = 0
 
-  for (const rel of REPO_INSTRUCTION_CANDIDATES) {
+  for (const rel of discoverInstructionRelativePaths(canonicalRoot)) {
     if (usedChars >= MAX_TOTAL_CHARS) break
     const candidate = join(canonicalRoot, rel)
     if (!existsSync(candidate)) continue
@@ -79,7 +124,7 @@ export function loadRepoAgentInstructions(repoRoot: string | null | undefined): 
   if (!files.length) return empty
   const combinedPrompt = [
     `【仓库内置工程规范自动继承（已加载 ${files.map(f => f.path).join('、')}）】`,
-    '以下规范来自目标代码仓库根目录的 AI 工程约束文件，请在本轮分析、编码与验收中严格遵守：',
+    '以下规范来自目标代码仓库的 AI 工程约束文件，请在本轮分析、编码与验收中严格遵守：',
     sections.join('\n\n'),
   ].join('\n\n')
 

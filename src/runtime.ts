@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { accessSync, constants, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -16,10 +16,10 @@ import { formatArchitecturePanoramaPrompt, formatDesignPresetPrompt, PAGE_LAYOUT
 import { formatArchitectureChoicesPrompt, formatScaleProfilePrompt, SCALE_TIER_META } from './specialists.ts'
 import { classifyConnectionProvenance, runNativeAgentLoop } from './agent-loop.ts'
 import { loadRepoAgentInstructions } from './repo-instructions.ts'
-import type { LLMAttestation, UpstreamRepo } from './agent-loop.ts'
+import type { LLMAttestation, ToolApprovalDecision, UpstreamRepo } from './agent-loop.ts'
 import { extractJsonObject } from './analysis-loop.ts'
-import { MCPPool } from './mcp-client.ts'
-import { formatSkillCatalogPrompt } from './skills-loader.ts'
+import { loadWorkspaceMCPConfigs, MCPPool } from './mcp-client.ts'
+import { expandSkillMentionsInText, formatSkillCatalogPrompt } from './skills-loader.ts'
 import { checkDesignArtifact, checkQaContractDepth, detectRepoBrownfield, probeTargetMockLedger, runAntiStubGate, runBrowserRuntimeSmoke, runConditionalRuntimeChecks } from './quality-gates.ts'
 import type { BrowserRuntimeSmokeReport, ConditionalCheckResult, TargetMockLedgerReport } from './quality-gates.ts'
 import { formatInfraContractPrompt, runInfraContractGate } from './infra-contract.ts'
@@ -78,6 +78,7 @@ export class Supervisor {
   #active = new Set<string>()
   #peerReviewed = new Set<string>()
   #presence = new Map<string, { activity: string; projectId: string | null; updatedAt: number }>()
+  #approvalWaiters = new Map<string, (d: ToolApprovalDecision) => void>()
   #drift = new Map<string,string>()
   #monitor = new Map<string,{snapshot:Snapshot,workspace:string,next:number}>()
   #timer: ReturnType<typeof setInterval>
@@ -133,12 +134,81 @@ export class Supervisor {
   async close() {
     clearInterval(this.#timer)
     this.#closing = true
+    for (const [apId, resolveWait] of [...this.#approvalWaiters.entries()]) {
+      this.#approvalWaiters.delete(apId)
+      resolveWait({ decision: 'rejected', reason: '工作台服务正在关闭' })
+    }
     for (const ac of this.#aborts.values()) ac.abort()
     for (const ac of this.#replyAborts.values()) ac.abort()
     for (const runtime of this.#running.values()) runtime.stop()
     for (const preview of [...this.#previews.values()]) await preview.stop()
     this.#previews.clear()
     while (this.#active.size) await new Promise(resolveDone => setTimeout(resolveDone,50))
+  }
+
+  notifyToolApprovalDecision(approvalId: string, decision: ToolApprovalDecision) {
+    const waiter = this.#approvalWaiters.get(approvalId)
+    if (waiter) {
+      this.#approvalWaiters.delete(approvalId)
+      waiter(decision)
+    }
+  }
+
+  #projectRepoInstructionsPrompt(projectId?: string | null, explicitDir?: string | null): string {
+    let dir = explicitDir && existsSync(explicitDir) ? explicitDir : ''
+    if (!dir && projectId) {
+      const repos = this.#store.listRepositories(projectId)
+      dir = repos[0]?.directory && existsSync(repos[0].directory) ? repos[0].directory : (this.#store.getProject(projectId)?.rootDirectory ?? '')
+    }
+    return dir ? loadRepoAgentInstructions(dir).combinedPrompt : ''
+  }
+
+  #mergeEmployeeMCPs(employeeId: string | null | undefined, workspace?: string | null) {
+    const dbConfigs = this.#store.resolveMCPServersForEmployee(employeeId)
+    const wsConfigs = loadWorkspaceMCPConfigs(workspace)
+    if (!wsConfigs.length) return dbConfigs
+    const seenNames = new Set(dbConfigs.map(c => c.name.toLowerCase()))
+    const merged = [...dbConfigs]
+    for (const wc of wsConfigs) {
+      if (!seenNames.has(wc.name.toLowerCase())) {
+        seenNames.add(wc.name.toLowerCase())
+        merged.push(wc)
+      }
+    }
+    return merged
+  }
+
+  #captureStepCheckpoint(
+    projectId: string,
+    runId: string,
+    workspace: string,
+    step: number,
+    toolName: string,
+    touchedPath?: string,
+  ) {
+    const tmpIndex = join(dirname(workspace), `.ckpt-idx-${randomUUID()}`)
+    const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_INDEX_FILE: tmpIndex }
+    const runG = (args: string[]) =>
+      execFileSync('git', ['-C', workspace, ...args], { encoding: 'utf8', stdio: 'pipe', timeout: 6000, env }).trim()
+    try {
+      runG(['add', '-A'])
+      const tree = runG(['write-tree'])
+      if (!tree) return
+      let parentHead = ''
+      try { parentHead = runG(['rev-parse', 'HEAD']) } catch { /* unborn */ }
+      const commitArgs = parentHead
+        ? ['commit-tree', tree, '-p', parentHead, '-m', `checkpoint step ${step}: ${toolName}`]
+        : ['commit-tree', tree, '-m', `checkpoint step ${step}: ${toolName}`]
+      const treeCommit = runG(commitArgs)
+      if (!treeCommit) return
+      const summary = `${toolName}${touchedPath ? ` (${touchedPath})` : ''}`
+      this.#store.recordRunCheckpoint({ projectId, runId, step, toolName, touchedPath, summary, treeCommit })
+      this.#emit({ type: 'run_checkpoint', projectId, runId, step, toolName, touchedPath })
+    } catch (err) {
+      warnNonFatal(`runtime:step-checkpoint:${runId}:${step}`, err)
+    } finally {
+      try { rmSync(tmpIndex, { force: true }) } catch { /* ignore */ }
+    }
   }
 
   previewStatus(projectId: string) {
@@ -637,6 +707,7 @@ export class Supervisor {
           : ''
         const infraContractPrompt = formatInfraContractPrompt(snapshot.infraBindings ?? [])
         const repoInstructions = loadRepoAgentInstructions(workspace)
+        const skillMentionsPrompt = expandSkillMentionsInText(snapshot.objective, workspace)
         if (repoInstructions.files.length) {
           store.record(run.id, 'context', `自动继承仓库工程规范：${repoInstructions.files.map(f => f.path).join('、')}`)
         }
@@ -648,6 +719,7 @@ export class Supervisor {
           `工程标识：${snapshot.repoId}（基线 ${snapshot.baselineCommit.slice(0, 12)}）`,
           `已登记验收命令：${snapshot.commands.map(c => `${c.id} v${c.version}`).join('、') || '无'}`,
           repoInstructions.combinedPrompt,
+          skillMentionsPrompt,
           verticalStoryMetaPrompt,
           uiKitPrompt,
           infraContractPrompt,
@@ -659,15 +731,13 @@ export class Supervisor {
         const runEmpId = store.employeeIdForMember(run.project_id, run.member_id)
         const runPolicy = store.getEmployeePolicy(runEmpId)
         const sandboxAvailable = process.platform === 'darwin' && spawnSync(sandbox, ['-p', '(version 1)(allow default)', '/usr/bin/true'], { timeout: 2000 }).status === 0
-        // Keep user-configured MCP tools available on build runs; skip redundant research MCP on design/qa_contract contract stages
-        const mcpConfigs = (runStageKind === 'design' || runStageKind === 'qa_contract')
-          ? []
-          : store.resolveMCPServersForEmployee(runEmpId)
+        const permissionMode = store.getPermissionMode(run.project_id)
+        const mcpConfigs = this.#mergeEmployeeMCPs(runEmpId, workspace)
         const mcpPool = new MCPPool()
         if (mcpConfigs.length) {
           const mcpInit = await mcpPool.connectAll(mcpConfigs, workspace)
-          if (mcpInit.tools.length) {
-            store.record(run.id, 'mcp', `已挂载 ${mcpInit.tools.length} 个 MCP 工具`)
+          if (mcpInit.tools.length || mcpInit.resources || mcpInit.prompts) {
+            store.record(run.id, 'mcp', `已挂载 ${mcpInit.tools.length} 个 MCP 工具 / ${mcpInit.resources} 资源 / ${mcpInit.prompts} 模板`)
           }
           for (const err of mcpInit.errors) {
             store.record(run.id, 'mcp', `MCP 服务 ${err.id} 连接失败：${err.error}`)
@@ -686,8 +756,44 @@ export class Supervisor {
             upstreamRepos,
             mcpPool,
             allowWebFetch: runPolicy.webAccess,
+            permissionMode,
             maxSteps: stageMaxSteps,
             signal: ac.signal,
+            onApprovalRequired: async req => {
+              const approvalId = store.createToolApproval({
+                projectId: run.project_id,
+                runId: run.id,
+                step: req.step,
+                toolName: req.toolName,
+                args: req.args,
+                riskLevel: req.riskLevel,
+                previewDiff: req.previewDiff,
+              })
+              this.#emit({
+                type: 'tool_approval_needed',
+                projectId: run.project_id,
+                runId: run.id,
+                approvalId,
+                step: req.step,
+                toolName: req.toolName,
+                riskLevel: req.riskLevel,
+              })
+              return await new Promise<ToolApprovalDecision>(resolveWait => {
+                const onAbort = () => {
+                  this.#approvalWaiters.delete(approvalId)
+                  resolveWait({ decision: 'rejected', reason: '运行已中止' })
+                }
+                if (ac.signal.aborted) return onAbort()
+                ac.signal.addEventListener('abort', onAbort, { once: true })
+                this.#approvalWaiters.set(approvalId, dec => {
+                  ac.signal.removeEventListener('abort', onAbort)
+                  resolveWait(dec)
+                })
+              })
+            },
+            onStepCheckpoint: async info => {
+              this.#captureStepCheckpoint(run.project_id, run.id, workspace!, info.step, info.toolName, info.touchedPath)
+            },
             onEvent: (kind, body) => {
               store.record(run.id, kind, body)
               this.#emit({ type: 'run_event', projectId: run.project_id, runId: run.id, kind, body: body.slice(0, 1200) })
@@ -1393,9 +1499,10 @@ export class Supervisor {
     })
 
     try {
+      const qaInst = this.#projectRepoInstructionsPrompt(run.project_id, workspace)
       const qaRes = await runNativeAgentLoop({
         connection: { ...evaluator.connection, toolProfile: 'readonly' },
-        systemPrompt: qaSystem,
+        systemPrompt: [qaSystem, qaInst].filter(Boolean).join('\n\n'),
         userPrompt: qaPrompt,
         workspace,
         upstreamRepos: qaUpstreams,
@@ -1537,9 +1644,10 @@ export class Supervisor {
           '请仅返回严格 JSON（不要附加解释文字）：',
           '{"verdict":"approved"|"changes_requested","summary":"一句话给负责人的审计总结（指出是否达到开工标准）","findings":[{"severity":"high"|"medium"|"low","title":"风险或断链标题","detail":"具体断链点与可执行修改建议"}]}',
         ].join('\n')
+        const revInst = this.#projectRepoInstructionsPrompt(pr.projectId)
         const res = await runNativeAgentLoop({
           connection: { ...reviewer.connection, thinking: false, toolProfile: 'readonly' },
-          systemPrompt: '你是严谨的跨角色评审官，擅长在开工前发现 PRD 需求与架构盲区。直接输出严格 JSON，不要调用任何工具，也不要输出多余解释。',
+          systemPrompt: ['你是严谨的跨角色评审官，擅长在开工前发现 PRD 需求与架构盲区。直接输出严格 JSON，不要调用任何工具，也不要输出多余解释。', revInst].filter(Boolean).join('\n\n'),
           userPrompt: prompt,
           disableTools: true,
           maxSteps: 1,
@@ -1661,9 +1769,10 @@ export class Supervisor {
         '请仅返回严格 JSON（不要附加解释文字）：',
         '{"verdict":"approved"|"changes_requested","summary":"一句话给负责人的评审总结","findings":[{"severity":"high"|"medium"|"low","title":"风险或缺陷标题","detail":"具体影响与修改建议"}]}',
       ].join('\n')
+      const archRevInst = this.#projectRepoInstructionsPrompt(opts.projectId)
       const res = await runNativeAgentLoop({
         connection: { ...reviewer.connection, thinking: false, toolProfile: 'readonly' },
-        systemPrompt: '你是严谨的跨角色架构与质量评审官，专注在编码前提前发现设计盲区。直接输出严格 JSON，不要调用任何工具，也不要输出多余解释。',
+        systemPrompt: ['你是严谨的跨角色架构与质量评审官，专注在编码前提前发现设计盲区。直接输出严格 JSON，不要调用任何工具，也不要输出多余解释。', archRevInst].filter(Boolean).join('\n\n'),
         userPrompt: prompt,
         disableTools: true,
         maxSteps: 1,
@@ -1750,7 +1859,8 @@ export class Supervisor {
         const bf = primaryRepo ? detectRepoBrownfield(primaryRepo) : null
         const empPolicy = store.getEmployeePolicy(empId)
         const allowNet = run.kind !== 'independent' && empPolicy.webAccess
-        const mcpConfigs = run.kind !== 'independent' ? store.resolveMCPServersForEmployee(empId) : []
+        const mcpConfigs = run.kind !== 'independent' ? this.#mergeEmployeeMCPs(empId, primaryRepo) : []
+        const analyzeRepoInst = this.#projectRepoInstructionsPrompt(run.project_id, primaryRepo)
         const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
         if (mcpPool) {
           await mcpPool.connectAll(mcpConfigs, primaryRepo ?? this.#directory)
@@ -1766,9 +1876,12 @@ export class Supervisor {
           const hasDesignMcp = isUiDesign && Boolean(mcpPool && mcpPool.listExposedTools().length > 0)
           const res = await runNativeAgentLoop({
             connection: { ...snapshot.nativeConnection, ...(isUiDesign ? { thinking: false } : {}), toolProfile: 'readonly' },
-            systemPrompt: isUiDesign
-              ? ['你是 Bench 的首席 UI/UX 交互设计师，遵循 Geist / Linear 产品工艺标准（克制明度分层、Shadow-as-Border、一屏一主按钮、线性 SVG 图标、零套娃卡片）。', hasDesignMcp ? `可按需调用已挂载的设计知识库/标杆检索工具（${mcpHint}）核对行业界面范式，随后` : '本轮不提供工具调用，严禁输出「先检索…」等过程独白，请', '直接依据任务包里的 PRD 与规范，输出完整、详尽、可直接指导前端开发的中文 Markdown《交互细节与微交互规格书》（至少 2,500 字，覆盖各核心视图的唯一导航骨架、组件 5 态完备性、L1/L2 确认弹窗、快捷键及跨端状态流转规范）。'].join('')
-              : ['你是 Bench 的岗位分析成员。严格按照输入任务包中的 protocol、instructions 和 delivery 要求产出结果。', netHint, mcpHint].filter(Boolean).join('\n'),
+            systemPrompt: [
+              isUiDesign
+                ? ['你是 Bench 的首席 UI/UX 交互设计师，遵循 Geist / Linear 产品工艺标准（克制明度分层、Shadow-as-Border、一屏一主按钮、线性 SVG 图标、零套娃卡片）。', hasDesignMcp ? `可按需调用已挂载的设计知识库/标杆检索工具（${mcpHint}）核对行业界面范式，随后` : '本轮不提供工具调用，严禁输出「先检索…」等过程独白，请', '直接依据任务包里的 PRD 与规范，输出完整、详尽、可直接指导前端开发的中文 Markdown《交互细节与微交互规格书》（至少 2,500 字，覆盖各核心视图的唯一导航骨架、组件 5 态完备性、L1/L2 确认弹窗、快捷键及跨端状态流转规范）。'].join('')
+                : ['你是 Bench 的岗位分析成员。严格按照输入任务包中的 protocol、instructions 和 delivery 要求产出结果。', netHint, mcpHint].filter(Boolean).join('\n'),
+              analyzeRepoInst,
+            ].filter(Boolean).join('\n\n'),
             userPrompt: turn.prompt,
             workspace: isUiDesign ? undefined : primaryRepo,
             mcpPool: (isUiDesign && !hasDesignMcp) ? undefined : mcpPool,
@@ -3397,7 +3510,9 @@ export class Supervisor {
         const repos = job.projectId ? this.#store.listRepositories(job.projectId) : []
         const primaryRepo = repos[0]?.directory && existsSync(repos[0].directory) ? repos[0].directory : undefined
         const empPolicy = this.#store.getEmployeePolicy(job.employeeId)
-        const mcpConfigs = this.#store.resolveMCPServersForEmployee(job.employeeId)
+        const mcpConfigs = this.#mergeEmployeeMCPs(job.employeeId, primaryRepo)
+        const chatRepoInst = this.#projectRepoInstructionsPrompt(job.projectId, primaryRepo)
+        const chatSkillExpansion = expandSkillMentionsInText(job.prompt, primaryRepo)
         const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
         if (mcpPool) {
           await mcpPool.connectAll(mcpConfigs, primaryRepo ?? this.#directory)
@@ -3405,8 +3520,11 @@ export class Supervisor {
         try {
           const res = await runNativeAgentLoop({
             connection: { ...job.nativeConnection, thinking: false, toolProfile: 'readonly' },
-            systemPrompt: `你是 Bench 的专属 Person Agent 数字员工，有自己的专业风格、专属知识库与跨项目记忆。${empPolicy.webAccess ? '需要核实外部资料或读仓库代码时可直接调用只读工具（web_search / web_fetch / find_files / read_file）' : '当前处于离线权限模式，仅可查阅本地仓库与内部资料（不可联网）'}，然后给出简洁、有观点、可执行的中文回复。`,
-            userPrompt: job.prompt,
+            systemPrompt: [
+              `你是 Bench 的专属 Person Agent 数字员工，有自己的专业风格、专属知识库与跨项目记忆。${empPolicy.webAccess ? '需要核实外部资料或读仓库代码时可直接调用只读工具（web_search / web_fetch / find_files / read_file）' : '当前处于离线权限模式，仅可查阅本地仓库与内部资料（不可联网）'}，然后给出简洁、有观点、可执行的中文回复。`,
+              chatRepoInst,
+            ].filter(Boolean).join('\n\n'),
+            userPrompt: [job.prompt, chatSkillExpansion].filter(Boolean).join('\n\n'),
             workspace: primaryRepo,
             mcpPool,
             allowWebFetch: empPolicy.webAccess,

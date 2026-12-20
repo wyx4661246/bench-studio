@@ -20,6 +20,9 @@ import { inspectWorkspaceGitDiff, listWorkspaceFiles, openWorkspacePathOnHost, r
 import { loadRepoAgentInstructions } from './repo-instructions.ts'
 
 const ui = new URL('./ui/',import.meta.url)
+const APP_VERSION = (() => {
+  try { return String((JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string }).version ?? '0.52.0') } catch { return '0.52.0' }
+})()
 const assets = {
   '/': ['index.html','text/html; charset=utf-8'],
   '/ui-kit.css':['ui-kit.css','text/css; charset=utf-8'],
@@ -117,7 +120,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         return
       }
       if (request.method === 'GET' && url.pathname === '/api/health') {
-        return json(response, 200, { ok: true, service: 'bench-studio', version: '0.50.0', node: process.version })
+        return json(response, 200, { ok: true, service: 'bench-studio', version: APP_VERSION, node: process.version })
       }
       if (request.method === 'GET' && url.pathname === '/api/prototype-view') {
         const auth = request.headers['x-harness-session'] ?? url.searchParams.get('token')
@@ -194,6 +197,9 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
       }
       if (request.method === 'GET' && url.pathname === '/api/run') {
         return json(response,200,store.runDetail(id(projectId),id(url.searchParams.get('id'))))
+      }
+      if (request.method === 'GET' && url.pathname === '/api/checkpoints') {
+        return json(response,200,{ checkpoints: store.listRunCheckpoints(id(projectId), id(url.searchParams.get('run'))) })
       }
       if (request.method === 'GET' && url.pathname === '/api/preview') {
         return json(response,200,studio.supervisor.previewStatus(id(projectId)))
@@ -525,6 +531,14 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
           if (!/^[A-Z][A-Z0-9_]*_API_KEY$/.test(credential)) throw new Error('凭据引用应为 API Key 环境变量名')
           const probe = probeExecutor(absolutePath(args.executable),credential)
           return json(response,200,store.dispatch(projectId,action,commandId,{ ...args,executable:probe.executable,version:probe.version,probe }))
+        }
+        if (action === 'decideToolApproval') {
+          const out = store.dispatch(projectId, action, commandId, args) as { id: string; decision: 'approved' | 'approved_session' | 'rejected'; reason?: string }
+          studio.supervisor.notifyToolApprovalDecision(out.id, {
+            decision: out.decision,
+            ...(out.reason ? { reason: out.reason } : {}),
+          })
+          return json(response, 200, out)
         }
         return json(response,200,store.dispatch(projectId,action,commandId,args))
       }

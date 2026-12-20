@@ -296,6 +296,15 @@ function projectThread({ board, status, analysisKinds, pending, preview }) {
   for (const m of board.messages) {
     const i = board.issues.find(i => i.origin_message_id === m.id)
     const rawBody = String(m.body ?? '')
+    const isSubtaskTagged = rawBody.startsWith('__SUBTASK__:')
+    if (isSubtaskTagged) {
+      const rest = rawBody.slice('__SUBTASK__:'.length)
+      const sep = rest.indexOf(':')
+      const targetName = sep >= 0 ? rest.slice(0, sep) : (m.reply_name || '专家')
+      const subQ = sep >= 0 ? rest.slice(sep + 1) : rest
+      records.push([m.created_at, `<div class="subtask-dispatch-note"><span class="hero-meta-chip is-blue">协同拆单</span> <b>@${esc(targetName)}</b> <span>${esc(subQ)}</span></div>` + replyBubble(m)])
+      continue
+    }
     const isAgentTagged = rawBody.startsWith('__AGENT__:')
     const isLegacySystemNote = !m.reply_state && !i && /^(🔍|🎨|🔄|✅|↩️|【待负责人拍板】)/.test(rawBody)
     if (isAgentTagged || isLegacySystemNote) {
@@ -310,13 +319,14 @@ function projectThread({ board, status, analysisKinds, pending, preview }) {
         const parts = headerLine.split(':')
         const kind = parts[1] || 'handoff'
         const title = parts.slice(2).join(':') || '同事接力'
-        const tagCls = kind === 'redteam' ? 'redteam-tag' : kind === 'adr' ? 'adr-tag' : kind === 'prodreview' ? 'prodreview-tag' : kind === 'prddecision' ? 'prddecision-tag' : kind === 'clarify' ? 'clarify-tag' : kind === 'clarify_done' ? 'prddecision-tag' : kind === 'research' ? 'adr-tag' : 'handoff-tag'
+        const tagCls = kind === 'redteam' ? 'redteam-tag' : (kind === 'adr' || kind === 'arch_clarify' || kind === 'research') ? 'adr-tag' : kind === 'prodreview' ? 'prodreview-tag' : (kind === 'prddecision' || kind === 'clarify_done') ? 'prddecision-tag' : kind === 'clarify' ? 'clarify-tag' : kind === 'permission' ? 'permission-tag' : 'handoff-tag'
         tagHtml = `<div class="${tagCls}">${esc(title)}</div>`
-        extraCls = kind === 'redteam' ? ' is-redteam' : kind === 'adr' ? ' is-adr' : kind === 'prodreview' ? ' is-prodreview' : kind === 'prddecision' ? ' is-prddecision' : kind === 'clarify' ? ' is-clarify' : kind === 'clarify_done' ? ' is-prddecision' : kind === 'research' ? ' is-adr' : ' is-handoff'
+        extraCls = kind === 'redteam' ? ' is-redteam' : (kind === 'adr' || kind === 'arch_clarify' || kind === 'research') ? ' is-adr' : kind === 'prodreview' ? ' is-prodreview' : (kind === 'prddecision' || kind === 'clarify_done') ? ' is-prddecision' : kind === 'clarify' ? ' is-clarify' : kind === 'permission' ? ' is-permission' : ' is-handoff'
         if (kind === 'redteam') { aName = '架构专家红队'; aRole = 'Gate 2 · 架构压测'; aTint = 'qa' }
         if (kind === 'prodreview') { aName = '产品专家评审团'; aRole = 'Gate 1 · 范围评审'; aTint = 'product' }
         if (kind === 'clarify' || kind === 'clarify_done') { aName = aName === 'Bench 流水线' ? 'Maya' : aName; aRole = 'Gate 0 · 需求澄清'; aTint = 'product' }
         if (kind === 'research') { aName = aName === 'Bench 流水线' ? 'Maya' : aName; aRole = 'Stage 0 · 行业调研'; aTint = 'product' }
+        if (kind === 'permission') { aName = '权限策略'; aRole = 'Human-in-the-Loop'; aTint = 'ops' }
       }
       const date = m.created_at && new Date(m.created_at.replace(' ', 'T') + (m.created_at.includes('Z') ? '' : 'Z'))
       const clock = date && !Number.isNaN(date.valueOf()) ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
@@ -356,9 +366,12 @@ function projectThread({ board, status, analysisKinds, pending, preview }) {
     ? board.runs.find(r => r.id === activePipe.pending_gate_run_id && r.status === 'ready')
     : null
   const pendingClarify = (board.clarificationSessions ?? []).find(c => c.state === 'awaiting_user')
+  const pendingToolApproval = (board.toolApprovals ?? []).find(a => a.status === 'pending')
   const banners = []
 
-  if (pendingClarify) {
+  if (pendingToolApproval) {
+    banners.push(`<div class="gate-bar"><span>Ask 权限审批：<b>${esc(pendingToolApproval.tool_name)}</b> (Step ${pendingToolApproval.step}) 等待放行</span><div class="row"><button type="button" class="sm-primary" data-quick-action="decideToolApproval" data-id="${esc(pendingToolApproval.id)}" data-extra="approved">批准本次</button><button type="button" class="secondary" data-quick-action="decideToolApproval" data-id="${esc(pendingToolApproval.id)}" data-extra="approved_session">本轮免批</button><button type="button" class="secondary" data-page="approvals">查看详情</button></div></div>`)
+  } else if (pendingClarify) {
     banners.push(`<div class="gate-bar"><span>待完成 <b>Gate 0 多维需求澄清</b>（${(pendingClarify.questions ?? []).length} 项分叉）</span><div class="row"><button type="button" class="secondary" data-quick-action="submitClarifyRecommended" data-id="${esc(pendingClarify.id)}">按推荐直出 PRD</button><button type="button" class="sm-primary" data-page="flow">填写澄清单</button></div></div>`)
   } else if (waiting) {
     let specObj = {}
@@ -377,6 +390,7 @@ function projectThread({ board, status, analysisKinds, pending, preview }) {
 
   const fs = board.featureSummary
   const hasPreviewable = board.runs.some(r => ['ready', 'accepted'].includes(r.status))
+  const hasAcceptedRuns = board.runs.some(r => r.status === 'accepted')
   if (preview?.running || hasPreviewable || (fs && fs.total > 0)) {
     const featChip = fs && fs.total > 0
       ? `<button type="button" class="dsh-ghost-pill" data-form="featureList">${dsIcon('checkCircle', 13)}<span>验收 ${fs.passing}/${fs.total}</span></button>`
@@ -388,7 +402,7 @@ function projectThread({ board, status, analysisKinds, pending, preview }) {
       : ''
     banners.push(`<div class="dsh-thread-strip">
       <div class="row">${featChip}<button type="button" class="dsh-ghost-pill" data-form="infraBindingsModal">${dsIcon('plug', 13)}<span>环境装配</span></button></div>
-      <div class="row">${pvPart}${hasPreviewable ? `<button type="button" class="ghost" data-quick-action="syncRelease">同步仓库</button>` : ''}</div>
+      <div class="row">${pvPart}${hasAcceptedRuns ? `<button type="button" class="ghost" data-quick-action="syncRelease">同步仓库</button>` : ''}</div>
     </div>`)
   }
 

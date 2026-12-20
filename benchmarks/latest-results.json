@@ -1,6 +1,6 @@
 {
   "schemaVersion": "bench.eval.v1",
-  "measuredAt": "2026-12-20T02:12:44.890Z",
+  "measuredAt": "2026-12-20T02:35:04.107Z",
   "nodeVersion": "v22.22.2",
   "platform": "darwin/arm64",
   "summary": {
@@ -9,7 +9,7 @@
     "harnessScore": "5/5",
     "baselineCatchRatePct": 0,
     "harnessCatchRatePct": 100,
-    "parallelReadSpeedup": 3.2
+    "parallelReadSpeedup": 3.14
   },
   "scenarios": [
     {
@@ -43,14 +43,14 @@
     {
       "id": "E5",
       "name": "Parallel Read-Only Tool Batching Speedup",
-      "baselineMs": 205,
-      "harnessMs": 64,
-      "speedup": 3.2,
+      "baselineMs": 204,
+      "harnessMs": 65,
+      "speedup": 3.14,
       "parallelBatches": 1,
       "parallelCalls": 4,
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Sequential: 205ms -> Bench Parallel Read Batch: 64ms (3.2x faster, write barrier preserved)"
+      "detail": "Sequential: 204ms -> Bench Parallel Read Batch: 65ms (3.14x faster, write barrier preserved)"
     }
   ]
 }

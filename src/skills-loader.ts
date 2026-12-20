@@ -321,7 +321,32 @@ export function formatSkillCatalogPrompt(workspace?: string, includeGlobal = tru
   const list = listSkillSummaries(workspace, includeGlobal).slice(0, 24)
   if (!list.length) return ''
   return [
-    '可用标准技能库（按需调用 load_skill({ name }) 加载完整 SOP，无需盲猜规范）：',
+    '可用标准技能库（按需调用 load_skill({ name }) 或在对话/指令中使用 /skill:<name> 加载完整 SOP）：',
     ...list.map(s => `- ${s.name} [${s.source}]: ${s.description.slice(0, 120)}`),
   ].join('\n')
+}
+
+/**
+ * Expands explicit `/skill:<name>` (or `/<known-skill-name>`) triggers in user prompts/messages
+ * into explicit SKILL.md SOP instructions for immediate agent adherence.
+ */
+export function expandSkillMentionsInText(text: string, workspace?: string, includeGlobal = true): string {
+  if (!text) return ''
+  const matches = [...text.matchAll(/(?:^|\s)\/(?:skill:)?([a-zA-Z0-9][a-zA-Z0-9_-]*)(?=\s|$)/g)]
+  if (!matches.length) return ''
+  const seen = new Set<string>()
+  const blocks: string[] = []
+  for (const m of matches) {
+    const slug = (m[1] ?? '').trim().toLowerCase()
+    if (!slug || seen.has(slug)) continue
+    seen.add(slug)
+    const found = loadSkillByName(slug, workspace, includeGlobal)
+    if (found) {
+      blocks.push(`### /skill:${found.name} (${found.source})\n${found.content.slice(0, 8000)}`)
+    }
+    if (blocks.length >= 3) break
+  }
+  return blocks.length
+    ? `【用户显式触发技能规范（/skill）】\n${blocks.join('\n\n')}`
+    : ''
 }

@@ -256,6 +256,9 @@ export function renderBuildWorkbenchView({
   </div>`
 
   const curGateMode = pipe?.gate_mode || 'fast'
+  const curPermMode = board.permissionMode || pipe?.permission_mode || 'auto'
+  const pendingToolApprovals = (board.toolApprovals ?? []).filter(a => a.status === 'pending')
+  const recentCheckpoints = board.recentCheckpoints ?? []
   const infraSuggested = board.suggestedInfraSpecs ?? []
   const infraSum = board.infraSummary ?? { total: 0, realCount: 0, dockerCount: 0, fallbackCount: 0, reachableCount: 0, unreachableCount: 0, uninitializedSuggestedCount: 0 }
 
@@ -269,6 +272,15 @@ export function renderBuildWorkbenchView({
       </div>
       <span class="dsh-budget-hint ds-num" title="启动前预估阶段步数上限与大模型 Token 区间">上限 ≤${plannedStepBudget} 步 · ${tokRangeText}</span>
     </div>` : ''}
+
+    <div class="dsh-strat-group" role="group" aria-label="执行权限模式">
+      <span class="dsh-strat-lbl">权限</span>
+      <div class="ds-seg">
+        <button type="button" class="ds-seg-btn${curPermMode === 'plan' ? ' is-active' : ''}" data-permission-mode="plan" title="只读分析与规划，拦截写文件与 Shell 命令">Plan 只读</button>
+        <button type="button" class="ds-seg-btn${curPermMode === 'ask' ? ' is-active' : ''}" data-permission-mode="ask" title="写入文件与执行 Shell 前暂停等待人工审批">Ask 逐次</button>
+        <button type="button" class="ds-seg-btn${curPermMode === 'auto' ? ' is-active' : ''}" data-permission-mode="auto" title="工作区内自动放行工具执行（高危命令仍拦截）">Auto 自动</button>
+      </div>
+    </div>
 
     <div class="dsh-strat-group" role="group" aria-label="阶段停点策略">
       <span class="dsh-strat-lbl">停点</span>
@@ -427,6 +439,39 @@ export function renderBuildWorkbenchView({
   const parCalls = Number(usage.parallelToolCalls ?? 0)
   const byMember = Array.isArray(usage.byMember) ? usage.byMember : []
   const traceCount = Array.isArray(liveTraceEvents) ? liveTraceEvents.length : 0
+  const toolApprovalBannerHtml = pendingToolApprovals.length
+    ? `<div class="dsh-approval-panel">${pendingToolApprovals.slice(0, 3).map(ap => `<article class="dsh-approval-card">
+        <div class="dsh-approval-head">
+          <div class="row">
+            <span class="hero-meta-chip is-warn">待人工放行</span>
+            <b><code>${e(ap.tool_name)}</code></b>
+            <small class="ds-num">Step ${ap.step} · ${e(ap.risk_level)}</small>
+          </div>
+          <div class="row">
+            <button type="button" class="sm-primary" data-quick-action="decideToolApproval" data-id="${e(ap.id)}" data-extra="approved">批准本次</button>
+            <button type="button" class="secondary" data-quick-action="decideToolApproval" data-id="${e(ap.id)}" data-extra="approved_session">本轮免批</button>
+            <button type="button" class="secondary" data-form="rejectToolApproval" data-id="${e(ap.id)}">拒绝</button>
+          </div>
+        </div>
+        ${ap.preview_diff ? `<pre class="dsh-approval-preview">${e(ap.preview_diff)}</pre>` : ''}
+      </article>`).join('')}${pendingToolApprovals.length > 3 ? `<button type="button" class="ghost" data-page="approvals">查看全部 ${pendingToolApprovals.length} 项待审工具调用 ›</button>` : ''}</div>`
+    : ''
+
+  const checkpointsBoxHtml = recentCheckpoints.length
+    ? `<div class="dsh-checkpoint-strip">
+        <div class="dsh-checkpoint-head"><strong>最近步骤检查点 (Git Tree Snapshot)</strong><small>支持 1 键无损回退工作区到任意写入前/后状态</small></div>
+        <div class="dsh-checkpoint-list">
+          ${recentCheckpoints.slice(0, 6).map(ck => `<div class="dsh-checkpoint-row">
+            <span class="hero-meta-chip ds-num">Step ${ck.step}</span>
+            <b><code>${e(ck.tool_name)}</code></b>
+            <span class="dsh-checkpoint-path">${e(ck.touched_path || ck.summary || '')}</span>
+            <code class="dsh-checkpoint-sha">${e(String(ck.tree_commit || '').slice(0, 10))}</code>
+            <button type="button" class="secondary" data-quick-action="rewindCheckpoint" data-id="${e(ck.id)}" data-extra="${e(ck.run_id)}">回退至此步</button>
+          </div>`).join('')}
+        </div>
+      </div>`
+    : ''
+
   const traceListHtml = traceCount
     ? `<div class="lh-trace-feed" id="live-trace-feed">${liveTraceEvents.slice(-30).reverse().map(ev =>
         `<div class="lh-trace-row is-${e(ev.kind || 'tool')}"><span class="lh-trace-time ds-num">${e(ev.time || '')}</span><span class="lh-trace-kind">${e(ev.kind || 'event')}</span><span class="lh-trace-body">${e(ev.body || '')}</span></div>`,
@@ -462,6 +507,7 @@ export function renderBuildWorkbenchView({
         </div>
         ${traceListHtml}
       </div>
+      ${checkpointsBoxHtml}
     </div>
   </details>`
 
@@ -481,6 +527,7 @@ export function renderBuildWorkbenchView({
     <div id="live-trace" class="live-trace"${activeRuns.length ? '' : ' hidden'}>${activeRuns.length ? '正在实时监听内置 Agent Loop 执行步骤、工具调用与外环质量门禁事件…' : ''}</div>
 
     ${compactControlsBarHtml}
+    ${toolApprovalBannerHtml}
     ${observatoryHtml}
     ${waveAndBlueprintBarHtml}
     ${stageStopBannerHtml}

@@ -18,6 +18,31 @@ import { listSkillSummaries } from './skills-loader.ts'
 
 export type ChatAction = { type: string; label: string; payload?: Record<string, unknown> }
 
+export function extractReplyMeta(snapshotRaw: unknown) {
+  const s = safeJsonParse<Record<string, unknown>>(snapshotRaw, {}, 'company-store:reply-meta')
+  const ctx = (s.contextCounts && typeof s.contextCounts === 'object') ? s.contextCounts as Record<string, unknown> : null
+  const roleTitle = typeof s.title === 'string' ? s.title : ''
+  const routeReason = typeof s.routeReason === 'string' ? s.routeReason : ''
+  const toolProfile = typeof s.tool_profile === 'string' ? s.tool_profile : (typeof s.toolProfile === 'string' ? s.toolProfile : '')
+  const autonomyLevel = typeof s.autonomy_level === 'string' ? s.autonomy_level : (typeof s.autonomyLevel === 'string' ? s.autonomyLevel : '')
+  const webAccess = s.web_access !== undefined ? Number(s.web_access) !== 0 : (typeof s.webAccess === 'boolean' ? s.webAccess : undefined)
+  if (!roleTitle && !routeReason && !toolProfile && !autonomyLevel && !ctx) return null
+  return {
+    ...(roleTitle ? { roleTitle } : {}),
+    ...(routeReason ? { routeReason } : {}),
+    ...(toolProfile ? { toolProfile } : {}),
+    ...(autonomyLevel ? { autonomyLevel } : {}),
+    ...(webAccess !== undefined ? { webAccess } : {}),
+    ...(ctx ? {
+      contextCounts: {
+        memories: Number(ctx.memories ?? 0),
+        knowledge: Number(ctx.knowledge ?? 0),
+        ownerPrefs: Number(ctx.ownerPrefs ?? 0),
+      },
+    } : {}),
+  }
+}
+
 export type RoleCandidate = {
   id: string
   employeeId: string | null
@@ -1025,6 +1050,7 @@ export class CompanyStore extends ProjectStore {
     if (!emp) return ownerBlock
     const memories = this.listEmployeeMemories(employeeId).filter(m => m.status === 'active').slice(0, 12)
     const knowledge = this.listEmployeeKnowledge(employeeId).filter(k => k.enabled).slice(0, 6)
+    const ownerPrefsCount = this.listOwnerPreferences().length
     const persona = String(emp.persona ?? '').trim()
     const specialty = String(emp.specialty ?? '').trim()
     const level = String(emp.autonomy_level ?? 'partner')
@@ -1056,7 +1082,16 @@ export class CompanyStore extends ProjectStore {
       }
     }
     sections.push(lines.join('\n'))
+    void ownerPrefsCount
     return sections.join('\n\n')
+  }
+
+  getEmployeeContextStats(employeeId: string | null | undefined) {
+    const ownerPrefs = this.listOwnerPreferences().length
+    if (!employeeId) return { memories: 0, knowledge: 0, ownerPrefs }
+    const memories = this.listEmployeeMemories(employeeId).filter(m => m.status === 'active').length
+    const knowledge = this.listEmployeeKnowledge(employeeId).filter(k => k.enabled).length
+    return { memories, knowledge, ownerPrefs }
   }
 
   computeEmployeeStats(): Record<string, {
@@ -1281,7 +1316,18 @@ export class CompanyStore extends ProjectStore {
       ? `\n\n[任务池协同提示：系统已将跨专业子问题自动派入 ${route.subTasks.map(s => '@' + s.target.name).join('、')} 的任务池接力回答，请专注深答你本专业部分，勿越界代答他人模块。]`
       : (route.clauseCount >= 2 ? `\n\n[多问防漏提示：本条消息包含 ${route.clauseCount} 个子问题，请按 Q1 / Q2 编号逐条清晰回应，严禁漏答。]` : '')
 
-    const snapshot = agent ? { ...agent, nativeConnection, routeReason: isSteerPreempt ? `🔥 P0 插话抢占合并 · ${route.routeReason}` : route.routeReason, subTaskHint } : {}
+    const primaryEmpPolicy = this.getEmployeePolicy(agent?.employee_id ? String(agent.employee_id) : null)
+    const primaryRoleId = agent?.role_id ? String(agent.role_id) : ''
+    const primaryToolProfile = nativeConnection?.toolProfile || (primaryRoleId ? defaultToolProfileForRole(primaryRoleId) : 'readonly')
+    const snapshot = agent ? {
+      ...agent,
+      nativeConnection,
+      tool_profile: primaryToolProfile,
+      autonomy_level: primaryEmpPolicy.autonomyLevel,
+      web_access: primaryEmpPolicy.webAccess ? 1 : 0,
+      routeReason: isSteerPreempt ? `🔥 P0 插话抢占合并 · ${route.routeReason}` : route.routeReason,
+      subTaskHint,
+    } : {}
     const displayModel = nativeConnection?.model || String(agent?.model ?? '')
     this.db.prepare(`INSERT INTO chat_replies(message_id,project_id,room,employee_id,member_id,name,model,state,snapshot,question,answer,actions)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,'[]')`).run(
@@ -1392,8 +1438,7 @@ export class CompanyStore extends ProjectStore {
         AND (q.employee_id IS NULL OR (SELECT count(*) FROM chat_replies p WHERE p.state='running' AND p.employee_id=q.employee_id)
           < COALESCE((SELECT concurrency FROM company_employees WHERE id=q.employee_id), 1))
         ORDER BY COALESCE((SELECT MIN(tp.priority) FROM role_task_pool tp WHERE tp.ref_id=q.message_id), 1) ASC, q.rowid ASC LIMIT 1`).get()
-      if(!row)return
-      this.db.prepare("UPDATE chat_replies SET state='running' WHERE message_id=?").run(row.message_id)
+      if (!row) return
       this.updatePoolTaskByRef(String(row.message_id), 'running')
       const history=this.db.prepare(`SELECT question,answer FROM chat_replies WHERE room=? AND state='done'
         AND rowid<(SELECT rowid FROM chat_replies WHERE message_id=?) ORDER BY rowid DESC LIMIT 6`)
@@ -1401,6 +1446,20 @@ export class CompanyStore extends ProjectStore {
       const agent=JSON.parse(String(row.snapshot))
       const employeeId = row.employee_id ? String(row.employee_id) : null
       const personaBlock = this.renderEmployeePersonaPrompt(employeeId)
+      const contextCounts = this.getEmployeeContextStats(employeeId)
+      const empPolicy = this.getEmployeePolicy(employeeId)
+      const agentRoleKey = agent.role_id ? String(agent.role_id) : ''
+      const toolProfile = agent.nativeConnection?.toolProfile ||
+        (typeof agent.tool_profile === 'string' && agent.tool_profile) ||
+        (agentRoleKey ? defaultToolProfileForRole(agentRoleKey) : 'readonly')
+      const enrichedSnap = {
+        ...agent,
+        contextCounts,
+        autonomy_level: empPolicy.autonomyLevel,
+        web_access: empPolicy.webAccess ? 1 : 0,
+        tool_profile: toolProfile,
+      }
+      this.db.prepare("UPDATE chat_replies SET state='running', snapshot=? WHERE message_id=?").run(JSON.stringify(enrichedSnap), row.message_id)
       const projectState = row.project_id ? this.projectChatContext(String(row.project_id)) : null
       const dmContext = !row.project_id ? this.dmStudioContext(String(row.question)) : null
       const extraRouteHint = typeof agent.subTaskHint === 'string' ? agent.subTaskHint : ''
@@ -1492,12 +1551,14 @@ export class CompanyStore extends ProjectStore {
     ) WHERE instr(lower(title),?)>0 LIMIT 80`).all(query)
   }
 
-  roomMessages(employeeId: string | null) {
+  roomMessages(employeeId: string | null): Record<string, unknown>[] {
     if (employeeId && !this.db.prepare('SELECT 1 FROM company_employees WHERE id=?').get(employeeId))
       throw new Error('该成员不属于当前工作室')
-    return this.db.prepare(`SELECT m.*,q.name reply_name,q.model reply_model,q.state reply_state,q.answer reply_body,
-      q.actions reply_actions,q.updated_at replied_at FROM office_messages m LEFT JOIN chat_replies q ON q.message_id=m.id
-      WHERE m.employee_id IS ? ORDER BY m.rowid DESC LIMIT 100`).all(employeeId).reverse()
+    return (this.db.prepare(`SELECT m.*,q.name reply_name,q.model reply_model,q.state reply_state,q.answer reply_body,
+      q.actions reply_actions,q.updated_at replied_at,q.employee_id AS reply_employee_id,q.member_id AS reply_member_id,q.snapshot AS reply_snapshot
+      FROM office_messages m LEFT JOIN chat_replies q ON q.message_id=m.id
+      WHERE m.employee_id IS ? ORDER BY m.rowid DESC LIMIT 100`).all(employeeId).reverse() as Record<string, unknown>[])
+      .map(({ reply_snapshot, ...rest }): Record<string, unknown> => ({ ...rest, reply_meta: extractReplyMeta(reply_snapshot) }))
   }
 
   companyOverview() {

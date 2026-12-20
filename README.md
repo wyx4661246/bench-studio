@@ -14,7 +14,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[10-Second Zero-Key Demo](#-10-second-zero-key-demo) · [Benchmark (`npm run eval`)](#-reproducible-harness-benchmark) · [Workbench Walkthrough](#-workbench-walkthrough) · [Architecture](#-system-architecture) · [Security](#-security-model)
+[10-Second Zero-Key Demo](#-10-second-zero-key-demo) · [Multi-Agent Architecture](#-multi-agent-person-agent-architecture) · [Benchmark (`npm run eval`)](#-reproducible-harness-benchmark) · [Workbench Walkthrough](#-workbench-walkthrough) · [Architecture](#-system-architecture) · [Security](#-security-model)
 
 </div>
 
@@ -59,6 +59,19 @@ npm start             # Clean blank workspace server
 ```
 
 > **Note:** Inside the Studio UI, you can also click **`▷ Explore Zero-Key Demo`** on the onboarding card at any time, or add your own DeepSeek / OpenAI-compatible / Anthropic Claude / local Ollama connection in-browser (encrypted locally with **AES-256-GCM**—never written to your repository).
+
+---
+
+## 🤖 Multi-Agent Person-Agent Architecture
+
+Unlike single-prompt coding loops, Bench Studio models every team member as a persistent **Person-Agent** with isolated tool scopes, autonomy levels, model tier routing, and durable cross-project memory:
+
+- **Starter Specialist Squad & Judge / Player Separation**:
+  - **Planning & UX Group (`readonly`)**: `Maya` (Product · Gate 0 clarification, PRD structuring) & `Sora` (UI/UX · Geist/Linear prototypes, L1–L4 architecture sandbox) inspect repos read-only without mutating application code.
+  - **Scoped Engineering Group (`scoped_write`)**: `Ethan` & `Noah` build vertical slices (`US1..USN`) inside isolated Git worktrees gated by `Plan / Ask / Auto` permissions, step checkpoints, and post-edit diagnostics.
+  - **Independent Verification Group (`qa_verify`)**: `Claire` reviews M1 contracts, locks SHA-256 test anchors at `M2`, audits anti-stub / `mock_ledger` flags, and verifies live Chrome CDP renders independently—preventing self-grading.
+- **Autonomy Tiers (`L1 / L2 / L3`) & Per-Member Context Quotas**: Every agent card surfaces autonomy (`intern` / `partner` / `principal`), model tier (`L1`–`L3`), web search toggle, MCP tool scope, cross-project memories, private role SOPs (`employeeKnowledge`), global Owner Preferences, and real track-record metrics (`Reviews` / `High Catches`).
+- **Live Role Relay & Provenance Badges**: A compact cross-role relay strip tracks active baton handoffs (`Maya → Sora → Claire ⇄ Ethan`), dedicated Priority Task Pools (`P0–P3` with preemption & interrupt coalescing), and per-message `reply_meta` provenance pills in conversation threads.
 
 ---
 
@@ -140,7 +153,8 @@ Inspect the real project tree (guarded by strict `realpathSync` workspace fencin
 ```mermaid
 flowchart TB
     subgraph UI["Browser Studio UI (Zero Framework · Strict CSP · Live EN / 中文)"]
-        Lobby["Lobby & Onboarding<br/>app.js · company.js · messenger.js · cmdk.js"]
+        Lobby["Lobby & Expert Squad Cards<br/>app.js · company.js · messenger.js · cmdk.js"]
+        Team["Multi-Agent Hub & Relay Topology<br/>team-view.js · ui-kit.js"]
         Design["Design & Architecture Sandbox<br/>diagrams.js · markdown.js"]
         Build["Long-Horizon Build & Observatory<br/>build-view.js · i18n.js"]
         Files["Workspace Explorer & Unified Git Diff<br/>files-view.js"]

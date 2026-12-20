@@ -226,14 +226,14 @@ export function ensureDemoProjectSeeded(
   let overview = store.companyOverview()
   let employeesList = overview.employees as { id: string; role_id: string; revision: number }[]
   if (!employeesList.length) {
-    const starterRoster: [string, string, string, string][] = [
-      ['emp-demo-maya', 'Maya', 'product', 'PRD Structuring · Competitor Teardown · Gate 0 Clarification'],
-      ['emp-demo-noah', 'Noah', 'pm', 'Vertical Slicing · Milestones · Risk Prioritization'],
-      ['emp-demo-ethan', 'Ethan', 'engineering', 'Node.js 22 Zero-Dep Architecture · Anti-Mock Ledger · Slice Delivery'],
-      ['emp-demo-claire', 'Claire', 'qa', 'Locked QA Contract Suites · Chrome CDP · Cold-Start Audit'],
-      ['emp-demo-sora', 'Sora', 'design', 'Geist/Linear UI Prototypes · 4-View Architecture Sandbox · Craft Gate'],
+    const starterRoster: [string, string, string, string, 'intern' | 'partner' | 'principal', boolean][] = [
+      ['emp-demo-maya', 'Maya', 'product', 'PRD Structuring · Competitor Teardown · Gate 0 Clarification', 'principal', true],
+      ['emp-demo-noah', 'Noah', 'pm', 'Vertical Slicing · Milestones · Risk Prioritization', 'partner', false],
+      ['emp-demo-ethan', 'Ethan', 'engineering', 'Node.js 22 Zero-Dep Architecture · Anti-Mock Ledger · Slice Delivery', 'partner', false],
+      ['emp-demo-claire', 'Claire', 'qa', 'Locked QA Contract Suites · Chrome CDP · Cold-Start Audit', 'principal', false],
+      ['emp-demo-sora', 'Sora', 'design', 'Geist/Linear UI Prototypes · 4-View Architecture Sandbox · Craft Gate', 'partner', false],
     ]
-    for (const [eid, ename, erole, espec] of starterRoster) {
+    for (const [eid, ename, erole, espec, eLevel, eWeb] of starterRoster) {
       store.companyCommand('companyEmployee', `demo-hire-${eid}`, {
         id: eid,
         name: ename,
@@ -241,10 +241,58 @@ export function ensureDemoProjectSeeded(
         concurrency: 2,
         expected: 0,
         specialty: espec,
-        autonomyLevel: 'partner',
-        webAccess: false,
+        autonomyLevel: eLevel,
+        webAccess: eWeb,
       })
     }
+    try {
+      store.saveOwnerPreference({
+        category: 'engineering',
+        title: 'Strict Zero-Dep & Explicit Sandbox Provenance',
+        body: 'Keep zero runtime dependencies in Node 22 ESM and declare any missing external API credentials explicitly in mock_ledger.',
+        source: 'Demo Showcase Preset',
+        pinned: true,
+      })
+      store.saveEmployeeMemory('emp-demo-maya', {
+        kind: 'preference',
+        title: 'Force Gate 0 Clarification Before PRD',
+        body: 'Always resolve high-leverage risk boundaries (refunds/SLA/cost caps) before locking V1 scope.',
+        pinned: true,
+      })
+      store.saveEmployeeKnowledge('emp-demo-maya', {
+        kind: 'checklist',
+        title: 'EARS & Competitor Differentiation Checklist',
+        content: '1. Map every V1 must-have to testable EARS clauses.\n2. Document explicit non-goals for Wave 2.',
+      })
+      store.saveEmployeeMemory('emp-demo-ethan', {
+        kind: 'lesson',
+        title: 'Fail-Fast Guard Under NODE_ENV=production',
+        body: 'Never return silent empty arrays when DATABASE_URL or STRIPE_API_KEY is missing in production.',
+        pinned: true,
+      })
+      store.saveEmployeeKnowledge('emp-demo-ethan', {
+        kind: 'playbook',
+        title: 'Node 22 Surgical Edit & Checkpoint SOP',
+        content: 'Use repo_map first, apply_patch for multi-hunk edits, and verify diagnostics before submit_deliverable.',
+      })
+      store.saveEmployeeMemory('emp-demo-claire', {
+        kind: 'skill',
+        title: 'SHA-256 Anchor Verification Before Final Pass',
+        body: 'Verify M2 test contracts remain untouched and run Chrome CDP + zero-key cold start.',
+        pinned: true,
+      })
+      store.saveEmployeeKnowledge('emp-demo-claire', {
+        kind: 'checklist',
+        title: 'Cold-Start Independent QA Verification',
+        content: 'Audit antiStub, mock_ledger mode flags, and zero console/HTTP errors via headless CDP.',
+      })
+      store.saveEmployeeMemory('emp-demo-sora', {
+        kind: 'style',
+        title: 'Crisp Flat Tonal UI (No AI Gradient Slop)',
+        body: 'Enforce >=4.5:1 text contrast, monospace metrics, and zero nested Russian-doll containers.',
+        pinned: true,
+      })
+    } catch { /* ignore if already seeded */ }
     overview = store.companyOverview()
     employeesList = overview.employees as { id: string; role_id: string; revision: number }[]
   }
@@ -607,6 +655,56 @@ export function ensureDemoProjectSeeded(
       JSON.stringify(qr),
     )
     db.prepare('UPDATE tasks SET current_run_id=NULL WHERE id=?').run(tid)
+  }
+
+  db.prepare(`INSERT OR REPLACE INTO stage_reviews(id, project_id, issue_id, stage_id, target_kind, target_id, reviewer_role, reviewer_name, verdict, summary, findings, created_at)
+    VALUES (?, ?, ?, 'M1', 'design', 'run-task-demo-m1', 'qa', 'Claire', 'approved', ?, ?, CURRENT_TIMESTAMP)`).run(
+    'rev-demo-claire-m1',
+    DEMO_PROJECT_ID,
+    issueId,
+    'Verified M1 contracts enforce SHA-256 test anchors and explicit sandbox_stub billing disclosure.',
+    JSON.stringify([{ severity: 'high', title: 'Stripe Sandbox Guard', detail: 'Confirmed STRIPE_API_KEY unset paths disclose sandbox_stub in /api/health.' }]),
+  )
+  db.prepare(`INSERT OR REPLACE INTO stage_reviews(id, project_id, issue_id, stage_id, target_kind, target_id, reviewer_role, reviewer_name, verdict, summary, findings, created_at)
+    VALUES (?, ?, ?, '01-prd', 'proposal', 'prop-demo-v1', 'product', 'Maya', 'approved', ?, '[]', CURRENT_TIMESTAMP)`).run(
+    'rev-demo-maya-prd',
+    DEMO_PROJECT_ID,
+    issueId,
+    'All 4 V1 capabilities map 1:1 into M1–US2 slices and Gate 0 high-risk refund policy.',
+  )
+
+  const mayaEmp = demoMembers.find(m => m.name === 'Maya')
+  const ethanEmp = demoMembers.find(m => m.name === 'Ethan')
+  if (mayaEmp && ethanEmp) {
+    db.prepare(`INSERT OR IGNORE INTO messages(id, project_id, member_id, body) VALUES (?, ?, ?, ?)`).run(
+      'msg-demo-1',
+      DEMO_PROJECT_ID,
+      mayaEmp.id,
+      'Align Gate 0 refund escalation threshold and hand off billing adapter guard to @Ethan for US1 implementation.',
+    )
+    db.prepare(`INSERT OR IGNORE INTO chat_replies(message_id, project_id, room, employee_id, member_id, name, model, state, snapshot, question, answer, actions)
+      VALUES (?, ?, ?, ?, ?, 'Maya', 'deepseek-chat', 'done', ?, ?, ?, '[]')`).run(
+      'msg-demo-1',
+      DEMO_PROJECT_ID,
+      `project:${DEMO_PROJECT_ID}`,
+      'emp-demo-maya',
+      mayaEmp.id,
+      JSON.stringify({
+        title: '产品经理 (Product)',
+        tool_profile: 'readonly',
+        autonomy_level: 'principal',
+        routeReason: 'Product Gate 0 Clarification & Spec Ownership',
+        contextCounts: { memories: 1, knowledge: 1, ownerPrefs: 1 },
+      }),
+      'Align Gate 0 refund escalation threshold and hand off billing adapter guard to @Ethan for US1 implementation.',
+      'Locked threshold `0.72` for RAG escalation and capped refund intents to `5m` SLA. Handing off `src/anti-mock.mjs` provenance contract to `@Ethan` (`scoped_write`).\n\n↪ Handoff → @Ethan',
+    )
+    db.prepare(`INSERT OR IGNORE INTO messages(id, project_id, member_id, body) VALUES (?, ?, ?, ?)`).run(
+      'msg-demo-2',
+      DEMO_PROJECT_ID,
+      ethanEmp.id,
+      '__AGENT__:handoff:Ethan · Handoff from Maya · Anti-Mock Billing Adapter Done\nImplemented `src/anti-mock.mjs` (`sandbox_stub` explicitly disclosed on `/api/health` when `STRIPE_API_KEY` is unset; fail-fast under `NODE_ENV=production`). Triggered `@Claire` (`qa_verify`) for independent QA check.',
+    )
   }
 
   db.prepare(`INSERT OR REPLACE INTO project_infra_bindings(project_id, env_key, category, label, target_engine, required_in_prod, provision_mode, probe_status, probe_detail)

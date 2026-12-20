@@ -28,14 +28,14 @@ function card(mark, title, sub, attributes) {
   return `<button type="button" class="sm-card" ${attributes}><span class="sm-filemark">${esc(mark)}</span><span class="sm-recordtext"><b>${esc(title)}</b><small>${esc(sub)}</small></span><span class="sm-arrow" aria-hidden="true">›</span></button>`
 }
 
-function bubble(name, role, time, body, attached = '', own = false, tint = '') {
+function bubble(name, role, time, body, attached = '', own = false, tint = '', extraMeta = '') {
   const date = time && new Date(time.replace(' ', 'T') + (time.includes('Z') ? '' : 'Z'))
   const clock = date && !Number.isNaN(date.valueOf()) ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
   const rendered = body ? (own ? `<p class="sm-bubble">${formatChatInline(body)}</p>` : `<div class="sm-bubble is-md">${renderChatMarkdown(body)}</div>`) : ''
   if (own) {
     return `<article class="sm-line sm-own"><div>${rendered}${attached}</div></article>`
   }
-  return `<article class="sm-line">${badge(first(name), tint)}<div><span class="sm-sender"><strong>${esc(name)}</strong>${role ? `<span class="sm-role-meta">${esc(role)}</span>` : ''}${clock ? `<time>${esc(clock)}</time>` : ''}</span>${rendered}${attached}</div></article>`
+  return `<article class="sm-line">${badge(first(name), tint)}<div><span class="sm-sender"><strong>${esc(name)}</strong>${role ? `<span class="sm-role-meta">${esc(role)}</span>` : ''}${clock ? `<time>${esc(clock)}</time>` : ''}</span>${extraMeta}${rendered}${attached}</div></article>`
 }
 
 function header({ name, sub, tools = '', tabs = '', minimal = false }) {
@@ -264,6 +264,25 @@ function analysisExcerpt(analysis) {
   return clean.length > 125 ? clean.slice(0, 125) + '…' : clean
 }
 
+function formatReplyMetaBar(meta) {
+  if (!meta || typeof meta !== 'object') return ''
+  const autonomyMap = {
+    principal: 'L3 核心骨干',
+    partner: 'L2 正式搭档',
+    intern: 'L1 实习生',
+  }
+  const pills = []
+  if (meta.toolProfile) pills.push(`<code class="dsh-reply-chip">${esc(meta.toolProfile)}</code>`)
+  if (meta.autonomyLevel) pills.push(`<span class="dsh-reply-chip">${esc(autonomyMap[meta.autonomyLevel] ?? meta.autonomyLevel)}</span>`)
+  const cc = meta.contextCounts || {}
+  if (Number(cc.memories) > 0) pills.push(`<span class="dsh-reply-chip ds-num"><span>记忆</span> <b>${Number(cc.memories)}</b></span>`)
+  if (Number(cc.knowledge) > 0) pills.push(`<span class="dsh-reply-chip ds-num"><span>SOP</span> <b>${Number(cc.knowledge)}</b></span>`)
+  if (Number(cc.ownerPrefs) > 0) pills.push(`<span class="dsh-reply-chip ds-num"><span>偏好</span> <b>${Number(cc.ownerPrefs)}</b></span>`)
+  if (meta.routeReason) pills.push(`<span class="dsh-reply-chip is-route" title="${esc(meta.routeReason)}">${esc(meta.routeReason)}</span>`)
+  if (!pills.length) return ''
+  return `<div class="dsh-reply-meta">${pills.join('')}</div>`
+}
+
 function replyBubble(m) {
   if (!m.reply_state) return ''
   const body = m.reply_state === 'queued' ? '正在排队…' : m.reply_state === 'running' ? '正在思考与回复…' :
@@ -279,8 +298,9 @@ function replyBubble(m) {
       }
     } catch { /* ignore */ }
   }
+  const metaHtml = formatReplyMetaBar(m.reply_meta)
   return '<div data-reply="' + esc(m.id) + '" data-state="' + esc(m.reply_state) + '">' +
-    bubble(m.reply_name, m.reply_model, m.replied_at, body, actionButtons) + '</div>'
+    bubble(m.reply_name, m.reply_model, m.replied_at, body, actionButtons, false, '', metaHtml) + '</div>'
 }
 
 function projectThread({ board, status, analysisKinds, pending, preview }) {
@@ -302,7 +322,7 @@ function projectThread({ board, status, analysisKinds, pending, preview }) {
       const sep = rest.indexOf(':')
       const targetName = sep >= 0 ? rest.slice(0, sep) : (m.reply_name || '专家')
       const subQ = sep >= 0 ? rest.slice(sep + 1) : rest
-      records.push([m.created_at, `<div class="subtask-dispatch-note"><span class="hero-meta-chip is-blue">协同拆单</span> <b>@${esc(targetName)}</b> <span>${esc(subQ)}</span></div>` + replyBubble(m)])
+      records.push([m.created_at, `<div class="subtask-dispatch-note"><span class="hero-meta-chip is-blue">并行子任务拆单</span> <b class="dsh-subtask-target">@${esc(targetName)}</b> <span class="dsh-subtask-text">${esc(subQ)}</span></div>` + replyBubble(m)])
       continue
     }
     const isAgentTagged = rawBody.startsWith('__AGENT__:')

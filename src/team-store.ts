@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
-import { CompanyStore, builtinSkillText, defaultToolProfileForRole } from './company-store.ts'
+import { CompanyStore, builtinSkillText, defaultToolProfileForRole, extractReplyMeta } from './company-store.ts'
 import { readGit, readGitBytes } from './project-store.ts'
 import { absolutePath, choice, id, ids, integer, list, object, parse, relativePath, sha, text } from './contracts.ts'
 import type {
@@ -1966,8 +1966,11 @@ export class TeamStore extends CompanyStore {
     const notices = this.db.prepare(`SELECT rr.seq,rr.kind,rr.body,rr.run_id FROM run_records rr JOIN work_runs r ON r.id=rr.run_id
       WHERE r.project_id=? AND rr.seq>? AND rr.kind NOT IN ('output','error') ORDER BY rr.seq DESC LIMIT 30`).all(projectId,cursor)
     return {
-      project, repos:this.listRepositories(projectId), messages:rows(`SELECT m.*,q.name reply_name,q.model reply_model,q.state reply_state,q.answer reply_body,q.actions reply_actions,q.updated_at replied_at
-        FROM messages m LEFT JOIN chat_replies q ON q.message_id=m.id WHERE m.project_id=? ORDER BY m.rowid DESC LIMIT 100`).reverse(),
+      project, repos:this.listRepositories(projectId), messages:rows(`SELECT m.*,q.name reply_name,q.model reply_model,q.state reply_state,q.answer reply_body,q.actions reply_actions,q.updated_at replied_at,
+        q.employee_id AS reply_employee_id,q.member_id AS reply_member_id,q.snapshot AS reply_snapshot
+        FROM messages m LEFT JOIN chat_replies q ON q.message_id=m.id WHERE m.project_id=? ORDER BY m.rowid DESC LIMIT 100`)
+        .reverse()
+        .map(({ reply_snapshot, ...rest }): Record<string, unknown> => ({ ...rest, reply_meta: extractReplyMeta(reply_snapshot) })),
       issues:rows('SELECT * FROM issues WHERE project_id=? ORDER BY priority,rowid DESC'),
       tasks:rows(`SELECT t.*,m.name AS member_name FROM tasks t JOIN issues i ON i.id=t.issue_id
         LEFT JOIN members m ON m.project_id=i.project_id AND m.id=t.member_id WHERE i.project_id=? AND t.title IS NOT NULL ORDER BY t.rowid`),

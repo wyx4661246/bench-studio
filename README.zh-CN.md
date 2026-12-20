@@ -12,7 +12,7 @@
 [![Runtime Deps](https://img.shields.io/badge/runtime%20dependencies-0-0F766E)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1D4ED8)](LICENSE)
 
-[English](README.md) · **简体中文** · [快速开始](#-30-秒快速开始) · [基准评测](#-可复现工程门禁评测) · [界面预览](#-实机界面预览) · [核心能力](#-核心工程能力) · [系统架构](#-系统架构) · [开发与验证](#-开发与验证)
+[English](README.md) · **简体中文** · [快速开始](#-30-秒快速开始) · [多智能体体系](#-多智能体协同与角色拟人化体系) · [基准评测](#-可复现工程门禁评测) · [界面预览](#-实机界面预览) · [核心能力](#-核心工程能力) · [系统架构](#-系统架构) · [开发与验证](#-开发与验证)
 
 </div>
 
@@ -52,6 +52,19 @@
 内置目录边界防越界校验的项目文件工作台：左侧真实目录树 + 阶段交付物检索，右侧带行号源码阅读器 / Markdown 渲染切换，支持一键 **复制路径 / Finder 定位 / 编辑器打开 / 本机打开** 与本地文档上传入库。
 
 ![项目文件工作台](docs/assets/04-files-explorer.png)
+
+---
+
+## 🤖 多智能体协同与角色拟人化体系
+
+不同于单一对话循环，Bench Studio 将团队成员建模为可持久化成长的 **拟人化专家智能体（Person-Agent）**，具备权责隔离、个人私有知识库与透明路由追踪：
+
+- **Judge / Player 权责隔离拓扑**：
+  - **规划与交互原型组（`readonly`）**：`Maya`（产品经理 · Gate 0 澄清与 PRD 结构化）、`Sora`（UI/UX 设计师 · 交互原型与 L1–L4 架构沙盘）仅只读检索工程与竞品，严格禁止直接篡改业务源码。
+  - **受控工程实施组（`scoped_write`）**：`Ethan`（系统架构与研发）、`Noah`（项目经理）在独立 Git Worktree 内执行垂直切片交付，受 `Plan / Ask / Auto` 权限审批与 Step Git 检查点制约。
+  - **独立评测与红队组（`qa_verify`）**：`Claire`（独立 QA 测试）负责冻结 M1 契约、`M2` 锁定只读 SHA-256 测试锚点、审计反偷懒 / `mock_ledger` 沙箱账本与真 Chrome CDP 验收，杜绝研发自写自测放行。
+- **能力矩阵、私有 SOP 与跨项目成长履历**：总台 Hero 名片与项目「团队」命令中心统一呈现每位成员的模型梯队（`L1/L2/L3`）、自主等级（`L1 实习生` / `L2 正式搭档` / `L3 核心骨干`）、联网/MCP 授权范围、跨项目记忆数、岗位私有 SOP 数量、历史评审与高危拦截战绩。
+- **实时多角色接力条与消息来源徽章**：设计工作台、长程开发与协作对话顶部实时联动展示多智能体接力状态条、P0–P3 优先级任务池负载，以及每条专家回复上的 `reply_meta` 权限/记忆/路由依据胶囊。
 
 ---
 
@@ -124,7 +137,8 @@ npm run desktop
 ```mermaid
 flowchart TB
     subgraph UI["Browser Studio UI (Zero Framework · Strict CSP)"]
-        Lobby["总台与首启引导<br/>app.js · company.js · messenger.js"]
+        Lobby["总台与专家名片矩阵<br/>app.js · company.js · messenger.js"]
+        Team["多智能体拓扑与能力矩阵<br/>team-view.js · ui-kit.js"]
         Design["设计工作台与架构沙盘<br/>diagrams.js · markdown.js"]
         Build["长程开发与切片看板<br/>build-view.js"]
         Files["项目文件工作台<br/>files-view.js"]

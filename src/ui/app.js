@@ -13,6 +13,7 @@ import {
 } from './diagrams.js'
 import {renderBuildWorkbenchView} from './build-view.js'
 import {renderWorkspaceFilesView} from './files-view.js'
+import {renderProjectRelayStrip, renderTeamCommandView} from './team-view.js'
 import {buildCommandPaletteItems, renderCommandPaletteHtml} from './cmdk.js'
 import {getUiLang, setUiLang, applyDomI18n} from './i18n.js'
 const token = document.querySelector('meta[name=harness-session]').content
@@ -616,21 +617,23 @@ function projectPage() {
   const activeRunCount = (board.runs ?? []).filter(r => ['queued','preparing','running'].includes(r.status)).length
   const fileBadgeCount = filesState.projectId === selected && filesState.listing ? filesState.listing.entries.length : 0
   const pendingTotal = pendingCount()
+  const teamCount = (board.members ?? []).length
   const mainTabs=[
-    ['flow','设计工作台'],
-    ['runs', activeRunCount ? `长程开发 (${activeRunCount})` : '长程开发'],
+    ['flow','设计'],
+    ['runs', activeRunCount ? `开发 (${activeRunCount})` : '开发'],
+    ['team', teamCount ? `团队 (${teamCount})` : '团队'],
     ['files', fileBadgeCount ? `文件 (${fileBadgeCount})` : '文件'],
-    ['approvals', pendingTotal ? `审批待办 (${pendingTotal})` : '审批待办'],
-    ['chat','协作对话'],
+    ['approvals', pendingTotal ? `审批 (${pendingTotal})` : '审批'],
+    ['chat','对话'],
   ]
-  const activeTop = ['flow','meetings','floor','ops'].includes(page) ? 'flow' : ['runs','board'].includes(page) ? 'runs' : ['files','deliverables'].includes(page) ? 'files' : ['sources','memory'].includes(page) ? 'team' : page
+  const activeTop = ['flow','meetings','floor','ops'].includes(page) ? 'flow' : ['runs','board'].includes(page) ? 'runs' : ['files','deliverables'].includes(page) ? 'files' : ['sources','memory','team'].includes(page) ? 'team' : page
   const pvTopLink = previewState?.running
     ? `<a class="button-link dsh-top-pv" href="${e(previewState.url)}" target="_blank" rel="noopener">${dsIcon('external', 13)}<span>运行预览</span></a>`
     : ''
   header({
     name: board.project.name,
     sub: `${office?.company?.name || '工作区'} · ${board.members.length} 位成员`,
-    tools: `${pvTopLink}<button type="button" class="ghost dsh-cmdk-btn" data-open-cmdk="1" title="快捷搜文件与命令 (⌘K / ⌘P)">${dsIcon('search', 13)}<span>⌘K</span></button><button type="button" class="ghost" data-host-open="" data-open-mode="reveal" title="在 Finder 中打开项目目录">${dsIcon('folderOpen', 13)}<span>打开目录</span></button><button type="button" class="ghost" data-form="infraBindingsModal">${dsIcon('plug', 13)}<span>环境</span></button><button type="button" class="ghost" data-page="team">${dsIcon('settings', 13)}<span>设置</span></button>`,
+    tools: `${pvTopLink}<button type="button" class="ghost dsh-cmdk-btn" data-open-cmdk="1" title="快捷搜文件与命令 (⌘K / ⌘P)">${dsIcon('search', 13)}<span>⌘K</span></button><button type="button" class="ghost" data-host-open="" data-open-mode="reveal" title="在 Finder 中打开项目目录">${dsIcon('folderOpen', 13)}<span>打开目录</span></button><button type="button" class="ghost" data-form="infraBindingsModal">${dsIcon('plug', 13)}<span>环境</span></button><button type="button" class="ghost" data-page="team" title="团队与工程设置" aria-label="团队与工程设置">${dsIcon('settings', 13)}</button>`,
     tabs: tabs(mainTabs, activeTop),
   })
   if (page === 'files') {
@@ -1900,7 +1903,7 @@ function projectPage() {
     </section>`
 
     const activeStageHtml = activePlanStage === 1 ? stage1Html : activePlanStage === 3 ? stage3Html : stage2Html
-    return renderLifecycleRail() + stepperHtml + activeStageHtml
+    return renderLifecycleRail() + renderProjectRelayStrip({ board, office, page }) + stepperHtml + activeStageHtml
   }
   if(page==='ops')return meetings()
   const filesNav=[['sources','已收录资料'],['deliverables','交付物'],['memory','规则与 Skill']]
@@ -1914,10 +1917,11 @@ function projectPage() {
     return renderLifecycleRail() + subnav(filesNav) +
       block('各阶段落盘交付文档与报告', artifactCards || empty('暂无已落盘的阶段产物文档。'))
   }
-  if(page==='runs') return renderLifecycleRail() + subnav(deliveryTabs) + runsView()
+  if(page==='runs') return renderLifecycleRail() + renderProjectRelayStrip({ board, office, page }) + subnav(deliveryTabs) + runsView()
   if(page==='board') return renderLifecycleRail() + subnav(deliveryTabs) + renderer.board()
   if(page==='approvals') return renderLifecycleRail() + renderer.approvals()
-  if(page==='chat') return renderLifecycleRail() + renderer.chat()
+  if(page==='team') return renderLifecycleRail() + renderProjectRelayStrip({ board, office, page }) + renderer.team()
+  if(page==='chat') return renderLifecycleRail() + renderProjectRelayStrip({ board, office, page }) + renderer.chat()
   return (inDelivery?renderLifecycleRail()+subnav(deliveryTabs):['sources','memory'].includes(page)?renderLifecycleRail()+subnav(filesNav):'')+renderer[page]()
 }
 function studioPage(){
@@ -2119,6 +2123,60 @@ function studioPage(){
     }).join('')
 
     if (page === 'company' && !emp) {
+      const roleOrder = ['product', 'design', 'qa', 'engineering', 'ops']
+      const sortedEmps = [...(office.employees ?? [])].sort((a, b) => {
+        const ai = roleOrder.indexOf(a.role_id)
+        const bi = roleOrder.indexOf(b.role_id)
+        return (ai >= 0 ? ai : 99) - (bi >= 0 ? bi : 99) || String(a.name).localeCompare(String(b.name))
+      })
+      const autonomyLabel = lvl => lvl === 'principal' ? 'L3 核心骨干' : lvl === 'intern' ? 'L1 实习生' : 'L2 正式搭档'
+      const squadCardsHtml = sortedEmps.length
+        ? `<div class="dsh-lobby-agents">${sortedEmps.map(memberEmp => {
+            const empRole = (office.roles ?? []).find(r => r.id === memberEmp.role_id)
+            const empSt = (office.employeeStats ?? {})[memberEmp.id] ?? {}
+            const memCount = (office.employeeMemories ?? []).filter(m => m.employee_id === memberEmp.id && m.status !== 'suggested').length
+            const sopCount = (office.employeeKnowledge ?? []).filter(k => k.employee_id === memberEmp.id && Number(k.enabled ?? 1) !== 0).length
+            const highCount = Number(empSt.highFindingsCount ?? 0)
+            const modelStr = String(empRole?.bound_model ?? empRole?.model ?? '').replace(/^(?:models\/|anthropic\/|openai\/)/, '')
+            const tierTag = String(empRole?.bound_tier || '').toLowerCase() === 'reasoning' || /(pro|opus|sonnet|reasoner)/i.test(modelStr) ? 'L3' : 'L1'
+            const liveTxt = String((office.presence ?? {})[memberEmp.id]?.activity || '')
+            return `<article class="dsh-lobby-agent-card${liveTxt ? ' is-live' : ''}">
+              <div class="dsh-lobby-agent-head">
+                <div class="dsh-lobby-agent-who">
+                  <span class="sm-avatar av-${e(memberEmp.role_id)}">${e(avatarMark(memberEmp.name))}</span>
+                  <div>
+                    <div class="dsh-lobby-agent-title"><b>${e(memberEmp.name)}</b><span>${e(empRole?.title ?? memberEmp.role_id)}</span></div>
+                    <small class="ds-num">${e(modelStr || '待绑定模型')} · ${e(tierTag)}</small>
+                  </div>
+                </div>
+                <span class="hero-meta-chip ${memberEmp.autonomy_level === 'principal' ? 'is-ok' : ''}">${e(autonomyLabel(memberEmp.autonomy_level))}</span>
+              </div>
+              <p class="dsh-lobby-agent-spec">${e(memberEmp.specialty || '专属智能体成员')}</p>
+              <div class="dsh-lobby-agent-chips ds-num">
+                <span class="hero-meta-chip"><span>记忆</span> <b>${memCount}</b></span>
+                <span class="hero-meta-chip"><span>私有 SOP</span> <b>${sopCount}</b></span>
+                ${highCount > 0 ? `<span class="hero-meta-chip is-warn"><span>高危拦截</span> <b>${highCount}</b></span>` : ''}
+              </div>
+              <div class="dsh-lobby-agent-foot">
+                <button type="button" class="secondary" data-person="${e(memberEmp.id)}" data-member-tab="profile">成长履历</button>
+                <button type="button" class="ghost" data-dm-prompt="@${e(memberEmp.name)} ">@TA 协同</button>
+              </div>
+            </article>`
+          }).join('')}</div>`
+        : ''
+      const compactSquadStrip = sortedEmps.length
+        ? `<div class="dsh-lobby-agents-inline">${sortedEmps.map(memberEmp => {
+            const empRole = (office.roles ?? []).find(r => r.id === memberEmp.role_id)
+            const memCount = (office.employeeMemories ?? []).filter(m => m.employee_id === memberEmp.id && m.status !== 'suggested').length
+            const sopCount = (office.employeeKnowledge ?? []).filter(k => k.employee_id === memberEmp.id && Number(k.enabled ?? 1) !== 0).length
+            return `<button type="button" class="dsh-ctx-chip is-proj" data-person="${e(memberEmp.id)}" data-member-tab="profile" title="${e(memberEmp.specialty || '')}">
+              <span class="sm-avatar av-${e(memberEmp.role_id)}">${e(avatarMark(memberEmp.name))}</span>
+              <b>${e(memberEmp.name)}</b>
+              <span>${e(empRole?.title ?? memberEmp.role_id)}</span>
+              <span class="ds-num">${memCount}/${sopCount}</span>
+            </button>`
+          }).join('')}</div>`
+        : ''
       const heroContexts = `<div class="dsh-hero-contexts">
         <button type="button" class="dsh-ctx-chip" data-form="studioCreate">${dsIcon('folder', 14)}<span>${e(office.company?.name || '默认工作区')}</span>${dsIcon('chevronDown', 12)}</button>
         <button type="button" class="dsh-ctx-chip" data-page="employees">${dsIcon('bot', 14)}<span>${(office.employees ?? []).length || 5} 位专家协同</span>${dsIcon('chevronDown', 12)}</button>
@@ -2140,6 +2198,7 @@ function studioPage(){
             </div>
             ${onboardingHtml}
             ${heroContexts}
+            ${squadCardsHtml}
             ${composer(name, null, office)}
             <div class="dsh-starter-pills">
               ${starterPrompts.map(sp => `<button type="button" class="dsh-starter-btn" data-dm-prompt="${e(sp)}">${e(sp)}</button>`).join('')}
@@ -2148,7 +2207,7 @@ function studioPage(){
           <div id="message-list" class="sm-thread" hidden></div>
         </div>`
       }
-      return `${onboardingHtml ? `<div class="dsh-lobby-onboard">${onboardingHtml}</div>` : ''}<div class="dsh-lobby-compact">${heroContexts}</div><div id="message-list" class="sm-thread">${roomHtml}</div>` + composer(name, null, office)
+      return `${onboardingHtml ? `<div class="dsh-lobby-onboard">${onboardingHtml}</div>` : ''}<div class="dsh-lobby-compact">${heroContexts}${compactSquadStrip}</div><div id="message-list" class="sm-thread">${roomHtml}</div>` + composer(name, null, office)
     }
 
     return quickChips + `<div id="message-list" class="sm-thread">${links?bubble('工作室简报','',null,`当前有 ${projects.length} 个项目。`,links):''}${roomHtml}${!links&&!room.length?empty(emp?'点上方任意一条快捷指令，或直接发消息让'+emp.name+'帮你查资料、审方案、记偏好。':'在总群记录目标，或直接 @某位员工 指派工作。'):''}</div>`+composer(name, null, office)
@@ -2330,25 +2389,18 @@ function approvals() {
 }
 
 function team() {
-  return block('项目设置',p(board.project.rootDirectory ?? '待配置根目录') +
-    small((board.project.sourceDirectories ?? []).join(' · ') || '尚未添加资料目录'),
-    (board.project.rootDirectory ? `<button class="secondary" data-quick-action="openPath" data-id="${e(board.project.rootDirectory)}">打开本地目录 ↗</button>` : '') + button('编辑项目','project',selected))
-    + block('工程',board.repos.map(x => item(x.repoId,p(x.directory)+small(`${x.baselineBranch} · ${formatCommit(x.baselineCommit)}`),
-      `<button class="secondary" data-quick-action="openPath" data-id="${e(x.directory)}">打开文件夹 ↗</button>`+button('编辑','repo',x.repoId)+button('盘点工程','ask',x.repoId,'engineering'))).join('') || empty('绑定项目需要的本地 Git 仓库。'),button('绑定工程','repo'))
-    + block('登记命令',board.commands.map(x=>item(`${x.repo_id} / ${x.id} · v${x.version}`,p(x.executable+' '+JSON.parse(x.args).join(' ')),button('新版本','command',x.id,x.repo_id))).join('') || empty('登记准备或验收所需命令。'),button('登记命令','command'))
-    + block('项目团队',board.members.map(x=>{
-      const role=board.roles.find(r=>r.id===x.role_id && r.version===x.role_version)
-      const companyRole = board.companyBindings.find(b=>b.local_role===x.role_id)?.role_id
-      const nativeBind = (board.roleBindings ?? []).find(b=>b.roleId===companyRole)
-      const connected=Boolean(nativeBind || board.executors.find(ex=>ex.id===role?.executor_id)?.version)
-      return item(x.name,tag(role?.title ?? x.role_id)+small(`　v${x.role_version} · ${nativeBind?.model ?? role?.model ?? ''} · 并发 ${x.used}/${x.capacity}`)+
-        p(board.grants.filter(g=>g.member_id===x.id).map(g=>g.repo_id+' '+g.access).join('、') || '待授予工程权限')+
-        small(nativeBind ? '内置多步 Agent 就绪' : connected ? '外部 CLI 已登记' : '请在全局配置添加模型连接'),button('工程授权','member',x.id))
-    }).join('') || empty('从工作室名册选择员工加入项目。'),button('从工作室增派员工','companyAssign'))
-    + `<details class="section"><summary>项目专用配置</summary>
-      ${block('项目执行器',board.executors.filter(x=>!board.companyBindings.some(b=>b.local_executor===x.id)).map(x=>item(x.id,p(x.kind+' · '+x.version),button('配置与探测','executor',x.id))).join('') || empty('此项目尚未登记专用执行器。'),button('添加执行器','executor'))}
-      ${block('项目岗位',board.roles.filter(x=>!board.companyBindings.some(b=>b.local_role===x.id)).map(x=>item(x.title+' · v'+x.version,p(x.instructions),button('新版本','role',x.id))).join('') || empty('此项目尚未设置专用岗位。'),button('新建角色预设','role')+button('添加项目成员','member'))}</details>`
-
+  return renderTeamCommandView({
+    board,
+    office,
+    selected,
+    formatCommit,
+    block,
+    button,
+    item,
+    small,
+    p,
+    empty,
+  })
 }
 
 function sourcesView() {
@@ -3127,7 +3179,7 @@ async function actionForm(form,key,extra) {
         ['2', 'P2 常规排期任务'],
       ]
       return openForm('向指定角色批量派入任务池', 'enqueueRoleTask', [
-        field('memberId', '目标成员', select(memOpts)),
+        field('memberId', '目标成员', select(memOpts, key || '')),
         field('priority', '任务池优先级', select(prioOpts)),
         field('prompt', '任务清单（支持每行写 1 条独立任务，同一角色忙时自动进池按序消费）', {
           type: 'area',
@@ -3592,6 +3644,18 @@ document.addEventListener('click',async event => {
     if (button.dataset.page) {
       const target=button.dataset.page
       return await navigate(target,Object.hasOwn(workspacePages,target)?'':selected)
+    }
+    if (button.dataset.projectMention) {
+      const targetName = button.dataset.projectMention.trim()
+      if (selected && page !== 'chat') await navigate('chat', selected)
+      const box = byId('compose')
+      if (box) {
+        const prefix = `@${targetName} `
+        box.value = box.value && !box.value.startsWith(prefix) ? `${prefix}${box.value}` : (box.value || prefix)
+        box.focus()
+        box.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      return
     }
     if (button.dataset.quickAction) {
       const qa = button.dataset.quickAction

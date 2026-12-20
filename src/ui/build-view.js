@@ -497,7 +497,14 @@ export function renderBuildWorkbenchView({
         <div class="lh-obs-stat"><span>参考费用估算</span><strong class="ds-num">$${estUsd.toFixed(estUsd < 0.01 && estUsd > 0 ? 4 : 2)}</strong><small>按公开单价估算 · Ollama 为 $0</small></div>
         <div class="lh-obs-stat"><span>只读工具并行加速</span><strong class="ds-num">${parBatches} 批 / ${parCalls} 次</strong><small>多文件 read/search 自动并发</small></div>
       </div>
-      ${byMember.length ? `<div class="arch-impact-wrap"><table class="trace-table"><thead><tr><th>角色成员</th><th>执行轮次</th><th>累计步数</th><th>Token 消耗</th><th>参考费用</th></tr></thead><tbody>${byMember.map(m => `<tr><td><b>${e(m.name)}</b></td><td class="ds-num">${m.runs}</td><td class="ds-num">${m.steps}</td><td class="ds-num">${m.tokens.toLocaleString()}</td><td class="ds-num">$${Number(m.costUsd || 0).toFixed(4)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${byMember.length ? `<div class="arch-impact-wrap"><table class="trace-table"><thead><tr><th>角色成员</th><th>岗位与权限</th><th>执行轮次</th><th>累计步数</th><th>Token 消耗</th><th>参考费用</th></tr></thead><tbody>${byMember.map(m => {
+        const bm = (board.members ?? []).find(row => row.id === m.memberId || row.name === m.name)
+        const role = bm ? (board.roles ?? []).find(r => r.id === bm.role_id && r.version === bm.role_version) : null
+        const cRole = bm ? (board.companyBindings ?? []).find(b => b.local_role === bm.role_id)?.role_id : ''
+        const nBind = (board.roleBindings ?? []).find(b => b.roleId === cRole || b.roleId === bm?.role_id)
+        const tProfile = nBind?.toolProfile ?? (cRole === 'qa' ? 'qa_verify' : cRole === 'engineering' ? 'scoped_write' : 'readonly')
+        return `<tr><td><b>${e(m.name)}</b></td><td>${role ? `<span class="hero-meta-chip">${e(role.title)}</span> ` : ''}<code class="dsh-inline-code">${e(tProfile)}</code></td><td class="ds-num">${m.runs}</td><td class="ds-num">${m.steps}</td><td class="ds-num">${m.tokens.toLocaleString()}</td><td class="ds-num">$${Number(m.costUsd || 0).toFixed(4)}</td></tr>`
+      }).join('')}</tbody></table></div>` : ''}
       <div class="lh-trace-box">
         <div class="lh-trace-head">
           <strong>实时执行与工具轨迹流 (SSE)</strong>

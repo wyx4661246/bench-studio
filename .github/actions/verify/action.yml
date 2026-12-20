@@ -1,0 +1,108 @@
+name: 'Bench Studio Verify'
+description: 'Run zero-dependency AI agent verification gates (Anti-Stub, Mock Ledger, Post-Edit Diagnostics, Infra Contract, QA SHA-256 Lock & Chrome CDP) in CI.'
+author: 'Bench Studio'
+
+inputs:
+  working-directory:
+    description: 'Repository directory to verify'
+    required: false
+    default: '.'
+  base-ref:
+    description: 'Optional git base commit/ref for diff verification'
+    required: false
+    default: ''
+  head-ref:
+    description: 'Optional git head commit/ref for diff verification'
+    required: false
+    default: ''
+  url:
+    description: 'Optional running HTTP app URL for /api/health mock ledger & Chrome CDP smoke gates'
+    required: false
+    default: ''
+  require-cdp:
+    description: 'Fail if headless Chrome CDP is unavailable when checking url (true/false)'
+    required: false
+    default: 'false'
+  env-keys:
+    description: 'Optional comma-separated required production env vars (e.g. DATABASE_URL,STRIPE_API_KEY)'
+    required: false
+    default: ''
+  qa-lock:
+    description: 'Optional path to QA SHA-256 lock JSON file'
+    required: false
+    default: ''
+  node-version:
+    description: 'Node.js version (>=22.18.0)'
+    required: false
+    default: '22'
+
+outputs:
+  passed:
+    description: 'Whether all verification gates passed (true/false)'
+    value: ${{ steps.run-verify.outputs.passed }}
+  report-path:
+    description: 'Path to the generated bench-verify-report.json file'
+    value: ${{ steps.run-verify.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Node.js (>=22.18.0)
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Run Bench Studio headless verification
+      id: run-verify
+      shell: bash
+      env:
+        BENCH_INPUT_CWD: ${{ inputs.working-directory }}
+        BENCH_INPUT_BASE: ${{ inputs.base-ref }}
+        BENCH_INPUT_HEAD: ${{ inputs.head-ref }}
+        BENCH_INPUT_URL: ${{ inputs.url }}
+        BENCH_INPUT_REQUIRE_CDP: ${{ inputs.require-cdp }}
+        BENCH_INPUT_ENV_KEYS: ${{ inputs.env-keys }}
+        BENCH_INPUT_QA_LOCK: ${{ inputs.qa-lock }}
+      run: |
+        set +e
+        CMD=(node "${{ github.action_path }}/../../../bin/bench-studio.mjs" verify --cwd "$BENCH_INPUT_CWD" --json)
+        if [ -n "$BENCH_INPUT_BASE" ]; then CMD+=(--base "$BENCH_INPUT_BASE"); fi
+        if [ -n "$BENCH_INPUT_HEAD" ]; then CMD+=(--head "$BENCH_INPUT_HEAD"); fi
+        if [ -n "$BENCH_INPUT_URL" ]; then CMD+=(--url "$BENCH_INPUT_URL"); fi
+        if [ "$BENCH_INPUT_REQUIRE_CDP" = "true" ]; then CMD+=(--require-cdp); fi
+        if [ -n "$BENCH_INPUT_ENV_KEYS" ]; then CMD+=(--env-keys "$BENCH_INPUT_ENV_KEYS"); fi
+        if [ -n "$BENCH_INPUT_QA_LOCK" ]; then CMD+=(--qa-lock "$BENCH_INPUT_QA_LOCK"); fi
+
+        REPORT_FILE="${RUNNER_TEMP:-/tmp}/bench-verify-report.json"
+        "${CMD[@]}" > "$REPORT_FILE"
+        EXIT_CODE=$?
+
+        echo "report-path=$REPORT_FILE" >> "$GITHUB_OUTPUT"
+        if [ "$EXIT_CODE" -eq 0 ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -s "$REPORT_FILE" ]; then
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const lines = [
+              `### Bench Studio Verify: ${r.ok ? "PASS ✅" : "FAIL ❌"}`,
+              "",
+              "| Gate | Status | Details |",
+              "| :--- | :---: | :--- |",
+              `| Anti-Stub Diff Gate | ${r.antiStub?.ok ? "PASS" : "FAIL"} | ${r.antiStub?.checkedFiles ?? 0} file(s), ${(r.antiStub?.violations ?? []).length} violation(s) |`,
+              `| Mock Ledger Audit | ${r.mockLedger?.ok ? "PASS" : "FAIL"} | ${r.mockLedger?.summary ?? ""} |`,
+              `| Post-Edit Diagnostics | ${r.diagnostics?.ok ? "PASS" : "FAIL"} | ${r.diagnostics?.checkedFiles ?? 0} checked, ${(r.diagnostics?.failures ?? []).length} failure(s) |`,
+              `| Infra Contract | ${r.infraContract?.ok ? "PASS" : "FAIL"} | ${r.infraContract?.checkedBindings ?? 0} binding(s) |`,
+              `| QA SHA-256 Lock | ${r.qaLock?.checked ? (r.qaLock?.ok ? "PASS" : "FAIL") : "SKIPPED"} | ${r.qaLock?.error ?? "ok"} |`,
+              `| Browser Gate | ${r.browser?.checked ? (r.browser?.ok ? "PASS" : "FAIL") : "SKIPPED"} | ${r.browser?.mode ?? "skipped"} |`,
+            ];
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          ' "$REPORT_FILE" || true
+        fi
+
+        cat "$REPORT_FILE"
+        exit "$EXIT_CODE"

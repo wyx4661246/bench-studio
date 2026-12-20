@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Typecheck & Full Test Suite (Node 22)
+    name: Typecheck, Full Test Suite, CLI Verify & Eval (Node 22)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Set up Node.js from .nvmrc
         uses: actions/setup-node@v4
@@ -40,8 +42,14 @@ jobs:
       - name: Strict TypeScript check
         run: npm run typecheck
 
-      - name: Run full test suite (unit + HTTP E2E + CDP quality gates)
+      - name: Run full test suite (unit + HTTP E2E + CLI/MCP/SDK + CDP quality gates)
         run: npm test
+
+      - name: Verify fast CLI flags & headless workspace gate
+        run: |
+          node bin/bench-studio.mjs --version
+          node bin/bench-studio.mjs --help > /dev/null
+          node bin/bench-studio.mjs verify --cwd . --json
 
       - name: Run reproducible harness benchmark suite
         run: node benchmarks/run-eval.mjs --no-save

@@ -1,10 +1,11 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { existsSync, readFileSync, mkdirSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
-import { join, resolve } from 'node:path'
+import { basename, extname, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { TeamStore } from './team-store.ts'
 import { probeExecutor, Supervisor } from './runtime.ts'
 import { probeModelConnection, fetchModelCatalog, benchmarkModelCapability } from './agent-loop.ts'
@@ -20,26 +21,71 @@ import { inspectWorkspaceGitDiff, listWorkspaceFiles, openWorkspacePathOnHost, r
 import { loadRepoAgentInstructions } from './repo-instructions.ts'
 
 const ui = new URL('./ui/',import.meta.url)
+const uiDir = realpathSync(fileURLToPath(ui))
 const APP_VERSION = (() => {
-  try { return String((JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string }).version ?? '0.52.0') } catch { return '0.52.0' }
+  try { return String((JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string }).version ?? '0.54.0') } catch { return '0.54.0' }
 })()
-const assets = {
-  '/': ['index.html','text/html; charset=utf-8'],
-  '/ui-kit.css':['ui-kit.css','text/css; charset=utf-8'],
-  '/ui-kit.js':['ui-kit.js','text/javascript; charset=utf-8'],
-  '/style.css':['style.css','text/css; charset=utf-8'],
-  '/markdown.js':['markdown.js','text/javascript; charset=utf-8'],
-  '/diagrams.js':['diagrams.js','text/javascript; charset=utf-8'],
-  '/build-view.js':['build-view.js','text/javascript; charset=utf-8'],
-  '/files-view.js':['files-view.js','text/javascript; charset=utf-8'],
-  '/team-view.js':['team-view.js','text/javascript; charset=utf-8'],
-  '/office-3d.js':['office-3d.js','text/javascript; charset=utf-8'],
-  '/cmdk.js':['cmdk.js','text/javascript; charset=utf-8'],
-  '/company.js':['company.js','text/javascript; charset=utf-8'],
-  '/messenger.js':['messenger.js','text/javascript; charset=utf-8'],
-  '/app.js':['app.js','text/javascript; charset=utf-8'],
-  '/i18n.js':['i18n.js','text/javascript; charset=utf-8'],
-} as const
+
+const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+}
+
+const SAFE_UI_ASSET_RE = /^[a-z0-9-]+\.(?:js|css|html|svg|png)$/
+const OPEN_BLOCKED_DIRS = new Set(['.git', 'node_modules'])
+const OPEN_BLOCKED_BASENAME_RX = /^(?:\.env(?:\..+)?|.*\.pem|.*\.key|.*\.p12|.*\.pfx|id_rsa.*|id_ed25519.*|.*\.sqlite(?:-wal|-shm)?|service-lock\.sqlite.*|\.infra-vault\.key)$/i
+
+export type UiLang = 'en' | 'zh'
+
+function parseAcceptLanguage(raw: string | undefined): UiLang | null {
+  if (!raw) return null
+  for (const part of raw.split(',')) {
+    const tag = part.split(';')[0]?.trim().toLowerCase()
+    if (!tag) continue
+    if (tag === 'zh' || tag.startsWith('zh-')) return 'zh'
+    if (tag === 'en' || tag.startsWith('en-')) return 'en'
+  }
+  return null
+}
+
+function resolveRequestLang(request: IncomingMessage, url?: URL): UiLang {
+  const qLang = url?.searchParams.get('lang')
+  if (qLang === 'en' || qLang === 'zh') return qLang
+  const envLang = process.env.BENCH_LANG?.trim()
+  if (envLang === 'en' || envLang === 'zh') return envLang
+  const acceptLang = parseAcceptLanguage(typeof request.headers['accept-language'] === 'string' ? request.headers['accept-language'] : undefined)
+  if (acceptLang) return acceptLang
+  return 'en'
+}
+
+function msg(lang: UiLang, en: string, zh: string): string {
+  return lang === 'zh' ? zh : en
+}
+
+function resolveSafeUiAsset(pathname: string): { file: string; realPath: string; mime: string } | null {
+  const relName = pathname === '/' ? 'index.html' : (pathname.startsWith('/') ? pathname.slice(1) : '')
+  if (!SAFE_UI_ASSET_RE.test(relName)) return null
+  const ext = extname(relName).toLowerCase()
+  const mime = STATIC_MIME[ext]
+  if (!mime) return null
+  const candidate = resolve(uiDir, relName)
+  if (!candidate.startsWith(uiDir + sep) || !existsSync(candidate)) return null
+  const realPath = realpathSync(candidate)
+  if (!realPath.startsWith(uiDir + sep) || !statSync(realPath).isFile()) return null
+  return { file: relName, realPath, mime }
+}
+
+function isBlockedOpenTarget(relPosix: string): boolean {
+  if (!relPosix) return false
+  for (const part of relPosix.split('/').filter(Boolean)) {
+    if (OPEN_BLOCKED_DIRS.has(part)) return true
+    if (OPEN_BLOCKED_BASENAME_RX.test(part)) return true
+  }
+  return false
+}
 
 function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status,{'Content-Type':'application/json; charset=utf-8'})
@@ -54,13 +100,17 @@ function resolveScopedRun(store: TeamStore, projectId: string, runId: string) {
   }
 }
 
-async function readBody(request: IncomingMessage) {
-  if (request.headers['content-type'] !== 'application/json') throw new Error('请求格式不支持')
+async function readBody(request: IncomingMessage, lang: UiLang) {
+  const rawCt = String(request.headers['content-type'] ?? '')
+  const mediaType = rawCt.split(';')[0].trim().toLowerCase()
+  if (mediaType !== 'application/json') {
+    throw new Error(msg(lang, 'Unsupported Content-Type (expected application/json)', '请求格式不支持'))
+  }
   const chunks: Buffer[] = []
   let bytes = 0
   for await (const chunk of request) {
     bytes += chunk.length
-    if (bytes > 600000) throw new Error('请求内容过大')
+    if (bytes > 600000) throw new Error(msg(lang, 'Request payload too large', '请求内容过大'))
     chunks.push(chunk)
   }
   return object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
@@ -72,7 +122,7 @@ function openStudio(root: string) {
   try { ownership.exec('BEGIN EXCLUSIVE') }
   catch (error) {
     ownership.close()
-    throw new Error('该数据目录已有运行中的工作台',{cause:error})
+    throw new Error('Studio already running for this data directory (已有运行中的工作台)',{cause:error})
   }
   let store: TeamStore | undefined
   try {
@@ -87,10 +137,34 @@ function openStudio(root: string) {
   }
 }
 
-export async function startApp(root: string, port = 0, options: { demo?: boolean } = {}) {
+export async function startApp(root: string, port = 0, options: { demo?: boolean; cwd?: string; host?: string } = {}) {
+  let canonicalCwd = ''
+  if (options.cwd && options.cwd.trim()) {
+    const resolvedCwd = resolve(options.cwd)
+    if (!existsSync(resolvedCwd) || !statSync(resolvedCwd).isDirectory()) {
+      throw new Error(`Target workspace directory does not exist: ${resolvedCwd}`)
+    }
+    canonicalCwd = realpathSync(resolvedCwd)
+  }
+  const bindHost = (options.host ?? '127.0.0.1').trim() || '127.0.0.1'
+  const wildcardBind = bindHost === '0.0.0.0' || bindHost === '::'
   const primary = openStudio(root)
   if (options.demo || process.env.BENCH_DEMO === '1') {
     primary.store.seedInteractiveDemoProject(root)
+  } else if (canonicalCwd) {
+    const existing = primary.store.listProjects().some(p => p.rootDirectory === canonicalCwd)
+    if (!existing) {
+      const slug = basename(canonicalCwd).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '').slice(0, 32) || 'workspace'
+      const hash = createHash('sha256').update(canonicalCwd).digest('hex').slice(0, 10)
+      primary.store.saveProject({
+        projectId: `cwd-${slug}-${hash}`,
+        commandId: `cli-cwd-${hash}`,
+        name: basename(canonicalCwd) || 'Workspace',
+        rootDirectory: canonicalCwd,
+        expectedRevision: 0,
+        sourceDirectories: [],
+      })
+    }
   }
   const studios = new Map([['default',primary]])
   const closeStudios = () => Promise.all([...studios.values()].map(studio=>studio.close()))
@@ -104,43 +178,81 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
     }
   }
   try { loadStudios() } catch (error) { await closeStudios(); throw error }
+  function collectAllowedOpenRoots(): string[] {
+    const roots = new Set<string>()
+    const addRoot = (candidate?: string | null) => {
+      if (!candidate || !existsSync(candidate)) return
+      try {
+        const real = realpathSync(candidate)
+        if (statSync(real).isDirectory()) roots.add(real)
+      } catch { /* ignore */ }
+    }
+    addRoot(canonicalCwd)
+    addRoot(join(root, 'demo-repo'))
+    addRoot(join(root, 'worktrees'))
+    for (const st of studios.values()) {
+      for (const proj of st.store.listProjects()) {
+        addRoot(proj.rootDirectory)
+        for (const srcDir of proj.sourceDirectories ?? []) addRoot(srcDir)
+        for (const repo of st.store.listRepositories(proj.projectId)) addRoot(repo.directory)
+        for (const wt of st.store.listCandidateWorktrees(proj.projectId)) addRoot(wt.workspace)
+      }
+    }
+    return [...roots]
+  }
   const token = randomBytes(32).toString('hex')
   const sseClients = new Set<() => void>()
   let address = ''
+  let boundPort = 0
   const server = createServer(async (request,response) => {
     response.setHeader('X-Content-Type-Options','nosniff')
     response.setHeader('Referrer-Policy','no-referrer')
     response.setHeader('Cache-Control','no-store')
     response.setHeader('Content-Security-Policy',"default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
-    if (request.headers.host !== address) return json(response,403,{error:'地址不匹配'})
-    const url = new URL(request.url ?? '/','http://' + address)
+    const reqHost = typeof request.headers.host === 'string' ? request.headers.host : ''
+    const hostOk = wildcardBind
+      ? Boolean(reqHost && !/\s/.test(reqHost) && reqHost.endsWith(`:${boundPort}`))
+      : reqHost === address
+    const earlyLang = resolveRequestLang(request)
+    if (!hostOk) return json(response,403,{error:msg(earlyLang, 'Host header mismatch', '地址不匹配')})
+    const effectiveHost = wildcardBind ? reqHost : address
+    const url = new URL(request.url ?? '/','http://' + effectiveHost)
+    const lang = resolveRequestLang(request, url)
     try {
-      const asset = assets[url.pathname as keyof typeof assets]
-      if (request.method === 'GET' && Array.isArray(asset)) {
-        const [file,type] = asset
-        let body = readFileSync(new URL(file,ui),'utf8')
-        if (file === 'index.html') {
-          const defaultLang = process.env.BENCH_LANG === 'en' ? 'en' : 'zh'
+      const asset = request.method === 'GET' ? resolveSafeUiAsset(url.pathname) : null
+      if (asset) {
+        if (asset.file === 'index.html') {
+          let body = readFileSync(asset.realPath,'utf8')
           body = body
             .replace('__HARNESS_SESSION_TOKEN__',token)
-            .replace('__HARNESS_DEFAULT_LANG__', defaultLang)
+            .replace('__HARNESS_DEFAULT_LANG__', lang)
+            .replace('<html lang="zh-CN"', `<html lang="${lang === 'zh' ? 'zh-CN' : 'en'}"`)
+          response.writeHead(200,{'Content-Type':asset.mime})
+          response.end(body)
+          return
         }
-        response.writeHead(200,{'Content-Type':type})
-        response.end(body)
+        response.writeHead(200,{'Content-Type':asset.mime})
+        response.end(readFileSync(asset.realPath))
         return
       }
       if (request.method === 'GET' && url.pathname === '/api/health') {
-        return json(response, 200, { ok: true, service: 'bench-studio', version: APP_VERSION, node: process.version })
+        return json(response, 200, {
+          ok: true,
+          service: 'bench-studio',
+          version: APP_VERSION,
+          node: process.version,
+          ...(canonicalCwd ? { cwd: canonicalCwd } : {}),
+        })
       }
       if (request.method === 'GET' && url.pathname === '/api/prototype-view') {
         const auth = request.headers['x-harness-session'] ?? url.searchParams.get('token')
-        if (auth !== token) return json(response,403,{error:'工作台会话无效，请刷新页面'})
+        if (auth !== token) return json(response,403,{error:msg(lang, 'Invalid studio session; please refresh', '工作台会话无效，请刷新页面')})
         const studioId = String(url.searchParams.get('studio') ?? request.headers['x-harness-studio'] ?? 'default')
         const studio = studios.get(studioId)
-        if (!studio) return json(response,404,{error:'工作室不存在'})
+        if (!studio) return json(response,404,{error:msg(lang, 'Studio not found', '工作室不存在')})
         const protoId = id(url.searchParams.get('id'))
         const proto = studio.store.getUIPrototype(protoId)
-        if (!proto) return json(response,404,{error:'找不到该交互原型'})
+        if (!proto) return json(response,404,{error:msg(lang, 'UI prototype not found', '找不到该交互原型')})
         response.setHeader('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'; object-src 'none'; base-uri 'none'")
         response.writeHead(200,{'Content-Type':'text/html; charset=utf-8'})
         response.end(proto.html)
@@ -148,10 +260,10 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
       }
       if (request.method === 'GET' && url.pathname === '/api/events') {
         const auth = request.headers['x-harness-session'] ?? url.searchParams.get('token')
-        if (auth !== token) return json(response,403,{error:'工作台会话无效，请刷新页面'})
+        if (auth !== token) return json(response,403,{error:msg(lang, 'Invalid studio session; please refresh', '工作台会话无效，请刷新页面')})
         const studioId = String(url.searchParams.get('studio') ?? request.headers['x-harness-studio'] ?? 'default')
         const studio = studios.get(studioId)
-        if (!studio) return json(response,404,{error:'工作室不存在'})
+        if (!studio) return json(response,404,{error:msg(lang, 'Studio not found', '工作室不存在')})
         response.writeHead(200,{
           'Content-Type':'text/event-stream; charset=utf-8',
           'Cache-Control':'no-cache, no-transform',
@@ -175,13 +287,13 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         request.on('close', cleanup)
         return
       }
-      if (request.headers['x-harness-session'] !== token) return json(response,403,{error:'工作台会话无效，请刷新页面'})
-      if (request.method === 'POST' && request.headers.origin !== 'http://' + address) {
-        return json(response,403,{error:'请求来自其他页面'})
+      if (request.headers['x-harness-session'] !== token) return json(response,403,{error:msg(lang, 'Invalid studio session; please refresh', '工作台会话无效，请刷新页面')})
+      if (request.method === 'POST' && request.headers.origin !== 'http://' + effectiveHost) {
+        return json(response,403,{error:msg(lang, 'Cross-origin POST rejected', '请求来自其他页面')})
       }
       const studioId = String(request.headers['x-harness-studio'] ?? 'default')
       const studio = studios.get(studioId)
-      if (!studio) return json(response,404,{error:'工作室不存在'})
+      if (!studio) return json(response,404,{error:msg(lang, 'Studio not found', '工作室不存在')})
       const store = studio.store
       if (request.method === 'GET' && url.pathname === '/api/studios') {
         return json(response,200,[...studios].map(([id,s])=>({id,...s.store.studioSummary()})))
@@ -217,7 +329,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
       if (request.method === 'GET' && url.pathname === '/api/files') {
         const pid = id(projectId)
         const proj = store.getProject(pid)
-        if (!proj) return json(response, 404, { error: '项目不存在' })
+        if (!proj) return json(response, 404, { error: msg(lang, 'Project not found', '项目不存在') })
         const repos = store.listRepositories(pid)
         const repoParam = url.searchParams.get('repo') ?? ''
         const runParam = (url.searchParams.get('run') ?? '').trim()
@@ -266,7 +378,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
       if (request.method === 'GET' && url.pathname === '/api/git-diff') {
         const pid = id(projectId)
         const proj = store.getProject(pid)
-        if (!proj) return json(response, 404, { error: '项目不存在' })
+        if (!proj) return json(response, 404, { error: msg(lang, 'Project not found', '项目不存在') })
         const repos = store.listRepositories(pid)
         const repoParam = url.searchParams.get('repo') ?? ''
         const runParam = (url.searchParams.get('run') ?? '').trim()
@@ -277,7 +389,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         let headRef = (url.searchParams.get('head') ?? '').trim()
         if (runParam) {
           const runRow = resolveScopedRun(store, pid, runParam)
-          if (!runRow) return json(response, 404, { error: '找不到该运行记录' })
+          if (!runRow) return json(response, 404, { error: msg(lang, 'Run record not found', '找不到该运行记录') })
           let snapBase = ''
           try {
             const snap = JSON.parse(String(runRow.snapshot || '{}')) as { baselineCommit?: string; resumeCommit?: string }
@@ -296,7 +408,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
       if (request.method === 'GET' && url.pathname === '/api/file-content') {
         const pid = id(projectId)
         const proj = store.getProject(pid)
-        if (!proj) return json(response, 404, { error: '项目不存在' })
+        if (!proj) return json(response, 404, { error: msg(lang, 'Project not found', '项目不存在') })
         const repos = store.listRepositories(pid)
         const repoParam = url.searchParams.get('repo') ?? ''
         const runParam = (url.searchParams.get('run') ?? '').trim()
@@ -315,7 +427,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         return json(response, 200, readWorkspaceFile(allowedRoots, relPath))
       }
       if (request.method === 'POST' && url.pathname === '/api/action') {
-        const requestBody = await readBody(request)
+        const requestBody = await readBody(request, lang)
         const action = id(requestBody.action)
         const commandId = id(requestBody.commandId)
         const args = object(requestBody.args)
@@ -364,7 +476,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
           if (action === 'companyFetchModels') {
             const connId = id(args.id)
             const conn = store.getModelConnection(connId)
-            if (!conn) throw new Error('找不到该模型连接')
+            if (!conn) throw new Error(msg(lang, 'Model connection not found', '找不到该模型连接'))
             const catalog = await fetchModelCatalog({
               id: connId,
               protocol: conn.protocol,
@@ -380,7 +492,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
           if (action === 'companyBenchmarkModels') {
             const connId = id(args.id)
             const conn = store.getModelConnection(connId)
-            if (!conn) throw new Error('找不到该模型连接')
+            if (!conn) throw new Error(msg(lang, 'Model connection not found', '找不到该模型连接'))
             const targets = args.model
               ? [text(args.model, '模型 ID', 200)]
               : selectBenchmarkCandidates(conn.catalog, conn.defaultModel)
@@ -415,7 +527,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
           if (action === 'companyProbeMCP') {
             const serverId = id(args.id)
             const cfg = store.getMCPServer(serverId)
-            if (!cfg) throw new Error('找不到该 MCP 服务')
+            if (!cfg) throw new Error(msg(lang, 'MCP server not found', '找不到该 MCP 服务'))
             try {
               const tools: MCPToolInfo[] = await probeMCPServer(cfg)
               return json(response, 200, store.saveMCPTools(serverId, tools, ''))
@@ -427,15 +539,27 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
           }
           if (action === 'companyOpenPath') {
             const raw = absolutePath(args.path)
-            if (!existsSync(raw)) throw new Error('目录或文件不存在')
+            if (!existsSync(raw)) throw new Error(msg(lang, 'Path does not exist', '目录或文件不存在'))
             const real = realpathSync(raw)
+            const allowedRoots = collectAllowedOpenRoots()
+            const matchedRoot = allowedRoots.find(r => real === r || real.startsWith(r + sep))
+            if (!matchedRoot) {
+              throw new Error(msg(lang, 'Path is outside allowed workspace roots', '安全拦截：不允许打开工作区范围之外的路径'))
+            }
+            const relPosix = relative(matchedRoot, real).split('\\').join('/')
+            if (isBlockedOpenTarget(relPosix)) {
+              throw new Error(msg(lang, 'Blocked protected path', '安全拦截：不允许打开敏感或受保护路径'))
+            }
+            if (process.env.BENCH_DISABLE_HOST_OPEN === '1') {
+              return json(response, 200, { opened: real, dryRun: true })
+            }
             const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open'
             spawnSync(cmd, [real], { timeout: 3000 })
             return json(response, 200, { opened: real })
           }
           if (action === 'companyConnection') {
             const credential = text(args.credentialEnv,'凭据环境变量',80)
-            if (!/^[A-Z][A-Z0-9_]*_API_KEY$/.test(credential)) throw new Error('凭据引用应为 API Key 环境变量名')
+            if (!/^[A-Z][A-Z0-9_]*_API_KEY$/.test(credential)) throw new Error(msg(lang, 'Credential must be an *_API_KEY env variable name', '凭据引用应为 API Key 环境变量名'))
             const probe = probeExecutor(absolutePath(args.executable),credential)
             return json(response,200,store.companyCommand(action,commandId,{...args,executable:probe.executable,version:probe.version,probe}))
           }
@@ -451,7 +575,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         }
         if (action === 'openProjectFile') {
           const proj = store.getProject(projectId)
-          if (!proj) return json(response, 404, { error: '项目不存在' })
+          if (!proj) return json(response, 404, { error: msg(lang, 'Project not found', '项目不存在') })
           const repos = store.listRepositories(projectId)
           const repoParam = typeof args.repoId === 'string' ? args.repoId.trim() : ''
           const pickedRepo = repoParam ? repos.find(r => r.repoId === repoParam) : repos[0]
@@ -462,12 +586,12 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         }
         if (action === 'revertRunCommit') {
           const proj = store.getProject(projectId)
-          if (!proj) return json(response, 404, { error: '项目不存在' })
+          if (!proj) return json(response, 404, { error: msg(lang, 'Project not found', '项目不存在') })
           const repos = store.listRepositories(projectId)
           const repoParam = typeof args.repoId === 'string' ? args.repoId.trim() : ''
           const pickedRepo = repoParam ? repos.find(r => r.repoId === repoParam) : repos[0]
           const targetDir = pickedRepo?.directory || proj.rootDirectory || ''
-          if (!targetDir) throw new Error('该项目尚未绑定本地 Git 仓库')
+          if (!targetDir) throw new Error(msg(lang, 'No local Git repository bound to this project', '该项目尚未绑定本地 Git 仓库'))
           const commitSha = text(args.commitSha, '待回滚提交 SHA', 64)
           return json(response, 200, revertWorkspaceSliceCommit(targetDir, commitSha))
         }
@@ -535,7 +659,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         }))
         if (action === 'executor') {
           const credential = text(args.credentialEnv,'凭据环境变量',80)
-          if (!/^[A-Z][A-Z0-9_]*_API_KEY$/.test(credential)) throw new Error('凭据引用应为 API Key 环境变量名')
+          if (!/^[A-Z][A-Z0-9_]*_API_KEY$/.test(credential)) throw new Error(msg(lang, 'Credential must be an *_API_KEY env variable name', '凭据引用应为 API Key 环境变量名'))
           const probe = probeExecutor(absolutePath(args.executable),credential)
           return json(response,200,store.dispatch(projectId,action,commandId,{ ...args,executable:probe.executable,version:probe.version,probe }))
         }
@@ -549,7 +673,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         }
         return json(response,200,store.dispatch(projectId,action,commandId,args))
       }
-      return json(response,404,{error:'入口不存在'})
+      return json(response,404,{error:msg(lang, 'Route not found', '入口不存在')})
     } catch (error) {
       if (!response.headersSent) json(response,400,{error:error instanceof Error ? error.message : String(error)})
     }
@@ -558,10 +682,12 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
     server.keepAliveTimeout = 60000
     await new Promise<void>((good,bad) => {
       server.once('error',bad)
-      server.listen(port,'127.0.0.1',() => {
+      server.listen(port, bindHost, () => {
         const endpoint = server.address()
-        if (!endpoint || typeof endpoint === 'string') return bad(new Error('缺少本地监听地址'))
-        address = `127.0.0.1:${endpoint.port}`
+        if (!endpoint || typeof endpoint === 'string') return bad(new Error('Missing local listen address'))
+        boundPort = endpoint.port
+        const publicHost = wildcardBind ? '127.0.0.1' : bindHost
+        address = `${publicHost}:${endpoint.port}`
         server.off('error',bad)
         good()
       })
@@ -573,6 +699,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
   let closePromise: Promise<void> | undefined
   return {
     url:'http://' + address,
+    ...(canonicalCwd ? { cwd: canonicalCwd } : {}),
     store:primary.store,
     close() {
       closePromise ??= (async () => {

@@ -11,7 +11,7 @@ import type { ModelProtocol, NativeConnection, ToolProfile } from './agent-loop.
 import { decryptInfraSecret, encryptInfraSecret, maskInfraSecret } from './infra-contract.ts'
 import { detectHostOSInfo } from './os-tools.ts'
 import { validateMCPCommand } from './mcp-client.ts'
-import type { MCPServerConfig, MCPToolInfo } from './mcp-client.ts'
+import type { MCPServerConfig, MCPToolInfo, MCPTransportKind } from './mcp-client.ts'
 import { classifyModel, enrichCatalog, recommendBindingsForRoles } from './model-tiers.ts'
 import type { ModelBenchmark, ModelCatalogEntry } from './model-tiers.ts'
 import { listSkillSummaries } from './skills-loader.ts'
@@ -84,7 +84,7 @@ const ROLE_INTENT_LEXICON: [string, RegExp][] = [
 
 export function isSteerOrCorrectionMessage(question: string): boolean {
   const clean = String(question || '').trim()
-  return /^(?:[@＠][A-Za-z0-9_\u4e00-\u9fa5-]+\s*[,，:：]?\s*)?(?:不对|停一下|暂停|等一下|等等|先别|别用|改一下|改成|换个|换成|纠正一下|纠正：|取消刚才|算了|重来|撤回刚才)/i.test(clean)
+  return /^(?:[@＠][A-Za-z0-9_\u4e00-\u9fa5-]+\s*[,，:：]?\s*)?(?:不对|停一下|暂停|等一下|等等|先别|别用|改一下|改成|换个|换成|纠正一下|纠正：|取消刚才|算了|重来|撤回刚才|stop\b|wait\b|hold\s+on\b|pause\b|cancel\b|never\s*mind\b|scratch\s+that\b|instead\b|actually\s*[,，:：]?|correction\s*[:：]|no\s*[,，]\s*(?:use|do|don't|make|switch|change)\b|change\s+(?:that|it|to)\b|switch\s+to\b|abort\b)/i.test(clean)
 }
 
 export function planGroupMessageRouting(
@@ -110,17 +110,27 @@ export function planGroupMessageRouting(
   const readyPool = candidates.filter(c => c.ready !== false)
   const pool = readyPool.length ? readyPool : candidates
 
-  // 1. Explicit @Name mentions (in order of appearance; 2nd+ mentions fan out into task pool!)
-  const mentions: { cand: RoleCandidate; pos: number }[] = []
+  // 1. Explicit @Name mentions with boundary matching (so @Li never matches @Lina; longest match wins at same offset)
+  const rawMentions: { cand: RoleCandidate; pos: number; len: number }[] = []
   for (const c of pool) {
     const name = c.name.trim()
     if (!name) continue
-    const p1 = q.indexOf('@' + name)
-    const p2 = q.indexOf('＠' + name)
-    const pos = p1 >= 0 && p2 >= 0 ? Math.min(p1, p2) : Math.max(p1, p2)
-    if (pos >= 0) mentions.push({ cand: c, pos })
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const re = new RegExp(`(?:^|[^A-Za-z0-9_])([@＠]${esc})(?=$|[^A-Za-z0-9_-])`)
+    const m = re.exec(q)
+    if (m) {
+      const atOffset = m.index + (m[0].length - m[1].length)
+      rawMentions.push({ cand: c, pos: atOffset, len: name.length })
+    }
   }
-  mentions.sort((a, b) => a.pos - b.pos)
+  rawMentions.sort((a, b) => a.pos - b.pos || b.len - a.len)
+  const mentions: { cand: RoleCandidate; pos: number }[] = []
+  let lastAcceptedEnd = -1
+  for (const m of rawMentions) {
+    if (m.pos < lastAcceptedEnd) continue
+    mentions.push({ cand: m.cand, pos: m.pos })
+    lastAcceptedEnd = m.pos + 1 + m.len
+  }
   if (mentions.length > 0) {
     const primary = mentions[0].cand
     const seen = new Set([primary.id])
@@ -439,38 +449,10 @@ export class CompanyStore extends ProjectStore {
     }
     return { id: poolId, cancelled: true }
   }
-  listModelConnections() {
-    return this.db.prepare('SELECT * FROM model_connections ORDER BY updated_at DESC, id').all().map(row => {
-      const credentialEnv = String(row.credential_env)
-      const hasStoredSecret = Boolean(String(row.secret_ciphertext ?? '').trim())
-      const protocol = String(row.protocol) as ModelProtocol
-      const credentialReady = protocol === 'ollama'
-        || hasStoredSecret
-        || Boolean(credentialEnv && process.env[credentialEnv])
-      return {
-        id: String(row.id),
-        name: String(row.name),
-        protocol,
-        baseUrl: String(row.base_url),
-        credentialEnv,
-        hasStoredSecret,
-        secretPreview: String(row.secret_preview ?? ''),
-        credentialReady,
-        defaultModel: String(row.default_model),
-        thinking: Boolean(row.thinking),
-        probe: JSON.parse(String(row.probe || '{}')),
-        catalog: enrichCatalog(JSON.parse(String(row.catalog || '[]'))),
-        updatedAt: String(row.updated_at),
-      }
-    })
-  }
-
-  getModelConnection(connectionId: string) {
-    const row = this.db.prepare('SELECT * FROM model_connections WHERE id=?').get(connectionId)
-    if (!row) return null
-    const credentialEnv = String(row.credential_env)
+  protected mapModelConnectionRow(row: Record<string, unknown>) {
+    const credentialEnv = String(row.credential_env ?? '')
     const hasStoredSecret = Boolean(String(row.secret_ciphertext ?? '').trim())
-    const protocol = String(row.protocol) as ModelProtocol
+    const protocol = String(row.protocol ?? 'openai') as ModelProtocol
     const credentialReady = protocol === 'ollama'
       || hasStoredSecret
       || Boolean(credentialEnv && process.env[credentialEnv])
@@ -489,6 +471,16 @@ export class CompanyStore extends ProjectStore {
       catalog: enrichCatalog(JSON.parse(String(row.catalog || '[]'))),
       updatedAt: String(row.updated_at),
     }
+  }
+
+  listModelConnections() {
+    return (this.db.prepare('SELECT * FROM model_connections ORDER BY updated_at DESC, id').all() as Record<string, unknown>[])
+      .map(row => this.mapModelConnectionRow(row))
+  }
+
+  getModelConnection(connectionId: string) {
+    const row = this.db.prepare('SELECT * FROM model_connections WHERE id=?').get(connectionId) as Record<string, unknown> | undefined
+    return row ? this.mapModelConnectionRow(row) : null
   }
 
   saveModelCatalog(connectionId: string, catalog: { id: string; chat?: boolean; benchmark?: ModelBenchmark }[]) {
@@ -535,34 +527,34 @@ export class CompanyStore extends ProjectStore {
     return { connectionId: conn.id, bindings: recs }
   }
 
-  listMCPServers(): MCPServerConfig[] {
-    return this.db.prepare('SELECT * FROM mcp_servers ORDER BY updated_at DESC, id').all().map(row => ({
-      id: String(row.id),
-      name: String(row.name),
-      command: String(row.command),
-      args: JSON.parse(String(row.args || '[]')),
-      envKeys: JSON.parse(String(row.env_keys || '[]')),
-      enabled: Boolean(row.enabled),
-      toolsCache: JSON.parse(String(row.tools_cache || '[]')) as MCPToolInfo[],
-      lastError: String(row.last_error || ''),
-      updatedAt: String(row.updated_at),
-    }))
-  }
-
-  getMCPServer(serverId: string): MCPServerConfig | null {
-    const row = this.db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(serverId)
-    if (!row) return null
+  #rowToMCPServer(row: Record<string, unknown>): MCPServerConfig {
+    const rawTransport = String(row.transport || 'stdio')
+    const transport: MCPTransportKind = (rawTransport === 'http' || rawTransport === 'sse') ? rawTransport : 'stdio'
+    const headers = safeJsonParse<Record<string, string>>(row.headers_json, {}, 'company-store:mcp-headers')
     return {
       id: String(row.id),
       name: String(row.name),
-      command: String(row.command),
-      args: JSON.parse(String(row.args || '[]')),
-      envKeys: JSON.parse(String(row.env_keys || '[]')),
+      command: String(row.command || ''),
+      args: safeJsonParse<string[]>(row.args, [], 'company-store:mcp-args'),
+      envKeys: safeJsonParse<string[]>(row.env_keys, [], 'company-store:mcp-env-keys'),
       enabled: Boolean(row.enabled),
-      toolsCache: JSON.parse(String(row.tools_cache || '[]')) as MCPToolInfo[],
+      transport,
+      url: String(row.url || ''),
+      headers,
+      toolsCache: safeJsonParse<MCPToolInfo[]>(row.tools_cache, [], 'company-store:mcp-tools-cache'),
       lastError: String(row.last_error || ''),
       updatedAt: String(row.updated_at),
     }
+  }
+
+  listMCPServers(): MCPServerConfig[] {
+    return (this.db.prepare('SELECT * FROM mcp_servers ORDER BY updated_at DESC, id').all() as Record<string, unknown>[])
+      .map(row => this.#rowToMCPServer(row))
+  }
+
+  getMCPServer(serverId: string): MCPServerConfig | null {
+    const row = this.db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(serverId) as Record<string, unknown> | undefined
+    return row ? this.#rowToMCPServer(row) : null
   }
 
   saveMCPTools(serverId: string, tools: MCPToolInfo[], lastError = '') {
@@ -772,6 +764,15 @@ export class CompanyStore extends ProjectStore {
   }
 
   claimDueProactiveJob() {
+    const peekNow = Date.now()
+    const peek = this.db.prepare(`
+      SELECT j.id, e.role_id
+      FROM proactive_jobs j
+      JOIN company_employees e ON e.id = j.employee_id
+      WHERE j.enabled = 1 AND j.last_status != 'running' AND j.next_due <= ?
+      ORDER BY j.next_due ASC, j.rowid ASC LIMIT 1
+    `).get(peekNow)
+    if (!peek || !this.resolveNativeConnection(String(peek.role_id))) return null
     return this.transaction(() => {
       const now = Date.now()
       const row = this.db.prepare(`
@@ -1423,7 +1424,32 @@ export class CompanyStore extends ProjectStore {
     }
   }
 
+  /**
+   * Unified active execution usage ledger across work_runs, analysis_runs, and chat_replies.
+   */
+  getActiveConcurrencyUsage(projectId: string, memberId?: string | null, employeeId?: string | null) {
+    if (employeeId) {
+      const workRuns = Number(this.db.prepare(`SELECT count(*) AS n FROM work_runs w2
+        JOIN company_assignments a2 ON a2.project_id=w2.project_id AND a2.member_id=w2.member_id
+        WHERE a2.employee_id=? AND w2.status IN ('preparing','running','stopping','unknown')`).get(employeeId)?.n ?? 0)
+      const analysisRuns = Number(this.db.prepare(`SELECT count(*) AS n FROM analysis_runs ar
+        JOIN company_assignments a2 ON a2.project_id=ar.project_id AND a2.member_id=ar.member_id
+        WHERE a2.employee_id=? AND ar.state IN ('running','unknown')`).get(employeeId)?.n ?? 0)
+      const chatReplies = Number(this.db.prepare(`SELECT count(*) AS n FROM chat_replies cr
+        WHERE cr.employee_id=? AND cr.state='running'`).get(employeeId)?.n ?? 0)
+      return { workRuns, analysisRuns, chatReplies, activeTotal: workRuns + analysisRuns + chatReplies }
+    }
+    const workRuns = memberId ? Number(this.db.prepare(`SELECT count(*) AS n FROM work_runs w2
+      WHERE w2.project_id=? AND w2.member_id=? AND w2.status IN ('preparing','running','stopping','unknown')`).get(projectId, memberId)?.n ?? 0) : 0
+    const analysisRuns = memberId ? Number(this.db.prepare(`SELECT count(*) AS n FROM analysis_runs ar
+      WHERE ar.project_id=? AND ar.member_id=? AND ar.state IN ('running','unknown')`).get(projectId, memberId)?.n ?? 0) : 0
+    const chatReplies = memberId ? Number(this.db.prepare(`SELECT count(*) AS n FROM chat_replies cr
+      WHERE cr.project_id=? AND cr.member_id=? AND cr.state='running'`).get(projectId, memberId)?.n ?? 0) : 0
+    return { workRuns, analysisRuns, chatReplies, activeTotal: workRuns + analysisRuns + chatReplies }
+  }
+
   claimReply() {
+    if (!this.db.prepare("SELECT 1 FROM chat_replies WHERE state='queued' LIMIT 1").get()) return undefined
     return this.transaction(()=>{
       const row = this.db.prepare(`SELECT q.* FROM chat_replies q WHERE q.state='queued'
         AND NOT EXISTS(
@@ -1893,7 +1919,39 @@ export class CompanyStore extends ProjectStore {
         }
         case 'companyMCPServer': {
           const key = args.id ? id(args.id) : randomUUID()
-          const command = validateMCPCommand(text(args.command, '可执行文件绝对路径', 500))
+          const transport = choice(
+            args.transport ?? (typeof args.url === 'string' && args.url.trim() ? 'http' : 'stdio'),
+            ['stdio', 'http', 'sse'] as const,
+          )
+          let command = ''
+          let serverUrl = ''
+          let headersJson = '{}'
+          if (transport === 'stdio') {
+            command = validateMCPCommand(text(args.command, '可执行文件绝对路径', 500))
+          } else {
+            const rawUrl = text(args.url, 'MCP 服务 URL', 1000)
+            let parsedUrl: URL
+            try {
+              parsedUrl = new URL(rawUrl)
+            } catch {
+              throw new Error(`HTTP/SSE MCP URL 无效：${rawUrl}`)
+            }
+            if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+              throw new Error('HTTP/SSE MCP URL 仅支持 http/https 协议')
+            }
+            serverUrl = parsedUrl.toString()
+            if (args.headers !== undefined && args.headers !== null) {
+              const hdrObj = object(args.headers)
+              const cleanHeaders: Record<string, string> = {}
+              for (const [hk, hv] of Object.entries(hdrObj)) {
+                const k = text(hk, '请求头名称', 120)
+                const v = typeof hv === 'string' ? hv.slice(0, 2000) : String(hv ?? '').slice(0, 2000)
+                cleanHeaders[k] = v
+              }
+              headersJson = JSON.stringify(cleanHeaders)
+            }
+            command = typeof args.command === 'string' ? args.command.trim().slice(0, 500) : ''
+          }
           const cmdArgs = Array.isArray(args.args)
             ? args.args.map(a => text(a, '命令参数', 500))
             : []
@@ -1908,14 +1966,14 @@ export class CompanyStore extends ProjectStore {
           const hasTools = Array.isArray(args.toolsCache)
           const toolsJson = hasTools ? JSON.stringify(args.toolsCache) : '[]'
           const lastError = typeof args.lastError === 'string' ? args.lastError.slice(0, 1000) : ''
-          this.db.prepare(`INSERT INTO mcp_servers(id,name,command,args,env_keys,enabled,tools_cache,last_error,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+          this.db.prepare(`INSERT INTO mcp_servers(id,name,command,args,env_keys,enabled,tools_cache,last_error,transport,url,headers_json,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name,command=excluded.command,args=excluded.args,
             env_keys=excluded.env_keys,enabled=excluded.enabled,
             tools_cache=CASE WHEN ? THEN excluded.tools_cache ELSE mcp_servers.tools_cache END,
-            last_error=excluded.last_error,updated_at=CURRENT_TIMESTAMP`)
-            .run(key, text(args.name, 'MCP 服务名称', 100), command, JSON.stringify(cmdArgs), JSON.stringify(envKeys), enabled, toolsJson, lastError, hasTools ? 1 : 0)
-          return { id: key, saved: true }
+            last_error=excluded.last_error,transport=excluded.transport,url=excluded.url,headers_json=excluded.headers_json,updated_at=CURRENT_TIMESTAMP`)
+            .run(key, text(args.name, 'MCP 服务名称', 100), command, JSON.stringify(cmdArgs), JSON.stringify(envKeys), enabled, toolsJson, lastError, transport, serverUrl, headersJson, hasTools ? 1 : 0)
+          return { id: key, saved: true, transport, url: serverUrl }
         }
         case 'companyDeleteMCPServer': {
           const key = id(args.id)
@@ -1929,8 +1987,40 @@ export class CompanyStore extends ProjectStore {
 
   protected staffProject(projectId: string, selections: unknown) {
     // Confirm the exact employee and role revisions shown in the dispatch form.
-    if (!Array.isArray(selections) || !selections.length || selections.length > 100) throw new Error('请选择 1 至 100 位工作室员工')
-    for (const selection of selections) {
+    // When fresh onboarding omits employees or supplies an empty array, auto-assign studio defaults cleanly.
+    let effectiveSelections: unknown[]
+    if (selections === undefined || selections === null || (Array.isArray(selections) && selections.length === 0)) {
+      let studioEmployees = this.db.prepare('SELECT id, role_id, revision FROM company_employees ORDER BY rowid').all() as { id: string; role_id: string; revision: number }[]
+      if (!studioEmployees.length) {
+        const defaultStaff: { id: string; name: string; roleId: string }[] = [
+          { id: 'emp-maya', name: 'Maya', roleId: 'product' },
+          { id: 'emp-lin', name: 'Lin', roleId: 'pm' },
+          { id: 'emp-sora', name: 'Sora', roleId: 'design' },
+          { id: 'emp-ethan', name: 'Ethan', roleId: 'engineering' },
+          { id: 'emp-claire', name: 'Claire', roleId: 'qa' },
+        ]
+        for (const d of defaultStaff) {
+          const roleExists = this.db.prepare('SELECT 1 FROM company_roles WHERE id=? LIMIT 1').get(d.roleId)
+          if (!roleExists) continue
+          this.db.prepare('INSERT OR IGNORE INTO company_employees(id,name,role_id,concurrency,revision) VALUES (?,?,?,2,1)')
+            .run(d.id, d.name, d.roleId)
+        }
+        studioEmployees = this.db.prepare('SELECT id, role_id, revision FROM company_employees ORDER BY rowid').all() as { id: string; role_id: string; revision: number }[]
+      }
+      effectiveSelections = studioEmployees.slice(0, 100).map(emp => {
+        const role = this.db.prepare('SELECT version FROM company_roles WHERE id=? ORDER BY version DESC LIMIT 1').get(emp.role_id)
+        return {
+          id: String(emp.id),
+          revision: Number(emp.revision),
+          roleVersion: Number(role?.version ?? 1),
+        }
+      })
+      if (!effectiveSelections.length) throw new Error('请选择 1 至 100 位工作室员工')
+    } else {
+      if (!Array.isArray(selections) || selections.length > 100) throw new Error('请选择 1 至 100 位工作室员工')
+      effectiveSelections = selections
+    }
+    for (const selection of effectiveSelections) {
       const spec = object(selection)
       const employeeId = id(spec.id)
       const employee = this.db.prepare('SELECT * FROM company_employees WHERE id=?').get(employeeId)

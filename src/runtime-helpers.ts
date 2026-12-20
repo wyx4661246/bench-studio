@@ -2,8 +2,9 @@ import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { accessSync, constants, existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
+import type { Server } from 'node:http'
 import { createConnection } from 'node:net'
-import { delimiter, dirname, join, relative, resolve } from 'node:path'
+import { delimiter, dirname, extname, join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { sha } from './contracts.ts'
 import { readGit, readGitBytes } from './project-store.ts'
@@ -254,17 +255,26 @@ export function matchesPathPrefix(file: string, rawPrefix: string) {
   return file === clean || file.startsWith(clean + '/')
 }
 
+function assertBuildContractBoundary(snapshot: Snapshot, file: string) {
+  if (snapshot.stageKind !== 'build') return
+  if (/^(?:tests?\/|docs\/02-design(?:-wave\d+)?\.md$)/i.test(file)) {
+    throw new Error(`Build stage cannot modify locked contract or design path / 编码阶段禁止新增或篡改契约与设计文件：${file}`)
+  }
+}
+
 export function verifyDiff(snapshot: Snapshot, path: string, commit: string) {
-  const changed = readGit(path, 'diff', '--name-only', '--no-renames', '-z', snapshot.baselineCommit, commit)
+  const diffBase = snapshot.resumeCommit ?? snapshot.baselineCommit
+  const changed = readGit(path, 'diff', '--name-only', '--no-renames', '-z', diffBase, commit)
     .split('\0').filter(Boolean)
   for (const file of changed) {
+    assertBuildContractBoundary(snapshot, file)
     if (!snapshot.rule.paths.some(prefix => matchesPathPrefix(file, prefix))) {
       throw new Error(`变更超出方案写入范围：${file}`)
     }
   }
   for (const anchor of snapshot.rule.anchors) {
     if (sha(readGitBytes(path, 'show', `${commit}:${anchor.file}`)) !== anchor.sha256) {
-      throw new Error(`锁定契约发生变化：${anchor.file}`)
+      throw new Error(`Locked QA contract modified (${anchor.file}) / 锁定契约发生变化：${anchor.file}`)
     }
   }
 }
@@ -273,6 +283,7 @@ export function approvedChanges(snapshot: Snapshot, path: string) {
   const changes = readGit(path, 'status', '--porcelain=v1', '--no-renames', '-z', '--untracked-files=all').split('\0').filter(Boolean)
   for (const line of changes) {
     const file = line.slice(3)
+    assertBuildContractBoundary(snapshot, file)
     if (!snapshot.rule.paths.some(prefix => matchesPathPrefix(file, prefix))) {
       throw new Error(`变更超出方案写入范围：${file}`)
     }
@@ -341,6 +352,73 @@ export async function waitForPort(port: number, timeoutMs = 4000): Promise<boole
     await new Promise(r => setTimeout(r, 120))
   }
   return false
+}
+
+export async function killProcessGroup(pid: number | null | undefined, graceMs = 200): Promise<void> {
+  if (!pid) return
+  try { process.kill(-pid, 'SIGTERM') } catch { return }
+  await new Promise(r => setTimeout(r, graceMs))
+  try { process.kill(-pid, 'SIGKILL') } catch { /* exited */ }
+}
+
+export async function startStaticAssetServer(
+  rootDir: string,
+  port?: number,
+): Promise<{ url: string; root: string; stop: () => Promise<void> }> {
+  const targetPort = port && port > 0 ? port : await allocatePort()
+  const realStatic = realpathSync(rootDir)
+  let srv: Server
+  const url = await new Promise<string>((resolveUrl, rejectUrl) => {
+    srv = createServer((req, res) => {
+      const reqPath = (new URL(req.url ?? '/', 'http://127.0.0.1')).pathname
+      const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '')
+      const full = resolve(realStatic, rel)
+      const check = relative(realStatic, full)
+      if (check === '..' || check.startsWith('../') || !existsSync(full) || !statSync(full).isFile()) {
+        res.writeHead(404); res.end('Not found'); return
+      }
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[extname(full)] ?? 'application/octet-stream' })
+      res.end(readFileSync(full))
+    })
+    srv.once('error', rejectUrl)
+    srv.listen(targetPort, '127.0.0.1', () => resolveUrl(`http://127.0.0.1:${targetPort}`))
+  })
+  return {
+    url,
+    root: realStatic,
+    stop: async () => new Promise<void>(done => { srv.closeAllConnections?.(); srv.close(() => done()) }),
+  }
+}
+
+export function extractStructuredJson<T extends Record<string, unknown>>(
+  raw: string,
+  hintKeys: string[] = [],
+  validator?: (candidate: T) => boolean,
+): T | null {
+  const cleaned = raw.replace(/<\/?[|｜]{2}DSML[|｜]{2}[^>]*>/g, '').trim()
+  const candidates: string[] = []
+  const fenced = cleaned.match(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/i)
+  if (fenced?.[1]) candidates.push(fenced[1].trim())
+  for (const key of hintKeys) {
+    const idx = cleaned.indexOf(`"${key}"`)
+    if (idx > 0) {
+      const sb = cleaned.lastIndexOf('{', idx)
+      const eb = cleaned.lastIndexOf('}')
+      if (sb >= 0 && eb > sb) candidates.push(cleaned.slice(sb, eb + 1))
+    }
+  }
+  const fb = cleaned.indexOf('{')
+  const lb = cleaned.lastIndexOf('}')
+  if (fb >= 0 && lb > fb) candidates.push(cleaned.slice(fb, lb + 1))
+  for (const cand of candidates) {
+    try {
+      const obj = parseRelaxedJson(cand) as T | null
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        if (!validator || validator(obj)) return obj
+      }
+    } catch { /* try next candidate */ }
+  }
+  return null
 }
 
 export function parseChatActions(raw: string): { text: string; actions: ChatAction[] } {

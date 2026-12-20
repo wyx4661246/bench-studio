@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -107,9 +108,12 @@ function toProject(row: Record<string, unknown>): Project {
 export class ProjectStore {
   protected db: DatabaseSync
   protected readonly storageDir: string
+  protected readonly instanceId = randomUUID().slice(0, 12)
+  protected readonly inMemory: boolean
 
   constructor(path: string) {
-    this.storageDir = path === ':memory:' ? join(tmpdir(), 'bench-inmem-vault') : dirname(resolve(path))
+    this.inMemory = path === ':memory:'
+    this.storageDir = this.inMemory ? join(tmpdir(), 'bench-inmem-vault', this.instanceId) : dirname(resolve(path))
     this.db = new DatabaseSync(path)
     try {
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
@@ -251,7 +255,12 @@ export class ProjectStore {
         }
         if (version === 33) {
           this.db.exec(readFileSync(new URL('./migrations/034-checkpoints-and-approvals.sql', import.meta.url),'utf8'))
-        } else if (version !== 34) {
+          version = 34
+        }
+        if (version === 34) {
+          this.db.exec(readFileSync(new URL('./migrations/035-mcp-and-runtime-hardening.sql', import.meta.url),'utf8'))
+          version = 35
+        } else if (version !== 35) {
           throw new Error('Unsupported project database version')
         }
       })
@@ -264,6 +273,9 @@ export class ProjectStore {
 
   close() {
     this.db.close()
+    if (this.inMemory) {
+      try { rmSync(this.storageDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
   }
 
   protected transaction<T>(work: () => T): T {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { CompanyStore, builtinSkillText, defaultToolProfileForRole, extractReplyMeta } from './company-store.ts'
 import { readGit, readGitBytes } from './project-store.ts'
 import { absolutePath, choice, id, ids, integer, list, object, parse, relativePath, sha, text } from './contracts.ts'
@@ -17,7 +17,7 @@ import { analysisPacket, analysisProtocol, canonicalizePlanRules, correctionPack
 import type { AnalysisKind } from './presets.ts'
 import { classifyConnectionProvenance, estimateRunCostUsd } from './agent-loop.ts'
 import { ensureDemoProjectSeeded } from './demo-seed.ts'
-import type { ExecutionPermissionMode, LLMAttestation, LLMCallKind, NativeConnection, UpstreamRepo } from './agent-loop.ts'
+import type { ExecutionPermissionMode, LLMAttestation, LLMCallKind, NativeConnection, ToolProfile, UpstreamRepo } from './agent-loop.ts'
 import { loadWorkspaceHooks } from './hooks.ts'
 import { loadWorkspaceMCPConfigs } from './mcp-client.ts'
 import { loadRepoAgentInstructions } from './repo-instructions.ts'
@@ -106,7 +106,7 @@ export type WorkRun = {
   id: string; project_id: string; task_id: string; member_id: string; status: string; snapshot: string;
   workspace: string | null; commit_sha: string | null; artifact_digest: string | null; child_pid: number | null;
   resume_commit: string | null; detail: string; attempt?: number; parent_run_id?: string | null; auto_accept?: number;
-  todos?: string | null; quality_report?: string | null;
+  todos?: string | null; quality_report?: string | null; runtime_mode?: 'in_process' | 'external' | string;
 }
 export type { Snapshot }
 export type AnalysisSnapshot = {
@@ -142,6 +142,20 @@ export class TeamStore extends CompanyStore {
     archSlicePlan: ReturnType<typeof planSlicesFromArchitectureFlow> | null
     verticalStoryPlan: ReturnType<typeof planVerticalStorySlices> | null
   }>()
+  #diskMetaCache = new Map<string, {
+    sig: string
+    checkedAt: number
+    instructions: ReturnType<typeof loadRepoAgentInstructions>['files']
+    hooksCount: number
+    workspaceMcpServers: { id: string; name: string; transport: string; source: string }[]
+  }>()
+
+  override close() {
+    super.close()
+    if (this.inMemory) {
+      try { rmSync(join(tmpdir(), 'bench-ephemeral-studios', this.instanceId), { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  }
 
   override issueProject(issueId: string): string | undefined
   override issueProject(commandId: string, a: Input): { projectId: string; messageId: string; issueId?: string }
@@ -338,6 +352,8 @@ export class TeamStore extends CompanyStore {
         case 'clearReferenceRepo': return this.clearReferenceBlueprint(projectId)
         case 'planProjectWaves': return this.planProjectWaves(projectId, args)
         case 'launchNextWave': return this.launchNextWave(projectId, args)
+        case 'approveRepoTrust': return this.approveRepoTrust(projectId, args)
+        case 'revokeRepoTrust': return this.revokeRepoTrust(projectId, args)
         default: throw new Error('未知项目操作')
       }
     })
@@ -565,6 +581,8 @@ export class TeamStore extends CompanyStore {
             goal: text(obj.goal, '里程碑目标', 4000),
             ...(Array.isArray(obj.featureIds) ? { featureIds: obj.featureIds.map(String).slice(0, 30) } : {}),
             ...(typeof obj.artifactPath === 'string' && obj.artifactPath.trim() ? { artifactPath: relativePath(obj.artifactPath) } : {}),
+            ...(typeof obj.testFile === 'string' && obj.testFile.trim() ? { testFile: relativePath(obj.testFile) } : {}),
+            ...(Array.isArray(obj.cumulativeTestFiles) ? { cumulativeTestFiles: obj.cumulativeTestFiles.map(x => relativePath(String(x))).slice(0, 20) } : {}),
           }
         })
       : []
@@ -1106,17 +1124,54 @@ export class TeamStore extends CompanyStore {
       ORDER BY w.rowid DESC LIMIT 1`).get(taskId, repoId)
     const resumeCommit = previous?.resume_commit ?? (typeof a.resumeCommit === 'string' ? a.resumeCommit : (sameRepoDep?.commit_sha ? String(sameRepoDep.commit_sha) : null))
 
-    // Judge/Player separation: lock files created by any upstream qa_contract milestone in this issue as read-only anchors for build stages!
+    // Judge/Player separation: enforce strict stage write boundaries & immutable QA/design anchors
+    const milestoneSpec = task.milestone_id ? spec.milestones?.find(m => m.id === String(task.milestone_id)) : undefined
+    const filterTestOnlyPaths = (paths: string[]) => paths.filter(p => {
+      const clean = p.replace(/(\/\*\*\/\*[^/]*|\/\*[^/]*|\/\*\*|\/\*|\/+)$/, '')
+      return clean === 'test' || clean === 'tests' || clean.startsWith('test/') || clean.startsWith('tests/')
+    })
+    const filterBuildPaths = (paths: string[]) => paths.filter(p => {
+      const clean = p.replace(/(\/\*\*\/\*[^/]*|\/\*[^/]*|\/\*\*|\/\*|\/+)$/, '')
+      if (clean === 'test' || clean === 'tests' || clean.startsWith('test/') || clean.startsWith('tests/')) return false
+      if (clean === 'docs' || clean.startsWith('docs/02-design')) return false
+      return true
+    })
     const infraBindings = this.listInfraBindings(projectId)
     const extraInfraPaths = (stageKind === 'build' && infraBindings.length > 0)
       ? ['.env.example', 'docker-compose.yml', 'compose.yaml', 'Dockerfile', 'migrations']
       : []
+    let scopedPaths: string[]
+    if (stageKind === 'qa_contract') {
+      const onlyTests = filterTestOnlyPaths(rule.paths)
+      scopedPaths = onlyTests.length ? [...new Set(onlyTests)] : ['test', 'tests']
+    } else if (stageKind === 'build') {
+      const baseFiltered = filterBuildPaths(rule.paths)
+      scopedPaths = [...new Set([...baseFiltered, ...extraInfraPaths])]
+    } else {
+      scopedPaths = [...new Set([...rule.paths, ...extraInfraPaths])]
+    }
     const effectiveRule: Rule = {
       ...rule,
-      paths: [...new Set([...rule.paths, ...extraInfraPaths])],
+      paths: scopedPaths,
       anchors: [...rule.anchors],
     }
     if (stageKind === 'build') {
+      // Lock upstream design artifact (docs/02-design.md / wave design doc) as read-only if present at baseline/resume commit
+      const designBase = resumeCommit ?? repo.baselineCommit
+      const designDocFiles = ['docs/02-design.md']
+      const mWave = milestoneSpec?.waveNumber
+      if (mWave && mWave > 1) designDocFiles.push(`docs/02-design-wave${mWave}.md`)
+      for (const df of designDocFiles) {
+        if (effectiveRule.anchors.some(an => an.file === df)) continue
+        try {
+          const digest = sha(readGitBytes(repo.directory, 'show', `${designBase}:${df}`))
+          effectiveRule.anchors.push({ file: df, sha256: digest })
+        } catch { /* design doc not present at baseline */ }
+      }
+
+      const qaTaskExists = Number(
+        this.db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE issue_id=? AND repo_id=? AND stage_kind='qa_contract' AND title IS NOT NULL").get(issueId, repoId)?.n ?? 0,
+      ) > 0
       const qaRuns = this.db.prepare(`
         SELECT w.workspace, w.commit_sha, w.snapshot FROM tasks t
         JOIN work_runs w ON w.task_id=t.id AND w.status='accepted'
@@ -1124,24 +1179,32 @@ export class TeamStore extends CompanyStore {
           AND json_extract(w.snapshot,'$.generation')=t.generation
         WHERE t.issue_id=? AND t.repo_id=? AND t.stage_kind='qa_contract' AND w.commit_sha IS NOT NULL
         ORDER BY w.rowid DESC`).all(issueId, repoId)
+      let lockedQaAnchorsCount = 0
       for (const qr of qaRuns) {
         const ws = String(qr.workspace ?? '')
         const qCommit = String(qr.commit_sha)
         const qSnap = parse<Snapshot>(qr.snapshot)
         const qBase = qSnap.resumeCommit ?? qSnap.baselineCommit
-        if (!ws || !existsSync(ws)) continue
-        try {
-          const qaFiles = readGit(ws, 'diff', '--name-only', '--no-renames', '-z', qBase, qCommit).split('\0').filter(Boolean)
-          for (const file of qaFiles) {
-            if (effectiveRule.anchors.some(an => an.file === file)) continue
-            const digest = sha(readGitBytes(ws, 'show', `${qCommit}:${file}`))
-            effectiveRule.anchors.push({ file, sha256: digest })
+        const gitDir = this.#resolveGitCommitDir(ws, repo.directory, qCommit)
+        if (!gitDir) {
+          throw new Error(`无法定位 QA 契约提交对象 (${qCommit.slice(0, 12)})，已拒绝跳过测试锁定 / Cannot resolve QA commit ${qCommit}`)
+        }
+        const qaFiles = readGit(gitDir, 'diff', '--name-only', '--no-renames', '-z', qBase, qCommit).split('\0').filter(Boolean)
+        for (const file of qaFiles) {
+          if (effectiveRule.anchors.some(an => an.file === file)) {
+            lockedQaAnchorsCount++
+            continue
           }
-        } catch (err) { warnNonFatal('team-store:lock-upstream-test-anchors', err) }
+          const digest = sha(readGitBytes(gitDir, 'show', `${qCommit}:${file}`))
+          effectiveRule.anchors.push({ file, sha256: digest })
+          lockedQaAnchorsCount++
+        }
+      }
+      if (qaTaskExists && lockedQaAnchorsCount === 0) {
+        throw new Error('QA 契约阶段未生成任何可锁定测试锚点，已阻断进入研发阶段 / QA contract stage yielded 0 locked anchors')
       }
     }
 
-    const milestoneSpec = task.milestone_id ? spec.milestones?.find(m => m.id === String(task.milestone_id)) : undefined
     if (stageKind !== 'design' && milestoneSpec?.lockedPriorTestFiles?.length) {
       for (const priorFile of milestoneSpec.lockedPriorTestFiles) {
         if (effectiveRule.anchors.some(an => an.file === priorFile)) continue
@@ -1245,11 +1308,36 @@ export class TeamStore extends CompanyStore {
     return run as unknown as WorkRun
   }
 
+  #resolveGitCommitDir(primaryWorkspace: string, repoDir: string, commitSha: string): string | null {
+    const candidates: string[] = []
+    if (primaryWorkspace && existsSync(primaryWorkspace)) candidates.push(primaryWorkspace)
+    if (repoDir && existsSync(repoDir)) {
+      candidates.push(repoDir)
+      try {
+        const commonDir = readGit(repoDir, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+        if (commonDir && existsSync(dirname(commonDir))) candidates.push(dirname(commonDir))
+      } catch { /* ignore */ }
+    }
+    for (const dir of [...new Set(candidates)]) {
+      try {
+        readGit(dir, 'cat-file', '-e', `${commitSha}^{commit}`)
+        return dir
+      } catch { /* try next */ }
+    }
+    return null
+  }
+
   #stop(projectId: string, runId: string) {
     this.run(projectId,runId)
     const result = this.db.prepare(`UPDATE work_runs SET status=CASE status WHEN 'queued' THEN 'paused' ELSE 'stopping' END,
       detail='负责人请求暂停' WHERE id=? AND status IN ('queued','preparing','running')`).run(runId)
     if (!result.changes) throw new Error('只有等待和执行中的任务可以暂停')
+    const afterRow = this.db.prepare('SELECT status FROM work_runs WHERE id=?').get(runId)
+    if (afterRow?.status === 'paused') {
+      this.updatePoolTaskByRef(runId, 'cancelled', '负责人请求暂停')
+    }
+    this.db.prepare("UPDATE tool_approvals SET status='rejected', decision_reason='运行已暂停或停止', decided_at=CURRENT_TIMESTAMP WHERE run_id=? AND status='pending'")
+      .run(runId)
     return { id:runId }
   }
 
@@ -1859,9 +1947,24 @@ export class TeamStore extends CompanyStore {
   }
 
   claimAnalysis(key: string) {
+    const peek = this.db.prepare("SELECT project_id, member_id FROM analysis_runs WHERE id=? AND state='queued'").get(key)
+    if (!peek) return null
     return this.transaction(()=>{
-      const run=this.db.prepare("SELECT snapshot FROM analysis_runs WHERE id=? AND state='queued'").get(key)
+      const run=this.db.prepare("SELECT snapshot, project_id, member_id FROM analysis_runs WHERE id=? AND state='queued'").get(key)
       if (!run) return null
+      const capRow = this.db.prepare(`SELECT a.employee_id, COALESCE(e.concurrency, m.concurrency, 1) AS capacity
+        FROM members m
+        LEFT JOIN company_assignments a ON a.project_id=m.project_id AND a.member_id=m.id
+        LEFT JOIN company_employees e ON e.id=a.employee_id
+        WHERE m.project_id=? AND m.id=?`).get(run.project_id, run.member_id)
+      if (capRow) {
+        const usage = this.getActiveConcurrencyUsage(
+          String(run.project_id),
+          String(run.member_id),
+          capRow.employee_id ? String(capRow.employee_id) : null,
+        )
+        if (usage.activeTotal >= Number(capRow.capacity ?? 1)) return null
+      }
       const snapshot=parse<AnalysisSnapshot>(run.snapshot)
       const last=this.db.prepare('SELECT attempt,outcome,detail FROM analysis_attempts WHERE run_id=? ORDER BY attempt DESC LIMIT 1').get(key)
       const attempt=Number(last?.attempt??0)+1
@@ -1959,371 +2062,1017 @@ export class TeamStore extends CompanyStore {
     return { cursor }
   }
 
+  #getDiskMeta(targetDir: string) {
+    if (!targetDir || !existsSync(targetDir)) {
+      return { instructions: [], hooksCount: 0, workspaceMcpServers: [] as { id: string; name: string; transport: string; source: string }[] }
+    }
+    const probeFiles = [
+      '',
+      '.bench/hooks.json',
+      '.claude/settings.json',
+      '.claude/settings.local.json',
+      '.mcp.json',
+      '.cursor/mcp.json',
+      'AGENTS.md',
+      'CLAUDE.md',
+      '.bench/instructions.md',
+    ]
+    const sigParts: string[] = []
+    for (const rel of probeFiles) {
+      const full = rel ? join(targetDir, rel) : targetDir
+      try {
+        const st = statSync(full)
+        sigParts.push(`${rel}:${st.mtimeMs}:${st.size}`)
+      } catch {
+        sigParts.push(`${rel}:-`)
+      }
+    }
+    const sig = sigParts.join('|')
+    const now = Date.now()
+    const cached = this.#diskMetaCache.get(targetDir)
+    if (cached && cached.sig === sig && (now - cached.checkedAt) < 1000) {
+      return { instructions: cached.instructions, hooksCount: cached.hooksCount, workspaceMcpServers: cached.workspaceMcpServers }
+    }
+    const instructions = loadRepoAgentInstructions(targetDir).files
+    const hooksCount = loadWorkspaceHooks(targetDir).length
+    const workspaceMcpServers = loadWorkspaceMCPConfigs(targetDir).map(c => ({
+      id: c.id,
+      name: c.name,
+      transport: c.transport || 'stdio',
+      source: c.source || '.mcp.json',
+    }))
+    this.#diskMetaCache.set(targetDir, { sig, checkedAt: now, instructions, hooksCount, workspaceMcpServers })
+    return { instructions, hooksCount, workspaceMcpServers }
+  }
+
   board(projectId: string) {
     const project = this.#project(projectId)
-    const rows = (sql: string) => this.db.prepare(sql).all(projectId)
-    const cursor = Number(this.db.prepare('SELECT cursor FROM read_cursors WHERE project_id=?').get(projectId)?.cursor ?? 0)
-    const notices = this.db.prepare(`SELECT rr.seq,rr.kind,rr.body,rr.run_id FROM run_records rr JOIN work_runs r ON r.id=rr.run_id
-      WHERE r.project_id=? AND rr.seq>? AND rr.kind NOT IN ('output','error') ORDER BY rr.seq DESC LIMIT 30`).all(projectId,cursor)
-    return {
-      project, repos:this.listRepositories(projectId), messages:rows(`SELECT m.*,q.name reply_name,q.model reply_model,q.state reply_state,q.answer reply_body,q.actions reply_actions,q.updated_at replied_at,
-        q.employee_id AS reply_employee_id,q.member_id AS reply_member_id,q.snapshot AS reply_snapshot
-        FROM messages m LEFT JOIN chat_replies q ON q.message_id=m.id WHERE m.project_id=? ORDER BY m.rowid DESC LIMIT 100`)
-        .reverse()
-        .map(({ reply_snapshot, ...rest }): Record<string, unknown> => ({ ...rest, reply_meta: extractReplyMeta(reply_snapshot) })),
-      issues:rows('SELECT * FROM issues WHERE project_id=? ORDER BY priority,rowid DESC'),
-      tasks:rows(`SELECT t.*,m.name AS member_name FROM tasks t JOIN issues i ON i.id=t.issue_id
-        LEFT JOIN members m ON m.project_id=i.project_id AND m.id=t.member_id WHERE i.project_id=? AND t.title IS NOT NULL ORDER BY t.rowid`),
-      proposals:rows('SELECT * FROM proposals WHERE project_id=? ORDER BY rowid DESC LIMIT 8'),
-      runs:rows('SELECT id,task_id,member_id,status,workspace,commit_sha,detail,created_at,resume_commit,attempt,parent_run_id,auto_accept,tokens_used,steps_count,todos,quality_report FROM work_runs WHERE project_id=? ORDER BY rowid DESC LIMIT 32').map((r, idx) =>
-        idx < 8 ? r : { ...r, quality_report: null, todos: '[]' }
-      ),
-      features:rows('SELECT * FROM project_features WHERE project_id=? ORDER BY id'),
-      artifacts:rows('SELECT * FROM project_artifacts WHERE project_id=? ORDER BY stage_id').map(a => ({
-        ...a,
-        stage_id: String(a.stage_id ?? ''),
-        content: String(a.content ?? ''),
-        check_status: String(a.check_status ?? ''),
-      })),
-      stageReviews:rows('SELECT * FROM stage_reviews WHERE project_id=? ORDER BY rowid DESC').map(r => ({
-        ...r,
-        reviewer_role: String(r.reviewer_role ?? ''),
-        findings: (() => { try { return JSON.parse(String(r.findings || '[]')) } catch { return [] } })(),
-      })),
-      featureSummary:(() => {
-        const all = rows('SELECT status FROM project_features WHERE project_id=?')
-        return {
-          total: all.length,
-          passing: all.filter(f => f.status === 'passing').length,
-          mockedPass: all.filter(f => f.status === 'mocked_pass').length,
-          partial: all.filter(f => f.status === 'partial').length,
-          failing: all.filter(f => f.status === 'failing' || f.status === 'missing').length,
-        }
-      })(),
-      pipelines:rows('SELECT * FROM project_pipelines WHERE project_id=? ORDER BY updated_at DESC').map(p => ({
-        ...p,
-        gate_mode: Number(p.pause_every_stage ?? 0) === 1 ? 'step_by_step' : p.gate_mode,
-      })),
-      architectureProfile:this.getProjectArchitectureProfile(projectId),
-      productSpecialists:this.getProjectProductSpecialists(projectId),
-      redTeamSessions:this.listRedTeamSessions(projectId),
-      clarificationSessions:this.listClarificationSessions(projectId),
-      researchSessions:this.listProductResearchSessions(projectId),
-      capabilities:this.listCapabilities(projectId),
-      capabilityDiscoveryRuns:this.listCapabilityDiscoveryRuns(projectId),
-      capabilityCoverage:(() => {
-        const caps = this.listCapabilities(projectId)
-        if (!caps.length) return null
-        const prdArt = this.db.prepare("SELECT content FROM project_artifacts WHERE project_id=? AND stage_id IN ('01-prd','01-interaction-spec')").all(projectId)
-        const latestProp = this.db.prepare('SELECT content FROM proposals WHERE project_id=? ORDER BY ordinal DESC LIMIT 1').get(projectId)
-        const combined = [
-          ...prdArt.map(a => String(a.content ?? '')),
-          String(latestProp?.content ?? ''),
-        ].join('\n')
-        if (!combined.trim()) return computePrdCapabilityCoverage(caps, '')
-        return computePrdCapabilityCoverage(caps, combined)
-      })(),
-      sources:rows("SELECT id,label,origin,digest,status,substr(body,1,320) AS excerpt,length(body) AS body_len FROM sources WHERE project_id=? ORDER BY rowid DESC LIMIT 50"),
-      ...(() => {
-        const latestProp = this.db.prepare('SELECT content FROM proposals WHERE project_id=? ORDER BY ordinal DESC LIMIT 1').get(projectId)
-        if (!latestProp?.content) return { prdQuality: null, prdTraceability: null }
-        try {
-          const specObj = parse<Spec>(String(latestProp.content))
-          const clRow = this.db.prepare("SELECT confirmed_facts_json FROM prd_clarifications WHERE project_id=? AND state='confirmed' ORDER BY updated_at DESC LIMIT 1").get(projectId)
-          let confirmedCount = 0
-          if (clRow?.confirmed_facts_json) {
-            try { confirmedCount = (JSON.parse(String(clRow.confirmed_facts_json)) as unknown[]).length } catch { /* ignore */ }
-          }
-          return {
-            prdQuality: computePrdQualityScore(specObj, { confirmedFactsCount: confirmedCount }),
-            prdTraceability: buildPrdTraceabilityMatrix(specObj),
-            architectureQuality: (() => {
-              const adrArt = this.db.prepare("SELECT content FROM project_artifacts WHERE project_id=? AND stage_id='02-adr' ORDER BY updated_at DESC LIMIT 1").get(projectId)
-              const archArt = this.db.prepare("SELECT content FROM project_artifacts WHERE project_id=? AND stage_id='02-architecture' ORDER BY updated_at DESC LIMIT 1").get(projectId)
-              if (!adrArt?.content && !archArt?.content) return null
-              let panoHtml = ''
-              const pm = String(archArt?.content ?? '').match(/prototype-id:\s*([a-z0-9-]+)/i)
-              if (pm?.[1]) {
-                const pr = this.db.prepare('SELECT html FROM ui_prototypes WHERE id=?').get(pm[1])
-                panoHtml = String(pr?.html ?? '')
-              }
-              const projRow = this.db.prepare('SELECT name FROM projects WHERE id=?').get(projectId)
-              const bcs = (specObj.domainModel?.boundedContexts ?? []).map(b => String(b.id ?? '')).filter(Boolean)
-              const v1Caps = this.listCapabilities(projectId).filter(c => c.tier === 'v1_must')
-              return computeArchitectureQualityScore({
-                adrContent: String(adrArt?.content ?? ''),
-                hasPanorama: Boolean(archArt?.content && panoHtml),
-                panoramaHtml: panoHtml,
-                projectName: String(projRow?.name ?? ''),
-                v1Capabilities: v1Caps,
-                boundedContextIds: bcs,
-              })
-            })(),
-          }
-        } catch {
-          return { prdQuality: null, prdTraceability: null }
-        }
-      })(),
-      primitiveCatalog:ORTHOGONAL_PRIMITIVES.map(p => ({ code: p.code, name: p.name, icon: p.icon, summary: p.summary })),
-      archDecisionCatalog:ARCH_DECISION_CATALOG,
-      ...(() => {
-        const archClarifications = this.listArchClarifications(projectId)
-        const readyFlows = archClarifications.filter(c =>
-          (c.state === 'awaiting_user' || c.state === 'confirmed') &&
-          c.master_flow && Array.isArray((c.master_flow as Record<string, unknown>).nodes) &&
-          ((c.master_flow as Record<string, unknown>).nodes as unknown[]).length >= 3
-        )
-        const latestFlow = readyFlows[0]?.master_flow ?? null
-        const prevFlow = readyFlows[1]?.master_flow ?? null
-        const v1Caps = this.listCapabilities(projectId).filter(c => c.tier === 'v1_must')
-        const latestIssue = this.db.prepare('SELECT id FROM issues WHERE project_id=? ORDER BY priority, rowid DESC LIMIT 1').get(projectId)
-        const feats = latestIssue?.id ? this.listFeatures(projectId, String(latestIssue.id)) : []
-        const pipeConst = latestIssue?.id
-          ? this.db.prepare('SELECT constitution FROM project_pipelines WHERE project_id=? AND issue_id=?').get(projectId, String(latestIssue.id))
-          : null
-        const firstRepo = this.listRepositories(projectId)[0]
-        const isZeroDepConst = String(pipeConst?.constitution || 'zero-dep-node22') === 'zero-dep-node22'
-        const designInputs = this.getProjectDesignInputs(projectId, latestIssue?.id ? String(latestIssue.id) : undefined)
-        const refBlueprint = this.getReferenceBlueprint(projectId)
-        const planCacheKey = JSON.stringify([
-          readyFlows[0]?.id ?? '',
-          readyFlows[0]?.updated_at ?? '',
-          readyFlows[1]?.id ?? '',
-          v1Caps.map(c => `${c.code}:${c.tier}`).join(','),
-          feats.map(f => `${f.id}:${f.title.length}`).join(','),
-          firstRepo?.repoId ?? 'app',
-          isZeroDepConst,
-          refBlueprint?.repoName ?? '',
-          refBlueprint?.analyzedAt ?? '',
-          designInputs.prototypeHtml?.length ?? 0,
-          designInputs.interactionSpec?.length ?? 0,
-          designInputs.prdMarkdown?.length ?? 0,
-        ])
-        let cached = this.#boardPlanCache.get(projectId)
-        if (!cached || cached.key !== planCacheKey) {
-          cached = {
-            key: planCacheKey,
-            archFlowCoverage: latestFlow ? computeArchFlowCoverage(latestFlow, v1Caps) : null,
-            archFlowDiff: (latestFlow && prevFlow) ? computeArchFlowDiff(prevFlow, latestFlow) : null,
-            archSlicePlan: latestFlow ? planSlicesFromArchitectureFlow(latestFlow, v1Caps, feats, {
-              repoId: firstRepo?.repoId || 'app',
-              isZeroDep: isZeroDepConst,
-            }) : null,
-            verticalStoryPlan: latestFlow ? planVerticalStorySlices(latestFlow, v1Caps, feats, {
-              repoId: firstRepo?.repoId || 'app',
-              isZeroDep: isZeroDepConst,
-              prototypeHtml: designInputs.prototypeHtml,
-              prototypeTitle: designInputs.prototypeTitle,
-              interactionSpec: designInputs.interactionSpec,
-              prdMarkdown: designInputs.prdMarkdown,
-              minSubSlicesPerHeavyPortal: refBlueprint?.recommendedPlanningBudget.recommendedSubSlicesPerHeavyPortal,
-              referenceBlueprintSummary: refBlueprint?.promptSummary ?? null,
-            }) : null,
-          }
-          this.#boardPlanCache.set(projectId, cached)
-        }
-        return {
-          archClarifications,
-          archFlowCoverage: cached.archFlowCoverage,
-          archFlowDiff: cached.archFlowDiff,
-          archSlicePlan: cached.archSlicePlan,
-          verticalStoryPlan: cached.verticalStoryPlan,
-          referenceBlueprint: refBlueprint,
-          waveRoadmap: this.getWaveRoadmap(projectId),
-        }
-      })(),
-      usage:(() => {
-        const w = this.db.prepare('SELECT COALESCE(SUM(tokens_used),0) AS tokens, COALESCE(SUM(steps_count),0) AS steps, COUNT(*) AS count FROM work_runs WHERE project_id=?').get(projectId)
-        const a = this.db.prepare('SELECT COALESCE(SUM(tokens_used),0) AS tokens, COALESCE(SUM(steps_count),0) AS steps, COUNT(*) AS count FROM analysis_runs WHERE project_id=?').get(projectId)
-        const runRows = this.db.prepare('SELECT id, member_id, tokens_used, steps_count, snapshot, quality_report FROM work_runs WHERE project_id=?').all(projectId) as Record<string, unknown>[]
-        const memberNames = new Map(
-          (this.db.prepare('SELECT id, name FROM members WHERE project_id=?').all(projectId) as Record<string, unknown>[])
-            .map(m => [String(m.id), String(m.name)]),
-        )
-        let promptTokens = 0
-        let completionTokens = 0
-        let cachedInputTokens = 0
-        let estimatedCostUsd = 0
-        let parallelToolBatches = 0
-        let parallelToolCalls = 0
-        const byMemberMap = new Map<string, { memberId: string; name: string; tokens: number; steps: number; costUsd: number; runs: number }>()
-        for (const rr of runRows) {
-          const toks = Number(rr.tokens_used ?? 0)
-          const stps = Number(rr.steps_count ?? 0)
-          let model = ''
-          let callKind: LLMCallKind | undefined
-          let attPrompt = 0
-          let attCompletion = 0
-          let attCached = 0
-          let attCost: number | null = null
-          try {
-            const snap = JSON.parse(String(rr.snapshot || '{}')) as { model?: string; nativeConnection?: { model?: string } }
-            model = String(snap.nativeConnection?.model || snap.model || '')
-          } catch { /* ignore */ }
-          try {
-            const qr = JSON.parse(String(rr.quality_report || '{}')) as {
-              llmAttestation?: {
-                promptTokens?: number
-                completionTokens?: number
-                cachedInputTokens?: number
-                estimatedCostUsd?: number
-                parallelToolBatches?: number
-                parallelToolCalls?: number
-                returnedModel?: string
-                callKind?: LLMCallKind
-              }
-              attestation?: {
-                promptTokens?: number
-                completionTokens?: number
-                cachedInputTokens?: number
-                estimatedCostUsd?: number
-                parallelToolBatches?: number
-                parallelToolCalls?: number
-                returnedModel?: string
-                callKind?: LLMCallKind
-              }
-            }
-            const att = qr?.llmAttestation ?? qr?.attestation
-            if (att) {
-              if (att.returnedModel) model = att.returnedModel
-              callKind = att.callKind
-              attPrompt = Number(att.promptTokens ?? 0)
-              attCompletion = Number(att.completionTokens ?? 0)
-              attCached = Number(att.cachedInputTokens ?? 0)
-              if (typeof att.estimatedCostUsd === 'number') attCost = att.estimatedCostUsd
-              parallelToolBatches += Number(att.parallelToolBatches ?? 0)
-              parallelToolCalls += Number(att.parallelToolCalls ?? 0)
-            }
-          } catch { /* ignore */ }
-          const effPrompt = attPrompt || Math.round(toks * 0.78)
-          const effCompletion = attCompletion || Math.max(0, toks - effPrompt)
-          promptTokens += effPrompt
-          completionTokens += effCompletion
-          cachedInputTokens += attCached
-          const cost = attCost !== null ? attCost : estimateRunCostUsd(model, {
-            promptTokens: effPrompt,
-            completionTokens: effCompletion,
-            cachedInputTokens: attCached,
-            totalTokens: toks,
-            callKind,
-          })
-          estimatedCostUsd += cost
-          const mid = String(rr.member_id || 'unknown')
-          const cur = byMemberMap.get(mid) ?? { memberId: mid, name: memberNames.get(mid) || mid, tokens: 0, steps: 0, costUsd: 0, runs: 0 }
-          cur.tokens += toks
-          cur.steps += stps
-          cur.costUsd = Math.round((cur.costUsd + cost) * 10000) / 10000
-          cur.runs += 1
-          byMemberMap.set(mid, cur)
-        }
-        const analysisTokens = Number(a?.tokens ?? 0)
-        if (analysisTokens > 0) {
-          estimatedCostUsd += estimateRunCostUsd('deepseek-chat', { totalTokens: analysisTokens })
-        }
-        const cacheHitRate = promptTokens > 0
-          ? Math.round((Math.min(promptTokens, cachedInputTokens) / promptTokens) * 1000) / 10
-          : 0
-        return {
-          totalTokens: Number(w?.tokens ?? 0) + analysisTokens,
-          runTokens: Number(w?.tokens ?? 0),
-          analysisTokens,
-          totalSteps: Number(w?.steps ?? 0) + Number(a?.steps ?? 0),
-          promptTokens,
-          completionTokens,
-          cachedInputTokens,
-          cacheHitRate,
-          estimatedCostUsd: Math.round(estimatedCostUsd * 10000) / 10000,
-          parallelToolBatches,
-          parallelToolCalls,
-          byMember: [...byMemberMap.values()].sort((x, y) => y.tokens - x.tokens),
-        }
-      })(),
-      repoInstructions:(() => {
-        const firstRepo = this.listRepositories(projectId)[0]
-        const targetDir = firstRepo?.directory || project.rootDirectory
-        return loadRepoAgentInstructions(targetDir).files
-      })(),
-      modelConnections:this.listModelConnections(),
-      roleBindings:this.listRoleModelBindings(),
-      connectionProvenance:(() => {
-        const conns = this.listModelConnections()
-        const binds = this.listRoleModelBindings()
-        const primaryBind = binds.find(b => b.roleId === 'engineering') ?? binds[0]
-        const primaryConn = conns.find(c => c.id === primaryBind?.connectionId) ?? conns[0]
-        if (!primaryConn) {
-          return {
-            configured: false,
-            callKind: 'loopback_or_mock',
-            isMockOrLoopback: true,
-            endpointHost: '(未配置)',
-            connectionName: '未配置模型连接',
-            primaryModel: '',
-            warning: '当前工作室尚未配置任何模型连接',
-          }
-        }
-        const prov = classifyConnectionProvenance({
-          protocol: primaryConn.protocol,
-          baseUrl: primaryConn.baseUrl,
-          model: primaryBind?.model || primaryConn.defaultModel,
-        })
-        return {
-          configured: true,
-          ...prov,
-          connectionId: primaryConn.id,
-          connectionName: primaryConn.name,
-          protocol: primaryConn.protocol,
-          primaryModel: primaryBind?.model || primaryConn.defaultModel,
-        }
-      })(),
-      executors:rows('SELECT * FROM executors WHERE project_id=? ORDER BY id'),
-      roles:rows('SELECT * FROM role_versions WHERE project_id=? ORDER BY id,version DESC'),
-      members:rows(`SELECT m.*,a.employee_id,c.capacity,c.used FROM members m
-        JOIN member_capacity c ON c.project_id=m.project_id AND c.id=m.id
-        LEFT JOIN company_assignments a ON a.project_id=m.project_id AND a.member_id=m.id WHERE m.project_id=? ORDER BY m.rowid`),
-      companyBindings:rows('SELECT * FROM company_bindings WHERE project_id=?'),
-      taskPool:this.roleTaskPoolSummary(projectId),
-      infraBindings:this.listInfraBindings(projectId),
-      suggestedInfraSpecs:this.deriveSuggestedInfraSpecs(projectId),
-      infraSummary:this.getInfraSummary(projectId),
-      grants:rows('SELECT * FROM member_repos WHERE project_id=? ORDER BY member_id,repo_id'),
-      commands:rows('SELECT * FROM repo_commands WHERE project_id=? ORDER BY repo_id,id,version DESC'),
-      interrupts:rows('SELECT * FROM interruptions WHERE project_id=? ORDER BY rowid DESC'),
-      integrations:rows('SELECT * FROM integration_checks WHERE project_id=? ORDER BY rowid DESC'),
-      releases:rows('SELECT * FROM release_bundles WHERE project_id=? ORDER BY rowid DESC'),
-      memory:rows('SELECT * FROM memory_versions WHERE project_id=? ORDER BY id,version DESC'),
-      trials:rows('SELECT * FROM skill_trials WHERE project_id=? ORDER BY rowid DESC'),
-      meetings:rows('SELECT * FROM meetings WHERE project_id=? ORDER BY rowid DESC'),
-      commitments:rows('SELECT * FROM commitments WHERE project_id=? ORDER BY id,version DESC'),
-      scenarios:rows('SELECT * FROM test_scenarios WHERE project_id=? ORDER BY rowid DESC'),
-      analyses:rows('SELECT id,member_id,kind,state,output,detail,created_at,tokens_used,steps_count FROM analysis_runs WHERE project_id=? ORDER BY rowid DESC LIMIT 50'),
-      analysisFollowups:rows(`SELECT f.parent_id,f.child_id FROM analysis_followups f JOIN analysis_runs r ON r.id=f.parent_id
-        WHERE r.project_id=? ORDER BY f.rowid DESC LIMIT 100`),
-      analysisQuestions:rows(`SELECT r.id,r.kind,r.member_id,r.detail FROM analysis_runs r JOIN analysis_attempts a ON a.run_id=r.id
+    const repos = this.listRepositories(projectId)
+
+    // Query 3: Studio config, members, capacity, model connections, infra bindings, task pool, architecture profile
+    const cfgRaw = this.db.prepare(`SELECT json_object(
+      'cursor', COALESCE((SELECT cursor FROM read_cursors WHERE project_id=?), 0),
+      'modelConnections', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'name',name,'protocol',protocol,'base_url',base_url,'credential_env',credential_env,
+        'default_model',default_model,'thinking',thinking,'probe',probe,'updated_at',updated_at,
+        'catalog',catalog,'secret_ciphertext',secret_ciphertext,'secret_preview',secret_preview
+      )) FROM (SELECT * FROM model_connections ORDER BY updated_at DESC, id)), '[]')),
+      'roleBindings', json(COALESCE((SELECT json_group_array(json_object(
+        'role_id',role_id,'connection_id',connection_id,'model',model,'thinking',thinking,'tool_profile',tool_profile
+      )) FROM (SELECT * FROM role_model_bindings ORDER BY role_id)), '[]')),
+      'executors', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'id',id,'kind',kind,'executable',executable,'credential_env',credential_env,'version',version,'probe',probe
+      )) FROM (SELECT * FROM executors WHERE project_id=? ORDER BY id)), '[]')),
+      'roles', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'id',id,'version',version,'title',title,'instructions',instructions,'executor_id',executor_id,'model',model,'skills',skills
+      )) FROM (SELECT * FROM role_versions WHERE project_id=? ORDER BY id, version DESC)), '[]')),
+      'members', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'id',id,'name',name,'role_id',role_id,'role_version',role_version,'concurrency',concurrency,
+        'employee_id',employee_id,'capacity',capacity,'used',used
+      )) FROM (SELECT m.project_id,m.id,m.name,m.role_id,m.role_version,m.concurrency,a.employee_id,c.capacity,c.used
+        FROM members m JOIN member_capacity c ON c.project_id=m.project_id AND c.id=m.id
+        LEFT JOIN company_assignments a ON a.project_id=m.project_id AND a.member_id=m.id WHERE m.project_id=? ORDER BY m.rowid)), '[]')),
+      'companyBindings', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'role_id',role_id,'adapter',adapter,'local_role',local_role,'local_executor',local_executor
+      )) FROM (SELECT * FROM company_bindings WHERE project_id=?)), '[]')),
+      'grants', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'member_id',member_id,'repo_id',repo_id,'access',access
+      )) FROM (SELECT * FROM member_repos WHERE project_id=? ORDER BY member_id, repo_id)), '[]')),
+      'commands', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'repo_id',repo_id,'id',id,'version',version,'executable',executable,'args',args,'directory',directory,'timeout',timeout
+      )) FROM (SELECT * FROM repo_commands WHERE project_id=? ORDER BY repo_id, id, version DESC)), '[]')),
+      'infraBindings', json(COALESCE((SELECT json_group_array(json_object(
+        'env_key',env_key,'category',category,'label',label,'target_engine',target_engine,'required_in_prod',required_in_prod,
+        'provision_mode',provision_mode,'secret_ciphertext',secret_ciphertext,'masked_preview',masked_preview,
+        'probe_status',probe_status,'probe_detail',probe_detail,'probed_at',probed_at
+      )) FROM (SELECT * FROM project_infra_bindings WHERE project_id=? ORDER BY
+        CASE category WHEN 'database' THEN 0 WHEN 'cache' THEN 1 WHEN 'llm' THEN 2 WHEN 'storage' THEN 3 ELSE 4 END, env_key ASC)), '[]')),
+      'taskPool', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'room',room,'employee_id',employee_id,'member_id',member_id,'role_id',role_id,
+        'assignee_name',assignee_name,'priority',priority,'lane',lane,'kind',kind,'title',title,'repo_id',repo_id,'ref_id',ref_id,
+        'state',state,'route_reason',route_reason,'result_summary',result_summary,'created_at',created_at,'updated_at',updated_at
+      )) FROM (SELECT id,project_id,room,employee_id,member_id,role_id,assignee_name,priority,lane,kind,title,repo_id,ref_id,state,route_reason,result_summary,created_at,updated_at
+        FROM role_task_pool WHERE project_id=? ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, priority ASC, rowid DESC LIMIT 40)), '[]')),
+      'taskPoolActive', json(COALESCE((SELECT json_group_array(json_object(
+        'employee_id',employee_id,'member_id',member_id,'state',state
+      )) FROM (SELECT employee_id,member_id,state FROM role_task_pool WHERE project_id=? AND state IN ('running','queued'))), '[]')),
+      'archProfileRow', json((SELECT json_object(
+        'scale_tier',scale_tier,'qps_hint',qps_hint,'deploy_mode',deploy_mode,'specialists',specialists,
+        'arch_choices_json',arch_choices_json,'adr_summary',adr_summary,'updated_at',updated_at
+      ) FROM project_architecture_profiles WHERE project_id=? LIMIT 1)),
+      'refBlueprint', (SELECT blueprint_json FROM project_reference_blueprints WHERE project_id=? LIMIT 1),
+      'confirmedFacts', (SELECT confirmed_facts_json FROM prd_clarifications WHERE project_id=? AND state='confirmed' ORDER BY updated_at DESC LIMIT 1),
+      'repoTrust', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'repo_id',repo_id,'directory',directory,'trust_hash',trust_hash,
+        'hooks_hash',hooks_hash,'mcp_hash',mcp_hash,'approved_by',approved_by,'status',status,'created_at',created_at,'updated_at',updated_at
+      )) FROM (SELECT * FROM repo_trust WHERE project_id=? ORDER BY updated_at DESC)), '[]'))
+    ) AS pkt`).get(
+      projectId, projectId, projectId, projectId, projectId, projectId, projectId,
+      projectId, projectId, projectId, projectId, projectId, projectId, projectId,
+    ) as { pkt: string }
+
+    // Query 4: Issues, tasks, proposals, features, artifacts, stage reviews, pipelines, capabilities, sources
+    const coreRaw = this.db.prepare(`SELECT json_object(
+      'issues', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'current_revision',current_revision,'project_id',project_id,'title',title,'kind',kind,'priority',priority,'origin_message_id',origin_message_id
+      )) FROM (SELECT * FROM issues WHERE project_id=? ORDER BY priority, rowid DESC)), '[]')),
+      'tasks', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'issue_id',issue_id,'repo_id',repo_id,'revision',revision,'generation',generation,'current_run_id',current_run_id,
+        'title',title,'member_id',member_id,'milestone_id',milestone_id,'milestone_goal',milestone_goal,'stage_kind',stage_kind,'member_name',member_name
+      )) FROM (SELECT t.*, m.name AS member_name FROM tasks t JOIN issues i ON i.id=t.issue_id
+        LEFT JOIN members m ON m.project_id=i.project_id AND m.id=t.member_id WHERE i.project_id=? AND t.title IS NOT NULL ORDER BY t.rowid)), '[]')),
+      'proposals', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'issue_id',issue_id,'ordinal',ordinal,'expected_revision',expected_revision,'digest',digest,'content',content,'status',status,'reason',reason
+      )) FROM (SELECT * FROM proposals WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'features', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'issue_id',issue_id,'id',id,'title',title,'acceptance',acceptance,'status',status,'evidence',evidence,'updated_at',updated_at
+      )) FROM (SELECT * FROM project_features WHERE project_id=? ORDER BY id)), '[]')),
+      'artifacts', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'issue_id',issue_id,'stage_id',stage_id,'title',title,'path',path,'kind',kind,'content',content,'check_status',check_status,'check_detail',check_detail,'updated_at',updated_at
+      )) FROM (SELECT * FROM project_artifacts WHERE project_id=? ORDER BY stage_id)), '[]')),
+      'stageReviews', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'issue_id',issue_id,'stage_id',stage_id,'target_kind',target_kind,'target_id',target_id,
+        'reviewer_role',reviewer_role,'reviewer_name',reviewer_name,'verdict',verdict,'summary',summary,'findings',findings,'created_at',created_at
+      )) FROM (SELECT * FROM stage_reviews WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'pipelines', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'issue_id',issue_id,'mode',mode,'stage',stage,'max_auto_repairs',max_auto_repairs,'preview_command',preview_command,
+        'gate_mode',gate_mode,'pending_gate_run_id',pending_gate_run_id,'pending_gate_stage',pending_gate_stage,'updated_at',updated_at,
+        'constitution',constitution,'pause_every_stage',pause_every_stage,'permission_mode',permission_mode
+      )) FROM (SELECT * FROM project_pipelines WHERE project_id=? ORDER BY updated_at DESC)), '[]')),
+      'capabilities', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'code',code,'portal',portal,'dimension',dimension,'title',title,'description',description,
+        'risk_level',risk_level,'ui_mode',ui_mode,'tier',tier,'source',source,'created_at',created_at,'updated_at',updated_at
+      )) FROM (SELECT * FROM project_capabilities WHERE project_id=? ORDER BY
+        CASE portal WHEN 'frontend' THEN 0 WHEN 'workbench' THEN 1 WHEN 'admin' THEN 2 ELSE 3 END,
+        CASE dimension WHEN 'core' THEN 0 WHEN 'input' THEN 1 WHEN 'action_modal' THEN 2 WHEN 'feedback_lifecycle' THEN 3 ELSE 4 END,
+        code ASC)), '[]')),
+      'sources', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'label',label,'origin',origin,'digest',digest,'status',status,'excerpt',excerpt,'body_len',body_len
+      )) FROM (SELECT id,label,origin,digest,status,substr(body,1,320) AS excerpt,length(body) AS body_len FROM sources WHERE project_id=? ORDER BY rowid DESC LIMIT 50)), '[]'))
+    ) AS pkt`).get(projectId, projectId, projectId, projectId, projectId, projectId, projectId, projectId, projectId) as { pkt: string }
+
+    // Query 5: Work runs, analyses, followups, questions, attempts, notices, tool approvals, checkpoints
+    const runsRaw = this.db.prepare(`SELECT json_object(
+      'workRuns', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'task_id',task_id,'member_id',member_id,'status',status,'workspace',workspace,'commit_sha',commit_sha,
+        'detail',detail,'created_at',created_at,'resume_commit',resume_commit,'attempt',attempt,'parent_run_id',parent_run_id,
+        'auto_accept',auto_accept,'tokens_used',tokens_used,'steps_count',steps_count,'todos',todos,'quality_report',quality_report,
+        'snapshot',snapshot,'runtime_mode',runtime_mode
+      )) FROM (SELECT id,task_id,member_id,status,workspace,commit_sha,detail,created_at,resume_commit,attempt,parent_run_id,auto_accept,tokens_used,steps_count,todos,quality_report,snapshot,runtime_mode
+        FROM work_runs WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'analyses', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'member_id',member_id,'kind',kind,'state',state,'output',output,'detail',detail,'created_at',created_at,'tokens_used',tokens_used,'steps_count',steps_count
+      )) FROM (SELECT id,member_id,kind,state,output,detail,created_at,tokens_used,steps_count FROM analysis_runs WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'analysisFollowups', json(COALESCE((SELECT json_group_array(json_object(
+        'parent_id',parent_id,'child_id',child_id
+      )) FROM (SELECT f.parent_id,f.child_id FROM analysis_followups f JOIN analysis_runs r ON r.id=f.parent_id WHERE r.project_id=? ORDER BY f.rowid DESC LIMIT 100)), '[]')),
+      'analysisQuestions', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'kind',kind,'member_id',member_id,'detail',detail
+      )) FROM (SELECT r.id,r.kind,r.member_id,r.detail FROM analysis_runs r JOIN analysis_attempts a ON a.run_id=r.id
         LEFT JOIN analysis_followups f ON f.parent_id=r.id WHERE r.project_id=? AND a.outcome IN ('clarify','exhausted')
         AND f.parent_id IS NULL
         AND NOT EXISTS (
           SELECT 1 FROM analysis_runs newer
           WHERE newer.project_id=r.project_id AND newer.kind=r.kind AND newer.rowid>r.rowid AND newer.state='done'
         )
-        ORDER BY r.rowid DESC`),
-      analysisAttempts:rows(`SELECT a.run_id,a.attempt,a.prompt_digest,a.outcome,a.detail FROM analysis_attempts a
-        WHERE a.run_id IN (SELECT id FROM analysis_runs WHERE project_id=? ORDER BY rowid DESC LIMIT 50) ORDER BY a.run_id,a.attempt`),
-      operations:rows('SELECT * FROM operations_plans WHERE project_id=? ORDER BY id'),
-      feedback:rows('SELECT * FROM feedback WHERE project_id=? ORDER BY rowid DESC LIMIT 100'),
-      permissionMode: this.getPermissionMode(projectId),
-      toolApprovals: this.listToolApprovals(projectId),
-      recentCheckpoints: rows('SELECT id,run_id,step,tool_name,touched_path,summary,tree_commit,created_at FROM run_checkpoints WHERE project_id=? ORDER BY rowid DESC LIMIT 30'),
-      hooksCount: (() => {
-        const firstRepo = this.listRepositories(projectId)[0]
-        const targetDir = firstRepo?.directory || project.rootDirectory
-        return loadWorkspaceHooks(targetDir).length
-      })(),
-      workspaceMcpServers: (() => {
-        const firstRepo = this.listRepositories(projectId)[0]
-        const targetDir = firstRepo?.directory || project.rootDirectory
-        return loadWorkspaceMCPConfigs(targetDir).map(c => ({ id: c.id, name: c.name, transport: c.transport || 'stdio', source: c.source || '.mcp.json' }))
-      })(),
-      notices,cursor,
+        ORDER BY r.rowid DESC)), '[]')),
+      'analysisAttempts', json(COALESCE((SELECT json_group_array(json_object(
+        'run_id',run_id,'attempt',attempt,'prompt_digest',prompt_digest,'outcome',outcome,'detail',detail
+      )) FROM (SELECT a.run_id,a.attempt,a.prompt_digest,a.outcome,a.detail FROM analysis_attempts a
+        WHERE a.run_id IN (SELECT id FROM analysis_runs WHERE project_id=? ORDER BY rowid DESC LIMIT 50) ORDER BY a.run_id,a.attempt)), '[]')),
+      'notices', json(COALESCE((SELECT json_group_array(json_object(
+        'seq',seq,'kind',kind,'body',body,'run_id',run_id
+      )) FROM (SELECT rr.seq,rr.kind,rr.body,rr.run_id FROM run_records rr JOIN work_runs r ON r.id=rr.run_id
+        WHERE r.project_id=? AND rr.seq>COALESCE((SELECT cursor FROM read_cursors WHERE project_id=?), 0) AND rr.kind NOT IN ('output','error')
+        ORDER BY rr.seq DESC LIMIT 30)), '[]')),
+      'toolApprovals', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'run_id',run_id,'step',step,'tool_name',tool_name,'args_json',args_json,
+        'risk_level',risk_level,'preview_diff',preview_diff,'status',status,'decision_reason',decision_reason,'created_at',created_at,'decided_at',decided_at
+      )) FROM (SELECT id,project_id,run_id,step,tool_name,args_json,risk_level,preview_diff,status,decision_reason,created_at,decided_at
+        FROM tool_approvals WHERE project_id=? ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, rowid DESC LIMIT 40)), '[]')),
+      'recentCheckpoints', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'run_id',run_id,'step',step,'tool_name',tool_name,'touched_path',touched_path,'summary',summary,'tree_commit',tree_commit,'created_at',created_at
+      )) FROM (SELECT id,run_id,step,tool_name,touched_path,summary,tree_commit,created_at
+        FROM run_checkpoints WHERE project_id=? ORDER BY rowid DESC LIMIT 30)), '[]'))
+    ) AS pkt`).get(projectId, projectId, projectId, projectId, projectId, projectId, projectId, projectId, projectId) as { pkt: string }
+
+    // Query 6: Messages, workflow sessions, prototypes, waves, legacy operational tables
+    const sessRaw = this.db.prepare(`SELECT json_object(
+      'messages', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'body',body,'member_id',member_id,'created_at',created_at,
+        'reply_name',reply_name,'reply_model',reply_model,'reply_state',reply_state,'reply_body',reply_body,
+        'reply_actions',reply_actions,'replied_at',replied_at,'reply_employee_id',reply_employee_id,
+        'reply_member_id',reply_member_id,'reply_snapshot',reply_snapshot
+      )) FROM (SELECT m.*,q.name reply_name,q.model reply_model,q.state reply_state,q.answer reply_body,q.actions reply_actions,q.updated_at replied_at,
+        q.employee_id AS reply_employee_id,q.member_id AS reply_member_id,q.snapshot AS reply_snapshot
+        FROM messages m LEFT JOIN chat_replies q ON q.message_id=m.id WHERE m.project_id=? ORDER BY m.rowid DESC LIMIT 100)), '[]')),
+      'redTeamSessions', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'target_kind',target_kind,'scale_tier',scale_tier,'specialists_json',specialists_json,
+        'focus',focus,'state',state,'findings_json',findings_json,'attack_summary',attack_summary,'adr_response',adr_response,
+        'created_at',created_at,'updated_at',updated_at
+      )) FROM (SELECT * FROM red_team_sessions WHERE project_id=? ORDER BY created_at DESC LIMIT 10)), '[]')),
+      'clarificationSessions', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'issue_id',issue_id,'state',state,'analysis_summary',analysis_summary,
+        'questions_json',questions_json,'answers_json',answers_json,'custom_notes',custom_notes,'confirmed_facts_json',confirmed_facts_json,
+        'created_at',created_at,'updated_at',updated_at
+      )) FROM (SELECT * FROM prd_clarifications WHERE project_id=? ORDER BY created_at DESC LIMIT 8)), '[]')),
+      'researchSessions', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'issue_id',issue_id,'focus',focus,'state',state,'summary',summary,'report_markdown',report_markdown,
+        'competitors_json',competitors_json,'gaps_json',gaps_json,'source_id',source_id,'created_at',created_at,'updated_at',updated_at
+      )) FROM (SELECT * FROM product_research_sessions WHERE project_id=? ORDER BY created_at DESC LIMIT 6)), '[]')),
+      'capabilityDiscoveryRuns', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'issue_id',issue_id,'focus',focus,'state',state,'added_count',added_count,'summary',summary,
+        'created_at',created_at,'updated_at',updated_at
+      )) FROM (SELECT * FROM capability_discovery_runs WHERE project_id=? ORDER BY created_at DESC LIMIT 8)), '[]')),
+      'archClarifications', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'issue_id',issue_id,'focus',focus,'state',state,'questions_json',questions_json,
+        'master_flow_json',master_flow_json,'answers_json',answers_json,'confirmed_facts_json',confirmed_facts_json,
+        'custom_notes',custom_notes,'created_at',created_at,'updated_at',updated_at
+      )) FROM (SELECT * FROM arch_clarifications WHERE project_id=? ORDER BY created_at DESC, rowid DESC LIMIT 6)), '[]')),
+      'designProto', json((SELECT json_object('title',title,'html',html) FROM ui_prototypes WHERE project_id=? AND theme_id != 'arch-panorama' ORDER BY rowid DESC LIMIT 1)),
+      'panoPrototypes', json(COALESCE((SELECT json_group_array(json_object('id',id,'html',html))
+        FROM (SELECT id,html FROM ui_prototypes WHERE project_id=? AND theme_id='arch-panorama' ORDER BY rowid DESC LIMIT 10)), '[]')),
+      'projectWaves', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'issue_id',issue_id,'wave_number',wave_number,'title',title,'theme',theme,'status',status,
+        'capability_codes_json',capability_codes_json,'feature_specs_json',feature_specs_json,'baseline_commit',baseline_commit,
+        'released_commit',released_commit,'locked_test_files_json',locked_test_files_json,'updated_at',updated_at
+      )) FROM (SELECT * FROM project_waves WHERE project_id=? ORDER BY wave_number ASC)), '[]')),
+      'interrupts', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'run_id',run_id,'issue_id',issue_id,'reason',reason,'status',status
+      )) FROM (SELECT * FROM interruptions WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'integrations', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'manifest',manifest,'command',command,'state',state,'output',output
+      )) FROM (SELECT * FROM integration_checks WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'releases', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'digest',digest,'manifest',manifest,'destination',destination,'state',state,'receipt',receipt
+      )) FROM (SELECT * FROM release_bundles WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'memory', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'id',id,'version',version,'kind',kind,'title',title,'body',body,'source_id',source_id,'author_id',author_id,'status',status
+      )) FROM (SELECT * FROM memory_versions WHERE project_id=? ORDER BY id, version DESC)), '[]')),
+      'trials', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'skill_id',skill_id,'version',version,'run_id',run_id,'sample',sample
+      )) FROM (SELECT * FROM skill_trials WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'meetings', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'kind',kind,'trigger_id',trigger_id,'title',title,'notes',notes,'state',state
+      )) FROM (SELECT * FROM meetings WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'commitments', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'id',id,'version',version,'meeting_id',meeting_id,'body',body
+      )) FROM (SELECT * FROM commitments WHERE project_id=? ORDER BY id, version DESC)), '[]')),
+      'scenarios', json(COALESCE((SELECT json_group_array(json_object(
+        'id',id,'project_id',project_id,'commitment_id',commitment_id,'commitment_version',commitment_version,'body',body
+      )) FROM (SELECT * FROM test_scenarios WHERE project_id=? ORDER BY rowid DESC)), '[]')),
+      'operations', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'id',id,'title',title,'interval_hours',interval_hours,'next_due',next_due,'enabled',enabled
+      )) FROM (SELECT * FROM operations_plans WHERE project_id=? ORDER BY id)), '[]')),
+      'feedback', json(COALESCE((SELECT json_group_array(json_object(
+        'project_id',project_id,'source',source,'external_id',external_id,'issue_id',issue_id,'version',version
+      )) FROM (SELECT * FROM feedback WHERE project_id=? ORDER BY rowid DESC LIMIT 100)), '[]'))
+    ) AS pkt`).get(
+      projectId, projectId, projectId, projectId, projectId, projectId, projectId, projectId, projectId, projectId,
+      projectId, projectId, projectId, projectId, projectId, projectId, projectId, projectId, projectId,
+    ) as { pkt: string }
+
+    const cfg = JSON.parse(cfgRaw.pkt) as {
+      cursor: number
+      modelConnections: Record<string, unknown>[]
+      roleBindings: Record<string, unknown>[]
+      executors: Record<string, unknown>[]
+      roles: Record<string, unknown>[]
+      members: Record<string, unknown>[]
+      companyBindings: Record<string, unknown>[]
+      grants: Record<string, unknown>[]
+      commands: Record<string, unknown>[]
+      infraBindings: Record<string, unknown>[]
+      taskPool: Record<string, unknown>[]
+      taskPoolActive: Record<string, unknown>[]
+      archProfileRow: Record<string, unknown> | null
+      refBlueprint: string | null
+      confirmedFacts: string | null
+      repoTrust: Record<string, unknown>[]
+    }
+    const core = JSON.parse(coreRaw.pkt) as {
+      issues: Record<string, unknown>[]
+      tasks: Record<string, unknown>[]
+      proposals: Record<string, unknown>[]
+      features: Record<string, unknown>[]
+      artifacts: Record<string, unknown>[]
+      stageReviews: Record<string, unknown>[]
+      pipelines: Record<string, unknown>[]
+      capabilities: Record<string, unknown>[]
+      sources: Record<string, unknown>[]
+    }
+    const runsPkt = JSON.parse(runsRaw.pkt) as {
+      workRuns: Record<string, unknown>[]
+      analyses: Record<string, unknown>[]
+      analysisFollowups: Record<string, unknown>[]
+      analysisQuestions: Record<string, unknown>[]
+      analysisAttempts: Record<string, unknown>[]
+      notices: Record<string, unknown>[]
+      toolApprovals: Record<string, unknown>[]
+      recentCheckpoints: Record<string, unknown>[]
+    }
+    const sess = JSON.parse(sessRaw.pkt) as {
+      messages: Record<string, unknown>[]
+      redTeamSessions: Record<string, unknown>[]
+      clarificationSessions: Record<string, unknown>[]
+      researchSessions: Record<string, unknown>[]
+      capabilityDiscoveryRuns: Record<string, unknown>[]
+      archClarifications: Record<string, unknown>[]
+      designProto: { title?: string; html?: string } | null
+      panoPrototypes: { id: string; html: string }[]
+      projectWaves: Record<string, unknown>[]
+      interrupts: Record<string, unknown>[]
+      integrations: Record<string, unknown>[]
+      releases: Record<string, unknown>[]
+      memory: Record<string, unknown>[]
+      trials: Record<string, unknown>[]
+      meetings: Record<string, unknown>[]
+      commitments: Record<string, unknown>[]
+      scenarios: Record<string, unknown>[]
+      operations: Record<string, unknown>[]
+      feedback: Record<string, unknown>[]
+    }
+
+    const cursor = Number(cfg.cursor ?? 0)
+    const modelConnections = cfg.modelConnections.map(row => this.mapModelConnectionRow(row))
+    const roleBindings = cfg.roleBindings.map(row => ({
+      roleId: String(row.role_id),
+      connectionId: String(row.connection_id),
+      model: String(row.model),
+      thinking: Boolean(row.thinking),
+      toolProfile: String(row.tool_profile) as ToolProfile,
+    }))
+    const capabilities: CapabilityItem[] = core.capabilities.map(r => ({
+      id: String(r.id),
+      project_id: String(r.project_id),
+      code: String(r.code),
+      portal: String(r.portal) as CapabilityPortal,
+      dimension: String(r.dimension) as CapabilityDimension,
+      title: String(r.title),
+      description: String(r.description ?? ''),
+      risk_level: String(r.risk_level ?? 'L0') as CapabilityRisk,
+      ui_mode: String(r.ui_mode ?? 'inline') as CapabilityUiMode,
+      tier: String(r.tier ?? 'v1_must') as CapabilityTier,
+      source: String(r.source ?? ''),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    }))
+    const v1Caps = capabilities.filter(c => c.tier === 'v1_must')
+
+    const orderedMessages = sess.messages.reverse().map(({ reply_snapshot, ...rest }): Record<string, unknown> => ({
+      ...rest,
+      reply_meta: extractReplyMeta(reply_snapshot),
+    }))
+    const latestIssue = core.issues[0] ?? null
+    const latestIssueId = latestIssue?.id ? String(latestIssue.id) : null
+    const firstMsgBody = orderedMessages[0]?.body ? String(orderedMessages[0].body) : undefined
+
+    const architectureProfile: ProjectArchitectureProfile = cfg.archProfileRow
+      ? (() => {
+          const row = cfg.archProfileRow
+          let specialists: SpecialistDef[] = []
+          try {
+            const parsed = JSON.parse(String(row.specialists || '[]'))
+            if (Array.isArray(parsed)) specialists = parsed as SpecialistDef[]
+          } catch { /* ignore */ }
+          let archChoices: Record<string, string> = {}
+          try {
+            const parsedChoices = JSON.parse(String(row.arch_choices_json || '{}'))
+            if (parsedChoices && typeof parsedChoices === 'object' && !Array.isArray(parsedChoices)) archChoices = parsedChoices as Record<string, string>
+          } catch { /* ignore */ }
+          return {
+            projectId,
+            scaleTier: (row.scale_tier === 'mvp' || row.scale_tier === 'enterprise' ? row.scale_tier : 'growth') as ScaleTier,
+            qpsHint: String(row.qps_hint ?? ''),
+            deployMode: (row.deploy_mode === 'self_hosted' || row.deploy_mode === 'hybrid' ? row.deploy_mode : 'saas') as DeployMode,
+            specialists,
+            archChoices,
+            adrSummary: String(row.adr_summary ?? ''),
+            updatedAt: row.updated_at ? String(row.updated_at) : null,
+            autoComposed: false,
+          }
+        })()
+      : (() => {
+          const capText = v1Caps.map(c => `${c.portal} ${c.dimension} ${c.risk_level} ${c.title} ${c.description}`).join(' ')
+          const hintText = [project.name, latestIssue?.title, firstMsgBody, capText].filter(Boolean).join(' ')
+          const scaleTier: ScaleTier = /百万|企业|私有化|高并发|多活|商业级/.test(hintText) ? 'enterprise'
+            : /mvp|demo|轻量|验证|最小/.test(hintText) ? 'mvp' : 'growth'
+          return {
+            projectId,
+            scaleTier,
+            qpsHint: SCALE_TIER_META[scaleTier].qpsDefault,
+            deployMode: (/私有化/.test(hintText) ? 'hybrid' : 'saas') as DeployMode,
+            specialists: composeSpecialistsForGoal(hintText, scaleTier, v1Caps.length >= 10 ? 6 : 5),
+            archChoices: {},
+            adrSummary: '',
+            updatedAt: null,
+            autoComposed: true,
+          }
+        })()
+
+    const productSpecialists = composeProductSpecialistsForGoal(
+      [project.name, latestIssue?.title, firstMsgBody].filter(Boolean).join('\n'),
+    )
+
+    const redTeamSessions = sess.redTeamSessions.map(r => ({
+      id: String(r.id),
+      project_id: String(r.project_id),
+      target_kind: String(r.target_kind),
+      scale_tier: String(r.scale_tier),
+      specialists: (() => { try { return JSON.parse(String(r.specialists_json || '[]')) } catch { return [] } })() as SpecialistDef[],
+      focus: String(r.focus ?? ''),
+      state: String(r.state),
+      findings: (() => { try { return JSON.parse(String(r.findings_json || '[]')) } catch { return [] } })(),
+      attack_summary: String(r.attack_summary ?? ''),
+      adr_response: String(r.adr_response ?? ''),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    }))
+    const clarificationSessions = sess.clarificationSessions.map(r => ({
+      id: String(r.id),
+      project_id: String(r.project_id),
+      issue_id: String(r.issue_id),
+      state: String(r.state) as 'queued' | 'running' | 'awaiting_user' | 'confirmed' | 'failed',
+      analysis_summary: String(r.analysis_summary ?? ''),
+      questions: (() => { try { return JSON.parse(String(r.questions_json || '[]')) } catch { return [] } })(),
+      answers: (() => { try { return JSON.parse(String(r.answers_json || '{}')) } catch { return {} } })(),
+      custom_notes: String(r.custom_notes ?? ''),
+      confirmed_facts: ((): string[] => { try { return JSON.parse(String(r.confirmed_facts_json || '[]')) } catch { return [] } })(),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    }))
+    const researchSessions = sess.researchSessions.map(r => ({
+      id: String(r.id),
+      project_id: String(r.project_id),
+      issue_id: String(r.issue_id),
+      focus: String(r.focus ?? ''),
+      state: String(r.state) as 'queued' | 'running' | 'done' | 'failed',
+      summary: String(r.summary ?? ''),
+      report_markdown: String(r.report_markdown ?? ''),
+      competitors: (() => { try { return JSON.parse(String(r.competitors_json || '[]')) } catch { return [] } })(),
+      gaps: (() => { try { return JSON.parse(String(r.gaps_json || '[]')) } catch { return [] } })(),
+      source_id: String(r.source_id ?? ''),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    }))
+    const capabilityDiscoveryRuns = sess.capabilityDiscoveryRuns.map(r => ({
+      id: String(r.id),
+      project_id: String(r.project_id),
+      issue_id: String(r.issue_id),
+      focus: String(r.focus ?? ''),
+      state: String(r.state) as 'queued' | 'running' | 'done' | 'failed',
+      added_count: Number(r.added_count ?? 0),
+      summary: String(r.summary ?? ''),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    }))
+    const archClarifications = sess.archClarifications.map(r => ({
+      id: String(r.id),
+      project_id: String(r.project_id),
+      issue_id: String(r.issue_id),
+      focus: String(r.focus ?? ''),
+      state: String(r.state) as 'queued' | 'running' | 'awaiting_user' | 'confirmed' | 'failed',
+      questions: (() => { try { return JSON.parse(String(r.questions_json || '[]')) } catch { return [] } })(),
+      master_flow: (() => { try { return JSON.parse(String(r.master_flow_json || '{}')) } catch { return {} } })(),
+      answers: (() => { try { return JSON.parse(String(r.answers_json || '{}')) } catch { return {} } })(),
+      confirmed_facts: ((): string[] => { try { return JSON.parse(String(r.confirmed_facts_json || '[]')) } catch { return [] } })(),
+      custom_notes: String(r.custom_notes ?? ''),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    }))
+
+    const artifacts = core.artifacts.map(a => ({
+      ...a,
+      stage_id: String(a.stage_id ?? ''),
+      content: String(a.content ?? ''),
+      check_status: String(a.check_status ?? ''),
+    }))
+    const latestArtByStage = (stageId: string, issueScoped?: string | null) => {
+      const candidates = artifacts.filter(a => a.stage_id === stageId && (!issueScoped || String((a as Record<string, unknown>).issue_id ?? '') === issueScoped))
+      if (!candidates.length && issueScoped) {
+        return artifacts.filter(a => a.stage_id === stageId).sort((x, y) => String((y as Record<string, unknown>).updated_at ?? '').localeCompare(String((x as Record<string, unknown>).updated_at ?? '')))[0]
+      }
+      return candidates.sort((x, y) => String((y as Record<string, unknown>).updated_at ?? '').localeCompare(String((x as Record<string, unknown>).updated_at ?? '')))[0]
+    }
+    const latestProposal = core.proposals.reduce<Record<string, unknown> | null>((best, p) => {
+      if (!best || Number(p.ordinal ?? 0) > Number(best.ordinal ?? 0)) return p
+      return best
+    }, null)
+
+    const capabilityCoverage = (() => {
+      if (!capabilities.length) return null
+      const prdContent = artifacts
+        .filter(a => a.stage_id === '01-prd' || a.stage_id === '01-interaction-spec')
+        .map(a => a.content)
+      const combined = [...prdContent, String(latestProposal?.content ?? '')].join('\n')
+      return computePrdCapabilityCoverage(capabilities, combined.trim() ? combined : '')
+    })()
+
+    const prdMeta = (() => {
+      if (!latestProposal?.content) return { prdQuality: null, prdTraceability: null }
+      try {
+        const specObj = parse<Spec>(String(latestProposal.content))
+        let confirmedCount = 0
+        if (cfg.confirmedFacts) {
+          try { confirmedCount = (JSON.parse(cfg.confirmedFacts) as unknown[]).length } catch { /* ignore */ }
+        }
+        const adrArt = latestArtByStage('02-adr')
+        const archArt = latestArtByStage('02-architecture')
+        const architectureQuality = (!adrArt?.content && !archArt?.content)
+          ? undefined
+          : (() => {
+              let panoHtml = ''
+              const pm = String(archArt?.content ?? '').match(/prototype-id:\s*([a-z0-9-]+)/i)
+              if (pm?.[1]) panoHtml = String(sess.panoPrototypes.find(p => p.id === pm[1])?.html ?? '')
+              const bcs = (specObj.domainModel?.boundedContexts ?? []).map(b => String(b.id ?? '')).filter(Boolean)
+              return computeArchitectureQualityScore({
+                adrContent: String(adrArt?.content ?? ''),
+                hasPanorama: Boolean(archArt?.content && panoHtml),
+                panoramaHtml: panoHtml,
+                projectName: String(project.name ?? ''),
+                v1Capabilities: v1Caps,
+                boundedContextIds: bcs,
+              })
+            })()
+        return {
+          prdQuality: computePrdQualityScore(specObj, { confirmedFactsCount: confirmedCount }),
+          prdTraceability: buildPrdTraceabilityMatrix(specObj),
+          ...(architectureQuality !== undefined ? { architectureQuality } : {}),
+        }
+      } catch {
+        return { prdQuality: null, prdTraceability: null }
+      }
+    })()
+
+    const pipelines = core.pipelines.map(p => ({
+      ...p,
+      gate_mode: Number(p.pause_every_stage ?? 0) === 1 ? 'step_by_step' : p.gate_mode,
+    }))
+    const latestPipe = core.pipelines[0] ?? null
+    const pipeForLatestIssue = latestIssueId
+      ? (core.pipelines.find(p => String(p.issue_id) === latestIssueId) ?? null)
+      : null
+    const isZeroDepConst = String(pipeForLatestIssue?.constitution || 'zero-dep-node22') === 'zero-dep-node22'
+    const firstRepo = repos[0]
+    const issueFeats = latestIssueId
+      ? core.features.filter(f => String(f.issue_id) === latestIssueId).map(r => ({
+          projectId: String(r.project_id),
+          issueId: String(r.issue_id),
+          id: String(r.id),
+          title: String(r.title),
+          acceptance: String(r.acceptance),
+          status: String(r.status) as 'failing' | 'passing' | 'mocked_pass' | 'partial' | 'missing',
+          evidence: String(r.evidence || ''),
+          updatedAt: String(r.updated_at),
+        }))
+      : []
+
+    const designInputs = {
+      prdMarkdown: latestArtByStage('01-prd', latestIssueId)?.content.trim() || null,
+      interactionSpec: latestArtByStage('01-interaction-spec', latestIssueId)?.content.trim() || null,
+      adrMarkdown: latestArtByStage('02-adr', latestIssueId)?.content.trim() || null,
+      tasksMarkdown: latestArtByStage('03-tasks', latestIssueId)?.content.trim() || null,
+      prototypeHtml: String(sess.designProto?.html ?? '').trim() || null,
+      prototypeTitle: sess.designProto?.title ? String(sess.designProto.title) : null,
+    }
+
+    const refBlueprint: ReferenceRepoBlueprint | null = cfg.refBlueprint
+      ? (() => { try { return JSON.parse(cfg.refBlueprint) as ReferenceRepoBlueprint } catch { return null } })()
+      : null
+
+    const readyFlows = archClarifications.filter(c =>
+      (c.state === 'awaiting_user' || c.state === 'confirmed') &&
+      c.master_flow && Array.isArray((c.master_flow as Record<string, unknown>).nodes) &&
+      ((c.master_flow as Record<string, unknown>).nodes as unknown[]).length >= 3,
+    )
+    const latestFlow = readyFlows[0]?.master_flow ?? null
+    const prevFlow = readyFlows[1]?.master_flow ?? null
+    const planCacheKey = JSON.stringify([
+      readyFlows[0]?.id ?? '',
+      readyFlows[0]?.updated_at ?? '',
+      readyFlows[1]?.id ?? '',
+      v1Caps.map(c => `${c.code}:${c.tier}`).join(','),
+      issueFeats.map(f => `${f.id}:${f.title.length}`).join(','),
+      firstRepo?.repoId ?? 'app',
+      isZeroDepConst,
+      refBlueprint?.repoName ?? '',
+      refBlueprint?.analyzedAt ?? '',
+      designInputs.prototypeHtml?.length ?? 0,
+      designInputs.interactionSpec?.length ?? 0,
+      designInputs.prdMarkdown?.length ?? 0,
+    ])
+    let cachedPlan = this.#boardPlanCache.get(projectId)
+    if (!cachedPlan || cachedPlan.key !== planCacheKey) {
+      cachedPlan = {
+        key: planCacheKey,
+        archFlowCoverage: latestFlow ? computeArchFlowCoverage(latestFlow, v1Caps) : null,
+        archFlowDiff: (latestFlow && prevFlow) ? computeArchFlowDiff(prevFlow, latestFlow) : null,
+        archSlicePlan: latestFlow ? planSlicesFromArchitectureFlow(latestFlow, v1Caps, issueFeats, {
+          repoId: firstRepo?.repoId || 'app',
+          isZeroDep: isZeroDepConst,
+        }) : null,
+        verticalStoryPlan: latestFlow ? planVerticalStorySlices(latestFlow, v1Caps, issueFeats, {
+          repoId: firstRepo?.repoId || 'app',
+          isZeroDep: isZeroDepConst,
+          prototypeHtml: designInputs.prototypeHtml,
+          prototypeTitle: designInputs.prototypeTitle,
+          interactionSpec: designInputs.interactionSpec,
+          prdMarkdown: designInputs.prdMarkdown,
+          minSubSlicesPerHeavyPortal: refBlueprint?.recommendedPlanningBudget.recommendedSubSlicesPerHeavyPortal,
+          referenceBlueprintSummary: refBlueprint?.promptSummary ?? null,
+        }) : null,
+      }
+      this.#boardPlanCache.set(projectId, cachedPlan)
+    }
+
+    const waveRoadmap = (() => {
+      if (!latestIssueId) return { issueId: null, currentWave: 1, nextLaunchableWave: null, waves: [] }
+      const pipeStage = pipeForLatestIssue?.stage ? String(pipeForLatestIssue.stage) : ''
+      const issueWaves = sess.projectWaves.filter(w => String(w.issue_id) === latestIssueId)
+      if (!issueWaves.length) {
+        const latestIssueProp = core.proposals.find(p => String(p.issue_id) === latestIssueId) ?? latestProposal
+        let latestSpec: Spec | null = null
+        if (latestIssueProp?.content) {
+          try { latestSpec = parse<Spec>(String(latestIssueProp.content)) } catch { latestSpec = null }
+        }
+        const defs = deriveProjectWaveDefinitions({
+          projName: String(project.name || projectId),
+          capabilities,
+          existingFeatures: issueFeats,
+          latestSpec,
+          refBp: refBlueprint,
+        })
+        const w1Status: 'planned' | 'building' | 'released' =
+          pipeStage === 'released'
+            ? 'released'
+            : (pipeStage && ['building', 'awaiting_design_gate', 'awaiting_milestone_gate', 'awaiting_release'].includes(pipeStage) ? 'building' : 'planned')
+        const waves = defs.map(d => ({
+          waveNumber: d.waveNumber,
+          title: d.title,
+          theme: d.theme,
+          status: d.waveNumber === 1 ? w1Status : ('planned' as const),
+          capabilityCodes: d.capabilityCodes,
+          features: d.features,
+          baselineCommit: d.waveNumber === 1 ? (firstRepo?.baselineCommit ?? '') : '',
+          releasedCommit: d.waveNumber === 1 && w1Status === 'released' ? (firstRepo?.baselineCommit ?? '') : '',
+          lockedTestFiles: d.waveNumber > 1 && w1Status === 'released' && firstRepo
+            ? this.#collectRepoTestFilesAtCommit(firstRepo.directory, firstRepo.baselineCommit)
+            : [],
+        }))
+        return { issueId: latestIssueId, currentWave: 1, nextLaunchableWave: w1Status === 'released' ? 2 : null, waves }
+      }
+      const higherActive = issueWaves.some(r => Number(r.wave_number) > 1 && String(r.status) !== 'planned')
+      const waves = issueWaves.map(r => {
+        const waveNum = Number(r.wave_number)
+        const rawStatus = String(r.status) as 'planned' | 'building' | 'released'
+        const effectiveStatus: 'planned' | 'building' | 'released' =
+          (waveNum === 1 && pipeStage === 'released' && rawStatus !== 'released' && !higherActive)
+            ? 'released'
+            : rawStatus
+        const relCommit = String(r.released_commit ?? '') || (effectiveStatus === 'released' && waveNum === 1 ? (firstRepo?.baselineCommit ?? '') : '')
+        return {
+          waveNumber: waveNum,
+          title: String(r.title),
+          theme: String(r.theme ?? ''),
+          status: effectiveStatus,
+          capabilityCodes: (() => { try { return JSON.parse(String(r.capability_codes_json || '[]')) as string[] } catch { return [] } })(),
+          features: (() => { try { return JSON.parse(String(r.feature_specs_json || '[]')) as FeatureSpec[] } catch { return [] } })(),
+          baselineCommit: String(r.baseline_commit ?? ''),
+          releasedCommit: relCommit,
+          lockedTestFiles: (() => { try { return JSON.parse(String(r.locked_test_files_json || '[]')) as string[] } catch { return [] } })(),
+        }
+      })
+      const building = waves.find(w => w.status === 'building')
+      const latestReleased = [...waves].reverse().find(w => w.status === 'released')
+      const currentWave = building?.waveNumber ?? latestReleased?.waveNumber ?? 1
+      const nextCandidate = !building && latestReleased
+        ? waves.find(w => w.waveNumber === latestReleased.waveNumber + 1 && w.status === 'planned')
+        : null
+      return { issueId: latestIssueId, currentWave, nextLaunchableWave: nextCandidate?.waveNumber ?? null, waves }
+    })()
+
+    const usage = (() => {
+      const memberNames = new Map(cfg.members.map(m => [String(m.id), String(m.name)]))
+      let runTokens = 0
+      let runSteps = 0
+      let promptTokens = 0
+      let completionTokens = 0
+      let cachedInputTokens = 0
+      let estimatedCostUsd = 0
+      let parallelToolBatches = 0
+      let parallelToolCalls = 0
+      const byMemberMap = new Map<string, { memberId: string; name: string; tokens: number; steps: number; costUsd: number; runs: number }>()
+      for (const rr of runsPkt.workRuns) {
+        const toks = Number(rr.tokens_used ?? 0)
+        const stps = Number(rr.steps_count ?? 0)
+        runTokens += toks
+        runSteps += stps
+        let model = ''
+        let callKind: LLMCallKind | undefined
+        let attPrompt = 0
+        let attCompletion = 0
+        let attCached = 0
+        let attCost: number | null = null
+        try {
+          const snap = JSON.parse(String(rr.snapshot || '{}')) as { model?: string; nativeConnection?: { model?: string } }
+          model = String(snap.nativeConnection?.model || snap.model || '')
+        } catch { /* ignore */ }
+        try {
+          const qr = JSON.parse(String(rr.quality_report || '{}')) as {
+            llmAttestation?: Record<string, unknown>
+            attestation?: Record<string, unknown>
+          }
+          const att = (qr?.llmAttestation ?? qr?.attestation) as {
+            promptTokens?: number
+            completionTokens?: number
+            cachedInputTokens?: number
+            estimatedCostUsd?: number
+            parallelToolBatches?: number
+            parallelToolCalls?: number
+            returnedModel?: string
+            callKind?: LLMCallKind
+          } | undefined
+          if (att) {
+            if (att.returnedModel) model = att.returnedModel
+            callKind = att.callKind
+            attPrompt = Number(att.promptTokens ?? 0)
+            attCompletion = Number(att.completionTokens ?? 0)
+            attCached = Number(att.cachedInputTokens ?? 0)
+            if (typeof att.estimatedCostUsd === 'number') attCost = att.estimatedCostUsd
+            parallelToolBatches += Number(att.parallelToolBatches ?? 0)
+            parallelToolCalls += Number(att.parallelToolCalls ?? 0)
+          }
+        } catch { /* ignore */ }
+        const effPrompt = attPrompt || Math.round(toks * 0.78)
+        const effCompletion = attCompletion || Math.max(0, toks - effPrompt)
+        promptTokens += effPrompt
+        completionTokens += effCompletion
+        cachedInputTokens += attCached
+        const cost = attCost !== null ? attCost : estimateRunCostUsd(model, {
+          promptTokens: effPrompt,
+          completionTokens: effCompletion,
+          cachedInputTokens: attCached,
+          totalTokens: toks,
+          callKind,
+        })
+        estimatedCostUsd += cost
+        const mid = String(rr.member_id || 'unknown')
+        const cur = byMemberMap.get(mid) ?? { memberId: mid, name: memberNames.get(mid) || mid, tokens: 0, steps: 0, costUsd: 0, runs: 0 }
+        cur.tokens += toks
+        cur.steps += stps
+        cur.costUsd = Math.round((cur.costUsd + cost) * 10000) / 10000
+        cur.runs += 1
+        byMemberMap.set(mid, cur)
+      }
+      let analysisTokens = 0
+      let analysisSteps = 0
+      for (const ar of runsPkt.analyses) {
+        analysisTokens += Number(ar.tokens_used ?? 0)
+        analysisSteps += Number(ar.steps_count ?? 0)
+      }
+      if (analysisTokens > 0) {
+        estimatedCostUsd += estimateRunCostUsd('deepseek-chat', { totalTokens: analysisTokens })
+      }
+      const cacheHitRate = promptTokens > 0
+        ? Math.round((Math.min(promptTokens, cachedInputTokens) / promptTokens) * 1000) / 10
+        : 0
+      return {
+        totalTokens: runTokens + analysisTokens,
+        runTokens,
+        analysisTokens,
+        totalSteps: runSteps + analysisSteps,
+        promptTokens,
+        completionTokens,
+        cachedInputTokens,
+        cacheHitRate,
+        estimatedCostUsd: Math.round(estimatedCostUsd * 10000) / 10000,
+        parallelToolBatches,
+        parallelToolCalls,
+        byMember: [...byMemberMap.values()].sort((x, y) => y.tokens - x.tokens),
+      }
+    })()
+
+    const runs = runsPkt.workRuns.slice(0, 32).map(({ snapshot: _snap, ...r }, idx) =>
+      idx < 8 ? r : { ...r, quality_report: null, todos: '[]' },
+    )
+
+    const targetDir = firstRepo?.directory || project.rootDirectory || ''
+    const diskMeta = this.#getDiskMeta(targetDir)
+
+    const connectionProvenance = (() => {
+      const primaryBind = roleBindings.find(b => b.roleId === 'engineering') ?? roleBindings[0]
+      const primaryConn = modelConnections.find(c => c.id === primaryBind?.connectionId) ?? modelConnections[0]
+      if (!primaryConn) {
+        return {
+          configured: false,
+          callKind: 'loopback_or_mock' as const,
+          isMockOrLoopback: true,
+          endpointHost: '(未配置)',
+          connectionName: '未配置模型连接',
+          primaryModel: '',
+          warning: '当前工作室尚未配置任何模型连接',
+        }
+      }
+      const prov = classifyConnectionProvenance({
+        protocol: primaryConn.protocol,
+        baseUrl: primaryConn.baseUrl,
+        model: primaryBind?.model || primaryConn.defaultModel,
+      })
+      return {
+        configured: true,
+        ...prov,
+        connectionId: primaryConn.id,
+        connectionName: primaryConn.name,
+        protocol: primaryConn.protocol,
+        primaryModel: primaryBind?.model || primaryConn.defaultModel,
+      }
+    })()
+
+    const taskPool = (() => {
+      const items = cfg.taskPool.map(r => ({
+        id: String(r.id),
+        projectId: r.project_id ? String(r.project_id) : null,
+        room: String(r.room || ''),
+        employeeId: r.employee_id ? String(r.employee_id) : null,
+        memberId: r.member_id ? String(r.member_id) : null,
+        roleId: String(r.role_id || ''),
+        assigneeName: String(r.assignee_name || ''),
+        priority: Number(r.priority ?? 1),
+        lane: String(r.lane) as 'fast_chat' | 'heavy_work' | 'analysis',
+        kind: String(r.kind || ''),
+        title: String(r.title || ''),
+        repoId: r.repo_id ? String(r.repo_id) : null,
+        refId: r.ref_id ? String(r.ref_id) : null,
+        state: String(r.state),
+        routeReason: String(r.route_reason || ''),
+        resultSummary: String(r.result_summary || ''),
+        createdAt: String(r.created_at || ''),
+        updatedAt: String(r.updated_at || ''),
+      }))
+      const byEmployee: Record<string, { running: number; queued: number }> = {}
+      const byMember: Record<string, { running: number; queued: number }> = {}
+      let runningCount = 0
+      let queuedCount = 0
+      for (const r of cfg.taskPoolActive) {
+        const isRun = r.state === 'running'
+        if (isRun) runningCount++
+        else queuedCount++
+        if (r.employee_id) {
+          const ek = String(r.employee_id)
+          byEmployee[ek] ??= { running: 0, queued: 0 }
+          if (isRun) byEmployee[ek].running++
+          else byEmployee[ek].queued++
+        }
+        if (r.member_id) {
+          const mk = String(r.member_id)
+          byMember[mk] ??= { running: 0, queued: 0 }
+          if (isRun) byMember[mk].running++
+          else byMember[mk].queued++
+        }
+      }
+      return { runningCount, queuedCount, byEmployee, byMember, items }
+    })()
+
+    const infraBindings: InfraBindingContract[] = cfg.infraBindings.map(r => ({
+      envKey: String(r.env_key),
+      category: String(r.category) as InfraCategory,
+      label: String(r.label),
+      targetEngine: String(r.target_engine ?? ''),
+      requiredInProd: Number(r.required_in_prod ?? 1) === 1,
+      provisionMode: String(r.provision_mode ?? 'adapter_fallback') as InfraProvisionMode,
+      hasSecret: Boolean(String(r.secret_ciphertext ?? '').trim()),
+      maskedPreview: String(r.masked_preview ?? ''),
+      probeStatus: String(r.probe_status ?? 'fallback_active') as InfraProbeStatus,
+      probeDetail: String(r.probe_detail ?? ''),
+      probedAt: r.probed_at ? String(r.probed_at) : null,
+    }))
+
+    const suggestedInfraSpecs: InfraRequirementSpec[] = (() => {
+      const confirmedAc = archClarifications.find(c => c.state === 'confirmed')
+      let archAnswers: Record<string, string> = confirmedAc?.answers && typeof confirmedAc.answers === 'object'
+        ? confirmedAc.answers as Record<string, string>
+        : {}
+      if (!confirmedAc && cfg.archProfileRow?.arch_choices_json) {
+        try {
+          const parsed = JSON.parse(String(cfg.archProfileRow.arch_choices_json))
+          if (parsed && typeof parsed === 'object' && ('data_storage' in parsed || 'rag_retrieval' in parsed || 'realtime_channel' in parsed)) {
+            archAnswers = parsed as Record<string, string>
+          }
+        } catch { /* ignore */ }
+      }
+      const designArt = latestArtByStage('02-design')
+      const hasAiSpec = Boolean(confirmedAc) && String(cfg.archProfileRow?.specialists ?? '').includes('spec-p9')
+      return deriveInfraRequirementsFromArch({
+        archAnswers,
+        designMarkdown: confirmedAc ? String(designArt?.content ?? '') : '',
+        hasAiCapability: hasAiSpec,
+      })
+    })()
+
+    const infraSummary = (() => {
+      const existingKeys = new Set(infraBindings.map(b => b.envKey))
+      return {
+        total: infraBindings.length,
+        realCount: infraBindings.filter(b => b.provisionMode === 'real_url').length,
+        dockerCount: infraBindings.filter(b => b.provisionMode === 'local_docker').length,
+        fallbackCount: infraBindings.filter(b => b.provisionMode === 'adapter_fallback').length,
+        reachableCount: infraBindings.filter(b => b.probeStatus === 'reachable').length,
+        unreachableCount: infraBindings.filter(b => b.probeStatus === 'unreachable').length,
+        uninitializedSuggestedCount: suggestedInfraSpecs.filter(s => !existingKeys.has(s.envKey)).length,
+      }
+    })()
+
+    const rawPerm = String(latestPipe?.permission_mode ?? 'auto')
+    const permissionMode: ExecutionPermissionMode = (rawPerm === 'plan' || rawPerm === 'ask' || rawPerm === 'auto') ? rawPerm : 'auto'
+
+    return {
+      project,
+      repos,
+      messages: orderedMessages,
+      issues: core.issues,
+      tasks: core.tasks,
+      proposals: core.proposals.slice(0, 8),
+      runs,
+      features: core.features,
+      artifacts,
+      stageReviews: core.stageReviews.map(r => ({
+        ...r,
+        reviewer_role: String(r.reviewer_role ?? ''),
+        findings: (() => { try { return JSON.parse(String(r.findings || '[]')) } catch { return [] } })(),
+      })),
+      featureSummary: {
+        total: core.features.length,
+        passing: core.features.filter(f => f.status === 'passing').length,
+        mockedPass: core.features.filter(f => f.status === 'mocked_pass').length,
+        partial: core.features.filter(f => f.status === 'partial').length,
+        failing: core.features.filter(f => f.status === 'failing' || f.status === 'missing').length,
+      },
+      pipelines,
+      architectureProfile,
+      productSpecialists,
+      redTeamSessions,
+      clarificationSessions,
+      researchSessions,
+      capabilities,
+      capabilityDiscoveryRuns,
+      capabilityCoverage,
+      sources: core.sources,
+      ...prdMeta,
+      primitiveCatalog: ORTHOGONAL_PRIMITIVES.map(p => ({ code: p.code, name: p.name, icon: p.icon, summary: p.summary })),
+      archDecisionCatalog: ARCH_DECISION_CATALOG,
+      archClarifications,
+      archFlowCoverage: cachedPlan.archFlowCoverage,
+      archFlowDiff: cachedPlan.archFlowDiff,
+      archSlicePlan: cachedPlan.archSlicePlan,
+      verticalStoryPlan: cachedPlan.verticalStoryPlan,
+      referenceBlueprint: refBlueprint,
+      waveRoadmap,
+      usage,
+      repoInstructions: diskMeta.instructions,
+      modelConnections,
+      roleBindings,
+      connectionProvenance,
+      executors: cfg.executors,
+      roles: cfg.roles,
+      members: cfg.members,
+      companyBindings: cfg.companyBindings,
+      taskPool,
+      infraBindings,
+      suggestedInfraSpecs,
+      infraSummary,
+      grants: cfg.grants,
+      commands: cfg.commands,
+      interrupts: sess.interrupts,
+      integrations: sess.integrations,
+      releases: sess.releases,
+      memory: sess.memory,
+      trials: sess.trials,
+      meetings: sess.meetings,
+      commitments: sess.commitments,
+      scenarios: sess.scenarios,
+      analyses: runsPkt.analyses.slice(0, 50),
+      analysisFollowups: runsPkt.analysisFollowups,
+      analysisQuestions: runsPkt.analysisQuestions,
+      analysisAttempts: runsPkt.analysisAttempts,
+      operations: sess.operations,
+      feedback: sess.feedback,
+      permissionMode,
+      toolApprovals: runsPkt.toolApprovals,
+      recentCheckpoints: runsPkt.recentCheckpoints,
+      hooksCount: diskMeta.hooksCount,
+      workspaceMcpServers: diskMeta.workspaceMcpServers,
+      repoTrust: cfg.repoTrust.map(r => ({
+        id: String(r.id),
+        projectId: String(r.project_id),
+        repoId: String(r.repo_id),
+        directory: String(r.directory),
+        trustHash: String(r.trust_hash),
+        status: String(r.status),
+        approvedBy: String(r.approved_by),
+        updatedAt: String(r.updated_at),
+      })),
+      notices: runsPkt.notices,
+      cursor,
     }
   }
 
@@ -2354,6 +3103,7 @@ export class TeamStore extends CompanyStore {
   }
 
   claimPreparation(runId: string) {
+    if (!this.db.prepare("SELECT 1 FROM work_runs WHERE id=? AND status='queued' LIMIT 1").get(runId)) return false
     return this.transaction(() => {
       const row = this.db.prepare(`SELECT w.id, w.project_id, w.member_id, t.repo_id, a.employee_id,
           COALESCE(e.concurrency, m.concurrency, 1) AS capacity
@@ -2371,24 +3121,13 @@ export class TeamStore extends CompanyStore {
         .get(row.project_id, row.repo_id, runId)
       if (repoBusy) return false
 
-      // 2) Active execution concurrency cap for this employee (across projects) or local member
-      let activeUsed = 0
-      if (row.employee_id) {
-        const wCnt = this.db.prepare(`SELECT count(*) AS n FROM work_runs w2
-          JOIN company_assignments a2 ON a2.project_id=w2.project_id AND a2.member_id=w2.member_id
-          WHERE a2.employee_id=? AND w2.status IN ('preparing','running','stopping','unknown')`).get(row.employee_id)
-        const anCnt = this.db.prepare(`SELECT count(*) AS n FROM analysis_runs ar
-          JOIN company_assignments a2 ON a2.project_id=ar.project_id AND a2.member_id=ar.member_id
-          WHERE a2.employee_id=? AND ar.state IN ('running','unknown')`).get(row.employee_id)
-        activeUsed = Number(wCnt?.n ?? 0) + Number(anCnt?.n ?? 0)
-      } else {
-        const wCnt = this.db.prepare(`SELECT count(*) AS n FROM work_runs w2
-          WHERE w2.project_id=? AND w2.member_id=? AND w2.status IN ('preparing','running','stopping','unknown')`).get(row.project_id, row.member_id)
-        const anCnt = this.db.prepare(`SELECT count(*) AS n FROM analysis_runs ar
-          WHERE ar.project_id=? AND ar.member_id=? AND ar.state IN ('running','unknown')`).get(row.project_id, row.member_id)
-        activeUsed = Number(wCnt?.n ?? 0) + Number(anCnt?.n ?? 0)
-      }
-      if (activeUsed >= Number(row.capacity ?? 1)) return false
+      // 2) Unified execution concurrency cap across work_runs + analysis_runs + chat_replies
+      const usage = this.getActiveConcurrencyUsage(
+        String(row.project_id),
+        String(row.member_id),
+        row.employee_id ? String(row.employee_id) : null,
+      )
+      if (usage.activeTotal >= Number(row.capacity ?? 1)) return false
 
       const ok = this.db.prepare("UPDATE work_runs SET status='preparing' WHERE id=? AND status='queued'").run(runId).changes === 1
       if (ok) this.updatePoolTaskByRef(runId, 'running')
@@ -2404,9 +3143,13 @@ export class TeamStore extends CompanyStore {
     this.db.prepare('UPDATE work_runs SET workspace=? WHERE id=?').run(workspace,runId)
   }
 
-  setRunning(runId: string, childPid: number) {
-    const changed = this.db.prepare("UPDATE work_runs SET status=CASE WHEN status='preparing' THEN 'running' ELSE status END,child_pid=? WHERE id=?")
-      .run(childPid,runId)
+  setRunning(
+    runId: string,
+    childPid: number | null,
+    runtimeMode: 'in_process' | 'external' = childPid === null ? 'in_process' : 'external',
+  ) {
+    const changed = this.db.prepare("UPDATE work_runs SET status=CASE WHEN status='preparing' THEN 'running' ELSE status END,child_pid=?,runtime_mode=? WHERE id=?")
+      .run(childPid, runtimeMode, runId)
     return changed.changes === 1
   }
 
@@ -2683,6 +3426,8 @@ export class TeamStore extends CompanyStore {
         ? 'cancelled'
         : 'failed'
       this.updatePoolTaskByRef(run.id, poolSt, result.detail)
+      this.db.prepare("UPDATE tool_approvals SET status='rejected', decision_reason='运行已结束，挂起审批自动关闭', decided_at=CURRENT_TIMESTAMP WHERE run_id=? AND status='pending'")
+        .run(run.id)
     })
   }
 
@@ -2694,6 +3439,9 @@ export class TeamStore extends CompanyStore {
     this.transaction(() => {
       this.db.prepare("UPDATE work_runs SET status='unknown',detail=? WHERE id=?").run(detail,runId)
       this.record(runId,'unknown',detail)
+      this.updatePoolTaskByRef(runId, 'failed', detail)
+      this.db.prepare("UPDATE tool_approvals SET status='rejected', decision_reason='运行状态未知，挂起审批已关闭', decided_at=CURRENT_TIMESTAMP WHERE run_id=? AND status='pending'")
+        .run(runId)
     })
   }
 
@@ -2702,11 +3450,21 @@ export class TeamStore extends CompanyStore {
       this.db.prepare("UPDATE integration_checks SET state='failed',output='服务重启，未取得联调完成证据。重新联调将使用新的工作区。' WHERE state='running'").run()
       this.db.prepare("UPDATE analysis_attempts SET outcome='unknown',detail='服务重启，原进程待核查' WHERE outcome='running'").run()
       this.db.prepare("UPDATE analysis_runs SET state='unknown',detail='服务重启，原分析进程待核查' WHERE state='running'").run()
-      const rows = this.db.prepare("SELECT id FROM work_runs WHERE status IN ('preparing','running','stopping')").all()
+      const rows = this.db.prepare("SELECT id, runtime_mode FROM work_runs WHERE status IN ('preparing','running','stopping')").all()
       for (const row of rows) {
-        const detail = '服务重启，原进程及工作区待人工核实'
-        this.db.prepare("UPDATE work_runs SET status='unknown',detail=? WHERE id=?").run(detail,String(row.id))
-        this.record(String(row.id),'unknown',detail)
+        const runId = String(row.id)
+        const mode = String(row.runtime_mode ?? 'external')
+        if (mode === 'in_process') {
+          const detail = '服务重启导致进程内运行中断，可重新执行或回退检查点'
+          this.db.prepare("UPDATE work_runs SET status='failed', detail=?, child_pid=NULL WHERE id=?").run(detail, runId)
+          this.record(runId, 'failed', detail)
+          this.updatePoolTaskByRef(runId, 'failed', detail)
+        } else {
+          const detail = '服务重启，原进程及工作区待人工核实'
+          this.db.prepare("UPDATE work_runs SET status='unknown', detail=? WHERE id=?").run(detail, runId)
+          this.record(runId, 'unknown', detail)
+          this.updatePoolTaskByRef(runId, 'failed', detail)
+        }
       }
       this.db.prepare("UPDATE tool_approvals SET status='rejected', decision_reason='服务重启，原挂起审批已关闭', decided_at=CURRENT_TIMESTAMP WHERE status='pending'").run()
     })
@@ -2715,7 +3473,7 @@ export class TeamStore extends CompanyStore {
   reconcileRun(projectId: string, runId: string) {
     const run = this.run(projectId,runId)
     if (run.status !== 'unknown') throw new Error('运行无需人工核查')
-    if (run.child_pid) {
+    if (run.runtime_mode !== 'in_process' && run.child_pid) {
       try {
         process.kill(-run.child_pid,0)
         throw new Error('进程组仍然存在，保留名额')
@@ -2724,8 +3482,13 @@ export class TeamStore extends CompanyStore {
       }
     }
     const detail = '已核查进程组退出，可重新执行'
-    this.db.prepare("UPDATE work_runs SET status='failed',detail=?,child_pid=NULL WHERE id=?").run(detail,run.id)
-    this.record(run.id,'failed',detail)
+    this.transaction(() => {
+      this.db.prepare("UPDATE work_runs SET status='failed',detail=?,child_pid=NULL WHERE id=?").run(detail,run.id)
+      this.record(run.id,'failed',detail)
+      this.updatePoolTaskByRef(run.id, 'failed', detail)
+      this.db.prepare("UPDATE tool_approvals SET status='rejected', decision_reason='运行已对账结束', decided_at=CURRENT_TIMESTAMP WHERE run_id=? AND status='pending'")
+        .run(run.id)
+    })
     return { id:runId }
   }
 
@@ -3485,6 +4248,7 @@ export class TeamStore extends CompanyStore {
   }
 
   claimProductResearchSession() {
+    if (!this.db.prepare("SELECT 1 FROM product_research_sessions WHERE state='queued' LIMIT 1").get()) return null
     return this.transaction(() => {
       const row = this.db.prepare("SELECT * FROM product_research_sessions WHERE state='queued' ORDER BY rowid ASC LIMIT 1").get()
       if (!row) return null
@@ -3496,7 +4260,10 @@ export class TeamStore extends CompanyStore {
         WHERE m.project_id=? AND cb.role_id IN ('product','pm','engineering')
         ORDER BY CASE cb.role_id WHEN 'product' THEN 0 WHEN 'pm' THEN 1 ELSE 2 END LIMIT 1`).get(projectId)
       const conn = this.resolveNativeConnection('product') ?? this.resolveNativeConnection('pm') ?? this.resolveNativeConnection('engineering')
-      if (!conn) return null
+      if (!conn) {
+        this.db.prepare("UPDATE product_research_sessions SET state='failed', summary='目标岗位未绑定模型连接', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
+        return null
+      }
       this.db.prepare("UPDATE product_research_sessions SET state='running', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
       const issue = this.db.prepare('SELECT id, title FROM issues WHERE id=?').get(row.issue_id)
       const firstMsg = this.db.prepare('SELECT body FROM messages WHERE project_id=? ORDER BY rowid ASC LIMIT 1').get(projectId)
@@ -3714,6 +4481,7 @@ export class TeamStore extends CompanyStore {
   }
 
   claimCapabilityDiscoveryRun() {
+    if (!this.db.prepare("SELECT 1 FROM capability_discovery_runs WHERE state='queued' LIMIT 1").get()) return null
     return this.transaction(() => {
       const row = this.db.prepare("SELECT * FROM capability_discovery_runs WHERE state='queued' ORDER BY rowid ASC LIMIT 1").get()
       if (!row) return null
@@ -3725,7 +4493,10 @@ export class TeamStore extends CompanyStore {
         WHERE m.project_id=? AND cb.role_id IN ('product','design','pm','engineering')
         ORDER BY CASE cb.role_id WHEN 'product' THEN 0 WHEN 'design' THEN 1 WHEN 'pm' THEN 2 ELSE 3 END LIMIT 1`).get(projectId)
       const conn = this.resolveNativeConnection('product') ?? this.resolveNativeConnection('design') ?? this.resolveNativeConnection('pm')
-      if (!conn) return null
+      if (!conn) {
+        this.db.prepare("UPDATE capability_discovery_runs SET state='failed', summary='目标岗位未绑定模型连接', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
+        return null
+      }
       this.db.prepare("UPDATE capability_discovery_runs SET state='running', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
       const issue = this.db.prepare('SELECT id, title FROM issues WHERE id=?').get(row.issue_id)
       const firstMsg = this.db.prepare('SELECT body FROM messages WHERE project_id=? ORDER BY rowid ASC LIMIT 1').get(projectId)
@@ -3799,6 +4570,7 @@ export class TeamStore extends CompanyStore {
   }
 
   claimClarificationSession() {
+    if (!this.db.prepare("SELECT 1 FROM prd_clarifications WHERE state='queued' LIMIT 1").get()) return null
     return this.transaction(() => {
       const row = this.db.prepare("SELECT * FROM prd_clarifications WHERE state='queued' ORDER BY rowid ASC LIMIT 1").get()
       if (!row) return null
@@ -3810,7 +4582,10 @@ export class TeamStore extends CompanyStore {
         WHERE m.project_id=? AND cb.role_id IN ('product','pm','engineering')
         ORDER BY CASE cb.role_id WHEN 'product' THEN 0 WHEN 'pm' THEN 1 ELSE 2 END LIMIT 1`).get(projectId)
       const conn = this.resolveNativeConnection('product') ?? this.resolveNativeConnection('pm') ?? this.resolveNativeConnection('engineering')
-      if (!conn) return null
+      if (!conn) {
+        this.db.prepare("UPDATE prd_clarifications SET state='failed', analysis_summary='目标岗位未绑定模型连接', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
+        return null
+      }
       this.db.prepare("UPDATE prd_clarifications SET state='running', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
       const issue = this.db.prepare('SELECT id, title FROM issues WHERE id=?').get(row.issue_id)
       const firstMsg = this.db.prepare('SELECT body FROM messages WHERE project_id=? ORDER BY rowid ASC LIMIT 1').get(projectId)
@@ -4062,6 +4837,7 @@ export class TeamStore extends CompanyStore {
   }
 
   claimTeamHandoff() {
+    if (!this.db.prepare("SELECT 1 FROM team_handoffs WHERE status='queued' LIMIT 1").get()) return null
     return this.transaction(() => {
       const row = this.db.prepare(`SELECT h.* FROM team_handoffs h
         WHERE h.status='queued'
@@ -4078,12 +4854,14 @@ export class TeamStore extends CompanyStore {
         WHERE m.project_id=? AND m.id=?`).get(projectId, toMemberId)
       if (!mem) {
         this.db.prepare("UPDATE team_handoffs SET status='failed', detail='目标成员不存在' WHERE id=?").run(row.id)
+        this.updatePoolTaskByRef(String(row.id), 'failed', '目标成员不存在')
         return null
       }
       const roleId = mem.role_id ? String(mem.role_id) : 'product'
       const conn = this.resolveNativeConnection(roleId)
       if (!conn) {
         this.db.prepare("UPDATE team_handoffs SET status='failed', detail='目标岗位未绑定模型连接' WHERE id=?").run(row.id)
+        this.updatePoolTaskByRef(String(row.id), 'failed', '目标岗位未绑定模型连接')
         return null
       }
       this.db.prepare("UPDATE team_handoffs SET status='running' WHERE id=?").run(row.id)
@@ -4498,7 +5276,7 @@ export class TeamStore extends CompanyStore {
       return null
     }
     const dbFile = String((this.db.prepare('PRAGMA database_list').get() as { file?: string } | undefined)?.file ?? '')
-    const baseDir = dbFile ? dirname(dbFile) : join(tmpdir(), 'bench-ephemeral-studios')
+    const baseDir = dbFile ? dirname(dbFile) : join(tmpdir(), 'bench-ephemeral-studios', this.instanceId)
     const specDir = join(baseDir, 'design-specs', projectId)
     mkdirSync(specDir, { recursive: true })
     if (inputs.prdMarkdown) writeFileSync(join(specDir, '01-prd.md'), inputs.prdMarkdown, 'utf8')
@@ -4846,6 +5624,7 @@ export class TeamStore extends CompanyStore {
   }
 
   claimArchClarification() {
+    if (!this.db.prepare("SELECT 1 FROM arch_clarifications WHERE state='queued' LIMIT 1").get()) return null
     return this.transaction(() => {
       const row = this.db.prepare("SELECT * FROM arch_clarifications WHERE state='queued' ORDER BY rowid ASC LIMIT 1").get()
       if (!row) return null
@@ -4857,7 +5636,10 @@ export class TeamStore extends CompanyStore {
         WHERE m.project_id=? AND cb.role_id IN ('engineering','product','pm')
         ORDER BY CASE cb.role_id WHEN 'engineering' THEN 0 WHEN 'product' THEN 1 ELSE 2 END LIMIT 1`).get(projectId)
       const conn = this.resolveNativeConnection('engineering') ?? this.resolveNativeConnection('product')
-      if (!conn) return null
+      if (!conn) {
+        this.db.prepare("UPDATE arch_clarifications SET state='failed', custom_notes='目标岗位未绑定模型连接', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
+        return null
+      }
       this.db.prepare("UPDATE arch_clarifications SET state='running', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
       const proj = this.db.prepare('SELECT name FROM projects WHERE id=?').get(projectId)
       const issue = this.db.prepare('SELECT id, title FROM issues WHERE id=?').get(row.issue_id)
@@ -5139,6 +5921,7 @@ export class TeamStore extends CompanyStore {
   }
 
   claimRedTeamSession() {
+    if (!this.db.prepare("SELECT 1 FROM red_team_sessions WHERE state='queued' LIMIT 1").get()) return null
     return this.transaction(() => {
       const row = this.db.prepare("SELECT * FROM red_team_sessions WHERE state='queued' ORDER BY rowid ASC LIMIT 1").get()
       if (!row) return null
@@ -5159,7 +5942,10 @@ export class TeamStore extends CompanyStore {
       const qaConn = this.resolveNativeConnection('qa') ?? this.resolveNativeConnection('engineering') ?? this.resolveNativeConnection('product')
       const engConn = this.resolveNativeConnection('engineering') ?? qaConn
       const prodConn = this.resolveNativeConnection('product') ?? qaConn
-      if (!qaConn || !engConn || !prodConn) return null
+      if (!qaConn || !engConn || !prodConn) {
+        this.db.prepare("UPDATE red_team_sessions SET state='failed', attack_summary='目标岗位未绑定模型连接', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
+        return null
+      }
       this.db.prepare("UPDATE red_team_sessions SET state='running', updated_at=CURRENT_TIMESTAMP WHERE id=?").run(row.id)
       const profile = this.getProjectArchitectureProfile(projectId)
       const arts = this.db.prepare('SELECT stage_id, title, content FROM project_artifacts WHERE project_id=? ORDER BY stage_id').all(projectId)
@@ -5429,20 +6215,31 @@ export class TeamStore extends CompanyStore {
     projectId: string,
     opts: { verifiedRealEnvKeys: string[]; allMocksCleared: boolean },
   ): { promoted: string[] } {
-    if (!opts.verifiedRealEnvKeys.length) return { promoted: [] }
+    const cleanKeys = [...new Set(opts.verifiedRealEnvKeys.map(k => String(k ?? '').trim().toUpperCase()).filter(Boolean))]
+    if (!cleanKeys.length) return { promoted: [] }
     return this.transaction(() => {
       const mocked = this.db.prepare("SELECT id, title, evidence FROM project_features WHERE project_id=? AND status='mocked_pass'").all(projectId)
       const promoted: string[] = []
+      const featureMatchesEnvKey = (haystack: string, upperKey: string) => {
+        const keyStem = upperKey.replace(/(?:_URL|_URI|_API_KEY|_KEY|_TOKEN|_SECRET|_DSN)$/g, '')
+        return (
+          haystack.toUpperCase().includes(upperKey) ||
+          (keyStem.length >= 3 && haystack.toUpperCase().includes(keyStem)) ||
+          (/LLM|OPENAI|ANTHROPIC|DEEPSEEK/.test(upperKey) && /模型|LLM|降级|快慢路径|AI/i.test(haystack)) ||
+          (/DATABASE|POSTGRES|MYSQL|PGVECTOR/.test(upperKey) && /数据库|存储|向量|SQLite|pgvector/i.test(haystack)) ||
+          (/REDIS|CACHE/.test(upperKey) && /缓存|Redis|会话|限流/i.test(haystack)) ||
+          (/STRIPE|PAY|ALIPAY|WECHAT/.test(upperKey) && /支付|结算|账单|退款/i.test(haystack)) ||
+          (/SMTP|MAIL|EMAIL/.test(upperKey) && /邮件|通知|SMTP/i.test(haystack)) ||
+          (/S3|OSS|MINIO|STORAGE/.test(upperKey) && /对象存储|文件上传|S3|OSS|MinIO/i.test(haystack))
+        )
+      }
       for (const f of mocked) {
         const fid = String(f.id)
         const ev = String(f.evidence ?? '')
-        const matchesKey = opts.allMocksCleared || opts.verifiedRealEnvKeys.some(k =>
-          ev.toUpperCase().includes(k) ||
-          (/LLM|OPENAI|DEEPSEEK/.test(k) && /模型|LLM|降级|快慢路径|AI/i.test(`${String(f.title)} ${ev}`)) ||
-          (/DATABASE|POSTGRES|MYSQL/.test(k) && /数据库|存储|向量|SQLite|pgvector/i.test(`${String(f.title)} ${ev}`)),
-        )
+        const haystack = `${String(f.title ?? '')} ${ev}`
+        const matchesKey = cleanKeys.some(k => featureMatchesEnvKey(haystack, k))
         if (matchesKey) {
-          const nextEv = `【环境热绑定复测已转正 (${opts.verifiedRealEnvKeys.join(', ')})】${ev}`.slice(0, 1200)
+          const nextEv = `【环境热绑定复测已转正 (${cleanKeys.join(', ')})】${ev}`.slice(0, 1200)
           this.db.prepare("UPDATE project_features SET status='passing', evidence=?, updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?")
             .run(nextEv, projectId, fid)
           promoted.push(fid)
@@ -5450,22 +6247,25 @@ export class TeamStore extends CompanyStore {
       }
       if (promoted.length) {
         const latestAccepted = this.db.prepare("SELECT id, quality_report FROM work_runs WHERE project_id=? AND status IN ('ready','accepted') ORDER BY rowid DESC LIMIT 1").get(projectId)
-        if (latestAccepted && opts.allMocksCleared && latestAccepted.quality_report) {
+        if (latestAccepted && latestAccepted.quality_report) {
           try {
             const qr = JSON.parse(String(latestAccepted.quality_report)) as Record<string, unknown>
             if (qr.targetMockLedger && typeof qr.targetMockLedger === 'object') {
-              const ml = qr.targetMockLedger as { declaredIntegrations?: { isMock?: boolean; mode?: string }[] }
+              const ml = qr.targetMockLedger as { declaredIntegrations?: { envKey?: string; env_key?: string; name?: string; isMock?: boolean; mode?: string }[] }
               if (Array.isArray(ml.declaredIntegrations)) {
                 for (const it of ml.declaredIntegrations) {
-                  it.isMock = false
-                  it.mode = 'real_api'
+                  const itemHint = `${it.envKey ?? it.env_key ?? ''} ${it.name ?? ''}`
+                  if (cleanKeys.some(k => itemHint.toUpperCase().includes(k) || featureMatchesEnvKey(itemHint, k))) {
+                    it.isMock = false
+                    it.mode = 'real_api'
+                  }
                 }
               }
               this.db.prepare('UPDATE work_runs SET quality_report=? WHERE id=?').run(JSON.stringify(qr), latestAccepted.id)
             }
           } catch (err) { warnNonFatal('team-store:update-mock-ledger-qr', err) }
         }
-        this.postProjectNote(projectId, `🔌 已完成真实基础设施热绑定与契约复测（\`${opts.verifiedRealEnvKeys.join('`、`')}\`），**${promoted.length}** 项带桩条款（${promoted.join('、')}）已正式转正为 **passing（生产就绪）**！`)
+        this.postProjectNote(projectId, `🔌 已完成真实基础设施热绑定与契约复测（\`${cleanKeys.join('`、`')}\`），**${promoted.length}** 项带桩条款（${promoted.join('、')}）已正式转正为 **passing（生产就绪）**！`)
       }
       return { promoted }
     })
@@ -6067,11 +6867,21 @@ export class TeamStore extends CompanyStore {
     touchedPath?: string
     summary?: string
     treeCommit: string
+    todos?: unknown[]
+    progress?: unknown[]
   }) {
     const ckId = randomUUID()
+    let todosJson = '[]'
+    if (Array.isArray(input.todos)) {
+      todosJson = JSON.stringify(input.todos)
+    } else {
+      const row = this.db.prepare('SELECT todos FROM work_runs WHERE id=?').get(input.runId)
+      if (row?.todos) todosJson = String(row.todos)
+    }
+    const progressJson = Array.isArray(input.progress) ? JSON.stringify(input.progress) : '[]'
     this.db.prepare(`
-      INSERT INTO run_checkpoints(id,project_id,run_id,step,tool_name,touched_path,summary,tree_commit)
-      VALUES (?,?,?,?,?,?,?,?)
+      INSERT INTO run_checkpoints(id,project_id,run_id,step,tool_name,touched_path,summary,tree_commit,todos_json,progress_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
     `).run(
       ckId,
       input.projectId,
@@ -6081,13 +6891,15 @@ export class TeamStore extends CompanyStore {
       String(input.touchedPath ?? ''),
       String(input.summary ?? `${input.toolName} @ step ${input.step}`).slice(0, 300),
       input.treeCommit,
+      todosJson,
+      progressJson,
     )
     return ckId
   }
 
   listRunCheckpoints(projectId: string, runId: string) {
     return this.db.prepare(`
-      SELECT id, project_id, run_id, step, tool_name, touched_path, summary, tree_commit, created_at
+      SELECT id, project_id, run_id, step, tool_name, touched_path, summary, tree_commit, todos_json, progress_json, created_at
       FROM run_checkpoints
       WHERE project_id = ? AND run_id = ?
       ORDER BY step DESC, rowid DESC
@@ -6099,17 +6911,60 @@ export class TeamStore extends CompanyStore {
     const runId = id(a.runId)
     const checkpointId = id(a.checkpointId)
     const run = this.run(projectId, runId)
-    const ck = this.db.prepare('SELECT id, step, tool_name, touched_path, tree_commit FROM run_checkpoints WHERE project_id=? AND run_id=? AND id=?')
+    if (!['paused', 'stopped', 'failed'].includes(String(run.status))) {
+      throw new Error(`只有已暂停、已停止或失败的运行可以回退检查点（当前状态：${run.status}） / Can only rewind checkpoints for paused, stopped, or failed runs`)
+    }
+    if (!run.workspace || !existsSync(run.workspace)) {
+      throw new Error('运行工作区不存在，无法恢复该检查点（拒绝回退主仓库） / Run workspace does not exist; refusing main repository fallback')
+    }
+    const targetDir = run.workspace
+    const ck = this.db.prepare('SELECT id, step, tool_name, touched_path, tree_commit, todos_json, progress_json FROM run_checkpoints WHERE project_id=? AND run_id=? AND id=?')
       .get(projectId, runId, checkpointId)
     if (!ck) throw new Error('找不到指定的执行检查点')
-    const targetDir = run.workspace && existsSync(run.workspace)
-      ? run.workspace
-      : (this.listRepositories(projectId).find(r => r.repoId === parse<Snapshot>(run.snapshot).repoId)?.directory ?? '')
-    if (!targetDir || !existsSync(targetDir)) throw new Error('运行工作区不存在，无法恢复该检查点')
     const treeCommit = String(ck.tree_commit)
     readGit(targetDir, 'cat-file', '-e', `${treeCommit}^{commit}`)
     readGit(targetDir, 'read-tree', '-u', '--reset', treeCommit)
-    this.record(runId, 'checkpoint', `已回退恢复工作区到 Step ${Number(ck.step)} 检查点 (${treeCommit.slice(0, 12)} · ${String(ck.tool_name)})`)
+
+    // Remove untracked post-checkpoint artifacts left outside treeCommit (without touching HEAD or node_modules/.git)
+    const realTarget = realpathSync(targetDir)
+    const untracked = readGit(targetDir, 'ls-files', '--others', '--exclude-standard', '-z')
+      .split('\0')
+      .filter(Boolean)
+    const removedUntracked: string[] = []
+    for (const rel of untracked) {
+      if (rel === 'node_modules' || rel.startsWith('node_modules/') || rel === '.git' || rel.startsWith('.git/')) continue
+      const full = resolve(realTarget, rel)
+      const check = relative(realTarget, full)
+      if (!check || check === '..' || check.startsWith('../')) continue
+      try {
+        rmSync(full, { recursive: true, force: true })
+        removedUntracked.push(rel)
+        let cur = dirname(full)
+        while (cur.startsWith(realTarget + '/') && cur !== realTarget) {
+          try { rmdirSync(cur) } catch { break }
+          cur = dirname(cur)
+        }
+      } catch { /* best-effort cleanup */ }
+    }
+
+    const savedTodos = (() => {
+      try {
+        const parsed = JSON.parse(String(ck.todos_json ?? '[]'))
+        return Array.isArray(parsed) ? JSON.stringify(parsed) : null
+      } catch {
+        return null
+      }
+    })()
+    if (savedTodos !== null) {
+      this.db.prepare('UPDATE work_runs SET resume_commit=?, todos=? WHERE id=?').run(treeCommit, savedTodos, runId)
+    } else {
+      this.db.prepare('UPDATE work_runs SET resume_commit=? WHERE id=?').run(treeCommit, runId)
+    }
+    this.record(
+      runId,
+      'checkpoint',
+      `已回退恢复工作区到 Step ${Number(ck.step)} 检查点 (${treeCommit.slice(0, 12)} · ${String(ck.tool_name)})${removedUntracked.length ? `，已清理 ${removedUntracked.length} 个检查点后新增未追踪文件` : ''}`,
+    )
     return {
       ok: true,
       runId,
@@ -6117,7 +6972,115 @@ export class TeamStore extends CompanyStore {
       step: Number(ck.step),
       toolName: String(ck.tool_name),
       treeCommit,
+      resumeCommit: treeCommit,
+      removedUntracked,
+      restoredTodosCount: savedTodos ? (JSON.parse(savedTodos) as unknown[]).length : 0,
     }
+  }
+
+  computeWorkspaceTrustHashes(directory: string): { trustHash: string; hooksHash: string; mcpHash: string; hasConfigs: boolean } {
+    if (!directory || !existsSync(directory)) {
+      return { trustHash: sha('empty'), hooksHash: '', mcpHash: '', hasConfigs: false }
+    }
+    const readSig = (relPaths: string[]) => {
+      const parts: string[] = []
+      for (const rel of relPaths) {
+        const full = join(directory, rel)
+        if (!existsSync(full)) continue
+        try {
+          if (statSync(full).isFile()) {
+            parts.push(`${rel}:${sha(readFileSync(full))}`)
+          }
+        } catch { /* ignore */ }
+      }
+      return parts.length ? sha(parts.join('\n')) : ''
+    }
+    const hooksHash = readSig(['.bench/hooks.json', '.claude/settings.json', '.claude/settings.local.json'])
+    const mcpHash = readSig(['.mcp.json', '.cursor/mcp.json'])
+    const hasConfigs = Boolean(hooksHash || mcpHash)
+    const trustHash = sha(JSON.stringify({ hooksHash, mcpHash }))
+    return { trustHash, hooksHash, mcpHash, hasConfigs }
+  }
+
+  approveRepoTrust(projectId: string, a: Input) {
+    this.#project(projectId)
+    const repoList = this.listRepositories(projectId)
+    const rawDir = typeof a.directory === 'string' && a.directory.trim()
+      ? a.directory.trim()
+      : (repoList.find(r => !a.repoId || r.repoId === String(a.repoId))?.directory ?? this.#project(projectId).rootDirectory)
+    const dir = realpathSync(absolutePath(rawDir))
+    const repoId = typeof a.repoId === 'string' && a.repoId.trim() ? a.repoId.trim() : (repoList.find(r => r.directory === dir)?.repoId ?? '')
+    const hashes = this.computeWorkspaceTrustHashes(dir)
+    const effectiveHash = typeof a.trustHash === 'string' && a.trustHash.trim() ? a.trustHash.trim().slice(0, 128) : hashes.trustHash
+    const approvedBy = typeof a.approvedBy === 'string' && a.approvedBy.trim() ? a.approvedBy.trim().slice(0, 80) : 'owner'
+    const rowId = randomUUID()
+    this.db.prepare(`
+      INSERT INTO repo_trust(id, project_id, repo_id, directory, trust_hash, hooks_hash, mcp_hash, approved_by, status, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,'approved',CURRENT_TIMESTAMP)
+      ON CONFLICT(project_id, directory, trust_hash) DO UPDATE SET
+        repo_id=excluded.repo_id,
+        hooks_hash=excluded.hooks_hash,
+        mcp_hash=excluded.mcp_hash,
+        approved_by=excluded.approved_by,
+        status='approved',
+        updated_at=CURRENT_TIMESTAMP
+    `).run(rowId, projectId, repoId, dir, effectiveHash, hashes.hooksHash, hashes.mcpHash, approvedBy)
+    return { approved: true, projectId, repoId, directory: dir, trustHash: effectiveHash, hooksHash: hashes.hooksHash, mcpHash: hashes.mcpHash }
+  }
+
+  revokeRepoTrust(projectId: string, a: Input) {
+    this.#project(projectId)
+    const rawDir = typeof a.directory === 'string' && a.directory.trim() ? realpathSync(absolutePath(a.directory.trim())) : ''
+    if (rawDir) {
+      this.db.prepare("UPDATE repo_trust SET status='revoked', updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND directory=?").run(projectId, rawDir)
+    } else if (typeof a.id === 'string' && a.id.trim()) {
+      this.db.prepare("UPDATE repo_trust SET status='revoked', updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?").run(projectId, id(a.id))
+    } else {
+      this.db.prepare("UPDATE repo_trust SET status='revoked', updated_at=CURRENT_TIMESTAMP WHERE project_id=?").run(projectId)
+    }
+    return { revoked: true, projectId }
+  }
+
+  listRepoTrust(projectId?: string) {
+    const rows = projectId
+      ? this.db.prepare('SELECT * FROM repo_trust WHERE project_id=? ORDER BY updated_at DESC').all(projectId)
+      : this.db.prepare('SELECT * FROM repo_trust ORDER BY updated_at DESC').all()
+    return rows.map(r => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      repoId: String(r.repo_id),
+      directory: String(r.directory),
+      trustHash: String(r.trust_hash),
+      hooksHash: String(r.hooks_hash),
+      mcpHash: String(r.mcp_hash),
+      approvedBy: String(r.approved_by),
+      status: String(r.status),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }))
+  }
+
+  getApprovedRepoTrustHash(projectId: string | null | undefined, ...directories: (string | null | undefined)[]): string | null {
+    const dirs = [...new Set(directories.filter((d): d is string => Boolean(d && existsSync(d))).map(d => {
+      try { return realpathSync(d) } catch { return d }
+    }))]
+    if (!dirs.length) return null
+    for (const dir of dirs) {
+      const current = this.computeWorkspaceTrustHashes(dir)
+      const row = projectId
+        ? this.db.prepare("SELECT trust_hash, hooks_hash, mcp_hash FROM repo_trust WHERE status='approved' AND directory=? AND (project_id=? OR project_id='') ORDER BY updated_at DESC LIMIT 1").get(dir, projectId)
+        : this.db.prepare("SELECT trust_hash, hooks_hash, mcp_hash FROM repo_trust WHERE status='approved' AND directory=? ORDER BY updated_at DESC LIMIT 1").get(dir)
+      if (!row) continue
+      const rowHooks = String(row.hooks_hash ?? '')
+      const rowMcp = String(row.mcp_hash ?? '')
+      if (rowHooks === current.hooksHash && rowMcp === current.mcpHash) {
+        return String(row.trust_hash)
+      }
+      if (String(row.trust_hash) === current.trustHash) {
+        return String(row.trust_hash)
+      }
+    }
+    return null
   }
 
   seedInteractiveDemoProject(demoRootParent?: string) {

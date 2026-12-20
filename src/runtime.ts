@@ -2,10 +2,8 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { accessSync, constants, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { createServer } from 'node:http'
-import type { Server } from 'node:http'
 import { createConnection } from 'node:net'
-import { basename, delimiter, dirname, extname, join, relative, resolve } from 'node:path'
+import { basename, delimiter, dirname, join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Command } from './contracts.ts'
 import { sha, parse } from './contracts.ts'
@@ -27,21 +25,21 @@ import { cleanupWorkspaceWorktree, detectProjectStack } from './brownfield.ts'
 import { formatUiKitPromptGuide, inferDomainNavigationArchetype, materializeProjectUiKit } from './ui-kit.ts'
 import { warnNonFatal } from './safe-utils.ts'
 import {
-  MIME_TYPES,
   ProcessExitUnknown,
   allocatePort,
   approvedChanges,
   buildWorkspaceExportDigest,
   environment,
   extractHtmlDocument,
+  extractStructuredJson,
   formatAttestationReceipt,
   gitPatch,
+  killProcessGroup,
   maxOutput,
   parseChatActions,
   parseChatDelegation,
   parseChatHandoff,
   parseChatMemories,
-  parseRelaxedJson,
   probeExecutor,
   processExists,
   prompt,
@@ -52,6 +50,7 @@ import {
   saveCommit,
   scoped,
   startProcess,
+  startStaticAssetServer,
   validatePrototypeHtml,
   verifyDiff,
   waitForPort,
@@ -73,9 +72,11 @@ export class Supervisor {
   #running = new Map<string,Running>()
   #aborts = new Map<string,AbortController>()
   #replyAborts = new Map<string,AbortController>()
+  #shutdownAc = new AbortController()
   #previews = new Map<string,PreviewEntry>()
   #listeners = new Set<(event: StreamEvent) => void>()
   #active = new Set<string>()
+  #activeChat = new Set<string>()
   #peerReviewed = new Set<string>()
   #presence = new Map<string, { activity: string; projectId: string | null; updatedAt: number }>()
   #approvalWaiters = new Map<string, (d: ToolApprovalDecision) => void>()
@@ -134,6 +135,7 @@ export class Supervisor {
   async close() {
     clearInterval(this.#timer)
     this.#closing = true
+    this.#shutdownAc.abort()
     for (const [apId, resolveWait] of [...this.#approvalWaiters.entries()]) {
       this.#approvalWaiters.delete(apId)
       resolveWait({ decision: 'rejected', reason: '工作台服务正在关闭' })
@@ -143,7 +145,66 @@ export class Supervisor {
     for (const runtime of this.#running.values()) runtime.stop()
     for (const preview of [...this.#previews.values()]) await preview.stop()
     this.#previews.clear()
-    while (this.#active.size) await new Promise(resolveDone => setTimeout(resolveDone,50))
+    while (this.#active.size || this.#activeChat.size) await new Promise(resolveDone => setTimeout(resolveDone,50))
+  }
+
+  #createLinkedAbort(mapKey?: string, parentSignal?: AbortSignal): { ac: AbortController; signal: AbortSignal; cleanup: () => void } {
+    const ac = new AbortController()
+    if (mapKey) this.#aborts.set(mapKey, ac)
+    const onShutdown = () => ac.abort()
+    const onParent = () => ac.abort()
+    if (this.#shutdownAc.signal.aborted || parentSignal?.aborted) {
+      ac.abort()
+    } else {
+      this.#shutdownAc.signal.addEventListener('abort', onShutdown, { once: true })
+      parentSignal?.addEventListener('abort', onParent, { once: true })
+    }
+    return {
+      ac,
+      signal: ac.signal,
+      cleanup: () => {
+        this.#shutdownAc.signal.removeEventListener('abort', onShutdown)
+        parentSignal?.removeEventListener('abort', onParent)
+        if (mapKey && this.#aborts.get(mapKey) === ac) this.#aborts.delete(mapKey)
+      },
+    }
+  }
+
+  async #generateValidatedHtml(opts: {
+    connection: Parameters<typeof runNativeAgentLoop>[0]['connection']
+    systemPrompt: string
+    userPrompt: string
+    retrySystemPrompt: string
+    retryPromptPrefix: string
+    onRetry?: (reason: string) => void
+    signal?: AbortSignal
+  }): Promise<{ html: string; check: ReturnType<typeof validatePrototypeHtml> }> {
+    const signal = opts.signal ?? this.#shutdownAc.signal
+    let res = await runNativeAgentLoop({
+      connection: opts.connection,
+      systemPrompt: opts.systemPrompt,
+      userPrompt: opts.userPrompt,
+      disableTools: true,
+      maxSteps: 1,
+      signal,
+    })
+    let html = extractHtmlDocument(res.answer)
+    let check = validatePrototypeHtml(html)
+    if (!check.ok && !signal.aborted) {
+      const reason = check.reason ?? 'HTML 验证未通过'
+      opts.onRetry?.(reason)
+      res = await runNativeAgentLoop({
+        connection: opts.connection,
+        systemPrompt: opts.retrySystemPrompt,
+        userPrompt: `${opts.userPrompt}\n\n${opts.retryPromptPrefix}${reason}`,
+        disableTools: true,
+        maxSteps: 1,
+        signal,
+      })
+      html = extractHtmlDocument(res.answer)
+      check = validatePrototypeHtml(html)
+    }
+    return { html, check }
   }
 
   notifyToolApprovalDecision(approvalId: string, decision: ToolApprovalDecision) {
@@ -163,9 +224,25 @@ export class Supervisor {
     return dir ? loadRepoAgentInstructions(dir).combinedPrompt : ''
   }
 
-  #mergeEmployeeMCPs(employeeId: string | null | undefined, workspace?: string | null) {
+  #mergeEmployeeMCPs(employeeId: string | null | undefined, workspace?: string | null, projectId?: string | null, repoDir?: string | null) {
     const dbConfigs = this.#store.resolveMCPServersForEmployee(employeeId)
-    const wsConfigs = loadWorkspaceMCPConfigs(workspace)
+    if (!workspace) return dbConfigs
+    const wsTrust = this.#store.computeWorkspaceTrustHashes(workspace)
+    const approvedHash = wsTrust.mcpHash
+      ? this.#store.getApprovedRepoTrustHash(projectId ?? null, workspace, repoDir)
+      : null
+    let wsConfigs: ReturnType<typeof loadWorkspaceMCPConfigs> = []
+    if (wsTrust.mcpHash && !approvedHash) {
+      wsConfigs = []
+    } else {
+      const loader = loadWorkspaceMCPConfigs as (
+        ws?: string | null,
+        opts?: { trustWorkspaceConfig?: boolean; approvedTrustHash?: string },
+      ) => ReturnType<typeof loadWorkspaceMCPConfigs>
+      wsConfigs = approvedHash
+        ? loader(workspace, { trustWorkspaceConfig: true, approvedTrustHash: approvedHash })
+        : loader(workspace)
+    }
     if (!wsConfigs.length) return dbConfigs
     const seenNames = new Set(dbConfigs.map(c => c.name.toLowerCase()))
     const merged = [...dbConfigs]
@@ -292,31 +369,15 @@ export class Supervisor {
       .flatMap(c => [c.workspace, join(c.workspace, 'web'), join(c.workspace, 'public'), join(c.workspace, 'dist')])
       .find(dir => existsSync(join(dir, 'index.html')))
     if (staticRoot) {
-      const realStatic = realpathSync(staticRoot)
-      let srv: Server
-      const url = await new Promise<string>((resolveUrl, rejectUrl) => {
-        srv = createServer((req, res) => {
-          const reqPath = (new URL(req.url ?? '/', 'http://127.0.0.1')).pathname
-          const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '')
-          const full = resolve(realStatic, rel)
-          const check = relative(realStatic, full)
-          if (check === '..' || check.startsWith('../') || !existsSync(full) || !statSync(full).isFile()) {
-            res.writeHead(404); res.end('Not found'); return
-          }
-          res.writeHead(200, { 'Content-Type': MIME_TYPES[extname(full)] ?? 'application/octet-stream' })
-          res.end(readFileSync(full))
-        })
-        srv.once('error', rejectUrl)
-        srv.listen(port, '127.0.0.1', () => resolveUrl(`http://127.0.0.1:${port}`))
-      })
+      const srv = await startStaticAssetServer(staticRoot, port)
       const entry: PreviewEntry = {
         projectId,
-        url,
-        command: `static:${realStatic}`,
+        url: srv.url,
+        command: `static:${srv.root}`,
         pid: null,
-        logs: `静态预览已启动：${url} (${realStatic})\n`,
+        logs: `静态预览已启动：${srv.url} (${srv.root})\n`,
         startedAt: new Date().toISOString(),
-        stop: async () => new Promise<void>(done => { srv.closeAllConnections?.(); srv.close(() => done()) }),
+        stop: srv.stop,
       }
       this.#previews.set(projectId, entry)
       return this.previewStatus(projectId)
@@ -374,13 +435,7 @@ export class Supervisor {
       append(`\n[preview exited: ${String(code)}]\n`)
       if (this.#previews.get(projectId) === entry) this.#previews.delete(projectId)
     })
-    entry.stop = async () => {
-      if (child.pid) {
-        try { process.kill(-child.pid, 'SIGTERM') } catch { /* exited */ }
-        await new Promise(r => setTimeout(r, 250))
-        try { process.kill(-child.pid, 'SIGKILL') } catch { /* exited */ }
-      }
-    }
+    entry.stop = () => killProcessGroup(child.pid, 250)
     this.#previews.set(projectId, entry)
     const portReady = await waitForPort(port, waitTimeoutMs)
     if (portReady) {
@@ -525,11 +580,12 @@ export class Supervisor {
       this.#active.add(key)
       void this.#integrate(integration).finally(()=>this.#active.delete(key))
     }
-    while(this.#active.size<4) {
-      const reply=this.#store.claimReply()
-      if(!reply)break
-      this.#active.add(reply.id)
-      void this.#reply(reply).finally(()=>this.#active.delete(reply.id))
+    // Isolate fast_chat lane from blocked Ask / heavy_work slots so chat replies and steer never starve
+    while (this.#activeChat.size < 4) {
+      const reply = this.#store.claimReply()
+      if (!reply) break
+      this.#activeChat.add(reply.id)
+      void this.#reply(reply).finally(() => this.#activeChat.delete(reply.id))
     }
     for (const pr of this.#store.pendingProposalReviews()) {
       if (this.#active.size >= 4) break
@@ -639,9 +695,9 @@ export class Supervisor {
       if (snapshot.manualCommit) {
         commit = readGit(workspace,'rev-parse','HEAD')
       } else if (snapshot.nativeConnection) {
-        const ac = new AbortController()
-        this.#aborts.set(run.id, ac)
-        store.setRunning(run.id, process.pid)
+        const linkedExec = this.#createLinkedAbort(run.id)
+        const ac = linkedExec.ac
+        store.setRunning(run.id, null, 'in_process')
         const skillCatalog = formatSkillCatalogPrompt(workspace)
         const features = store.listFeatures(run.project_id, snapshot.issueId)
         const pendingFeatures = features.filter(f => f.status !== 'passing')
@@ -732,7 +788,8 @@ export class Supervisor {
         const runPolicy = store.getEmployeePolicy(runEmpId)
         const sandboxAvailable = process.platform === 'darwin' && spawnSync(sandbox, ['-p', '(version 1)(allow default)', '/usr/bin/true'], { timeout: 2000 }).status === 0
         const permissionMode = store.getPermissionMode(run.project_id)
-        const mcpConfigs = this.#mergeEmployeeMCPs(runEmpId, workspace)
+        const approvedRepoTrustHash = store.getApprovedRepoTrustHash(run.project_id, workspace, snapshot.directory)
+        const mcpConfigs = this.#mergeEmployeeMCPs(runEmpId, workspace, run.project_id, snapshot.directory)
         const mcpPool = new MCPPool()
         if (mcpConfigs.length) {
           const mcpInit = await mcpPool.connectAll(mcpConfigs, workspace)
@@ -744,6 +801,9 @@ export class Supervisor {
           }
         }
         try {
+          const trustOpts = approvedRepoTrustHash
+            ? ({ approvedTrustHash: approvedRepoTrustHash, trustWorkspaceConfig: true } as Record<string, unknown>)
+            : {}
           const loopResult = await runNativeAgentLoop({
             connection: snapshot.nativeConnection,
             systemPrompt,
@@ -759,6 +819,7 @@ export class Supervisor {
             permissionMode,
             maxSteps: stageMaxSteps,
             signal: ac.signal,
+            ...trustOpts,
             onApprovalRequired: async req => {
               const approvalId = store.createToolApproval({
                 projectId: run.project_id,
@@ -934,6 +995,7 @@ export class Supervisor {
           title: `Stage 2 · 架构设计与契约 (${stageId})`,
           content,
           preferredRoles: ['qa', 'product', 'engineering'],
+          signal: this.#aborts.get(run.id)?.signal ?? this.#shutdownAc.signal,
         })
         const reviewNote = peerReview ? ` · ${peerReview.reviewerName} 评审：${peerReview.verdict === 'approved' ? '建议通过' : peerReview.verdict === 'changes_requested' ? `提出 ${peerReview.findings.length} 项待关注风险` : '已补充意见'}` : ''
         store.saveStageArtifact(run.project_id, snapshot.issueId, {
@@ -981,7 +1043,7 @@ export class Supervisor {
           )
           return
         }
-        if ((snapshot.cumulativeTestFiles?.length ?? 0) > 1) {
+        if ((snapshot.cumulativeTestFiles?.length ?? 0) >= 1) {
           const missingSlices = snapshot.cumulativeTestFiles!.filter(exp => !qaFiles.includes(exp))
           if (missingSlices.length) {
             failWithRepair(
@@ -1229,7 +1291,7 @@ export class Supervisor {
 
       // Hard Gate 3: Cold-Start Independent QA Evaluator (on final milestone for topology-sliced builds, saving LLM QA tokens on intermediate slices!)
       if (!snapshot.manualCommit && snapshot.nativeConnection && !isIntermediateArchSlice && (snapshot.isFinalMilestone !== false || (snapshot.milestoneFeatureIds?.length ?? 0) > 0)) {
-        const qaEval = await this.#runIndependentQA(run, snapshot, workspace, commit, qualityReport)
+        const qaEval = await this.#runIndependentQA(run, snapshot, workspace, commit, qualityReport, this.#aborts.get(run.id)?.signal ?? this.#shutdownAc.signal)
         if (qaEval) {
           qualityReport.qaEvaluation = qaEval
           const qaMd = [
@@ -1353,6 +1415,7 @@ export class Supervisor {
       store.finishRun(run, { status, detail, ...(checkpoint ? { checkpoint } : {}) })
       this.#emit({ type: 'run_status', projectId: run.project_id, runId: run.id, status, detail })
     } finally {
+      this.#aborts.delete(run.id)
       this.#monitor.delete(run.id)
       this.#drift.delete(run.id)
     }
@@ -1389,35 +1452,13 @@ export class Supervisor {
           HARNESS_TEST_DATA_DIR: dataDir,
         }
         const child = spawn('/bin/sh', ['-c', previewCommand.trim()], { cwd: workspace, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
-        stopServer = async () => {
-          if (child.pid) {
-            try { process.kill(-child.pid, 'SIGTERM') } catch { /* exited */ }
-            await new Promise(r => setTimeout(r, 200))
-            try { process.kill(-child.pid, 'SIGKILL') } catch { /* exited */ }
-          }
-        }
+        stopServer = () => killProcessGroup(child.pid, 200)
         const ready = await waitForPort(port, 4500)
         return ready ? url : null
       }
-      const realStatic = realpathSync(staticRoot!)
-      let srv: Server
-      const staticUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
-        srv = createServer((req, res) => {
-          const reqPath = (new URL(req.url ?? '/', 'http://127.0.0.1')).pathname
-          const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '')
-          const full = resolve(realStatic, rel)
-          const check = relative(realStatic, full)
-          if (check === '..' || check.startsWith('../') || !existsSync(full) || !statSync(full).isFile()) {
-            res.writeHead(404); res.end('Not found'); return
-          }
-          res.writeHead(200, { 'Content-Type': MIME_TYPES[extname(full)] ?? 'application/octet-stream' })
-          res.end(readFileSync(full))
-        })
-        srv.once('error', rejectUrl)
-        srv.listen(port, '127.0.0.1', () => resolveUrl(`http://127.0.0.1:${port}`))
-      })
-      stopServer = async () => new Promise<void>(done => { srv.closeAllConnections?.(); srv.close(() => done()) })
-      return staticUrl
+      const srv = await startStaticAssetServer(staticRoot!, port)
+      stopServer = srv.stop
+      return srv.url
     }
 
     try {
@@ -1451,6 +1492,7 @@ export class Supervisor {
     workspace: string,
     commit: string,
     qualityReport: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<{ evaluator: string; verdict: 'PASS' | 'FAIL'; passingCount: number; totalCount: number; defects: string[]; llmAttestation?: LLMAttestation } | null> {
     const store = this.#store
     const allFeatures = store.listFeatures(run.project_id, snapshot.issueId)
@@ -1469,7 +1511,7 @@ export class Supervisor {
     const qaUpstreams = designBundle ? [designBundle] : []
     const workspaceDigest = buildWorkspaceExportDigest(workspace)
     const qaSystem = [
-      `你是独立验收测试评审官（${evaluator.memberName}），运行在全新隔离上下文中，绝不盲信研发自述。`,
+      `你是独立验收测试评审官 / 独立 QA 验收官（${evaluator.memberName}），运行在全新隔离上下文中，绝不盲信研发自述。`,
       snapshot.isFinalMilestone !== false
         ? `【全项目多端合龙总验收口径】本次为全项目终局合龙总验收，工作区包含从 S1 到终局切片累计交付的全部代码（如 src/routes-foundation.mjs、src/routes-us1.mjs、src/routes-us2.mjs、src/routes-us3.mjs 及 public/app.js、public/portal-us1.js、public/portal-us2.js、public/portal-us3.js 等）。核验 F-01..F-N 时必须在整个工作区全量前后端文件中查找对应端实现（客户会话查 portal-us1/routes-us1，坐席工作台与 Copilot 查 portal-us2/routes-us2，知识库与评测后台查 portal-us3/routes-us3），严禁仅查单个切片文件而误判其他端条款 missing！`
         : '',
@@ -1485,6 +1527,7 @@ export class Supervisor {
     ].join('\n\n')
     const isFullProjectQA = snapshot.isFinalMilestone !== false
     const qaPrompt = JSON.stringify({
+      evaluatorRole: '冷启动独立验收官',
       evaluationScope: isFullProjectQA ? 'FULL_PROJECT_ALL_PORTALS' : 'MILESTONE_SLICE',
       objective: isFullProjectQA
         ? `全项目多端终局合龙总验收（核验整个工作区累计交付的全部后端路由 src/* 与全部前端门户 public/* [${(snapshot.requiredPortalIds ?? []).join(', ')}]。重要准则：① 各业务端的专属功能只需在其所属门户闭环即可——客户问答/转人工在 chat 端(portal-us1/routes-us1)，三栏坐席工作台/结构化交接包/Copilot 三键草稿在 workbench 端(portal-us2/routes-us2)，知识库/离线评测门禁/策略中心在 admin 端(portal-us3/routes-us3)，严禁因为 A 端功能未重复出现在 B 端后台而误判 partial；② 凡涉及跨网外部大模型/第三方商业网关、在无商业凭据沙箱中已通过 /api/health integrations 的 external_sandbox 诚实挂牌且具备本地降级引擎可用闭环的条款，按规则应判为 mocked_pass 而非 partial）`
@@ -1508,6 +1551,7 @@ export class Supervisor {
         upstreamRepos: qaUpstreams,
         allowWebFetch: false,
         maxSteps: 14,
+        signal: signal ?? this.#shutdownAc.signal,
       })
       const qaReceipt = formatAttestationReceipt(qaRes.attestation)
       store.record(run.id, 'attestation', `[独立 QA · ${evaluator.memberName}] ${qaReceipt}`)
@@ -1515,6 +1559,7 @@ export class Supervisor {
       let parsed: {
         verdict?: string
         features?: { id?: string; status?: string; evidence?: string }[]
+        results?: { id?: string; status?: string; evidence?: string }[]
         defects?: string[]
       }
       try {
@@ -1526,7 +1571,8 @@ export class Supervisor {
       }
       const allowedStatus = new Set(['passing', 'mocked_pass', 'partial', 'missing', 'failing'])
       const updates: { id: string; status: 'failing' | 'passing' | 'mocked_pass' | 'partial' | 'missing'; evidence: string }[] = []
-      for (const f of (parsed.features ?? [])) {
+      const evalEntries = Array.isArray(parsed.features) ? parsed.features : (Array.isArray(parsed.results) ? parsed.results : [])
+      for (const f of evalEntries) {
         if (!f.id || !features.some(orig => orig.id === f.id)) continue
         const st = (f.status && allowedStatus.has(f.status) ? f.status : 'partial') as 'failing' | 'passing' | 'mocked_pass' | 'partial' | 'missing'
         updates.push({ id: f.id, status: st, evidence: String(f.evidence ?? '') })
@@ -1535,7 +1581,8 @@ export class Supervisor {
         store.updateFeatureStatuses(run.project_id, snapshot.issueId, updates)
         this.#emit({ type: 'features_updated', projectId: run.project_id, issueId: snapshot.issueId })
       }
-      const latestFeatures = store.listFeatures(run.project_id, snapshot.issueId)
+      const allLatestFeatures = store.listFeatures(run.project_id, snapshot.issueId)
+      const latestFeatures = scopedIds ? allLatestFeatures.filter(f => scopedIds.has(f.id)) : allLatestFeatures
       const passingCount = latestFeatures.filter(f => f.status === 'passing' || f.status === 'mocked_pass').length
       const mockedPassCount = latestFeatures.filter(f => f.status === 'mocked_pass').length
       const incomplete = latestFeatures.filter(f => f.status !== 'passing' && f.status !== 'mocked_pass')
@@ -1549,9 +1596,15 @@ export class Supervisor {
       return { evaluator: evaluator.memberName, verdict, passingCount, totalCount: latestFeatures.length, defects, llmAttestation: qaRes.attestation }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      qualityReport.qaSkippedWarning = `独立 QA 未能完成结构化裁定：${msg.slice(0, 160)}`
-      store.record(run.id, 'gate', `⚠️ 独立 QA 核验降级跳过（解析或调用异常：${msg.slice(0, 160)}）`)
-      return null
+      qualityReport.qaFailureReason = `独立 QA 核验异常（fail-closed）：${msg.slice(0, 200)}`
+      store.record(run.id, 'gate', `❌ 独立 QA 核验异常并按 fail-closed 拦截放行：${msg.slice(0, 200)}`)
+      return {
+        evaluator: evaluator.memberName,
+        verdict: 'FAIL',
+        passingCount: 0,
+        totalCount: features.length,
+        defects: [`独立 QA 执行或裁定解析异常（fail-closed）：${msg.slice(0, 200)}`],
+      }
     }
   }
 
@@ -1622,9 +1675,11 @@ export class Supervisor {
     const reviewer = store.findPeerReviewerConnection(pr.projectId, ['qa', 'engineering'])
     const uiReviewer = store.findPeerReviewerConnection(pr.projectId, ['design'])
     if (!reviewer && !uiReviewer) return
+    const linked = this.#createLinkedAbort(`proposal-review:${pr.proposalId}`)
     let hasBlockingFindings = false
 
-    if (reviewer) {
+    try {
+      if (reviewer) {
       this.#setPresence(reviewer.employeeId, `正在审计方案 v${pr.ordinal}…`, pr.projectId)
       try {
         const qaPersona = store.renderEmployeePersonaPrompt(reviewer.employeeId)
@@ -1651,6 +1706,7 @@ export class Supervisor {
           userPrompt: prompt,
           disableTools: true,
           maxSteps: 1,
+          signal: linked.signal,
         })
         const parsed = this.#parsePeerReviewOutput(res.answer)
         store.saveStageReview(pr.projectId, pr.issueId, {
@@ -1703,6 +1759,7 @@ export class Supervisor {
           userPrompt: uiPrompt,
           disableTools: true,
           maxSteps: 1,
+          signal: linked.signal,
         })
         const parsed = this.#parsePeerReviewOutput(res.answer)
         store.saveStageReview(pr.projectId, pr.issueId, {
@@ -1731,10 +1788,13 @@ export class Supervisor {
     }
 
     // Bounded automatic team alignment: on Proposal v1 with blocking findings, let Product (@Maya) align with reviewers in group chat once!
-    if (pr.ordinal === 1 && hasBlockingFindings) {
+    if (pr.ordinal === 1 && hasBlockingFindings && !linked.signal.aborted) {
       try {
         store.enqueueReviewAlignment(pr.projectId, pr.proposalId, { autoRevise: false })
       } catch { /* non-fatal */ }
+    }
+    } finally {
+      linked.cleanup()
     }
   }
 
@@ -1747,6 +1807,7 @@ export class Supervisor {
     title: string
     content: string
     preferredRoles: string[]
+    signal?: AbortSignal
   }) {
     const store = this.#store
     const reviewer = store.findPeerReviewerConnection(opts.projectId, opts.preferredRoles)
@@ -1776,6 +1837,7 @@ export class Supervisor {
         userPrompt: prompt,
         disableTools: true,
         maxSteps: 1,
+        signal: opts.signal ?? this.#shutdownAc.signal,
       })
       const parsed = this.#parsePeerReviewOutput(res.answer)
       store.saveStageReview(opts.projectId, opts.issueId, {
@@ -1848,6 +1910,7 @@ export class Supervisor {
     const empId = store.employeeIdForMember(run.project_id, run.member_id)
     const kindDesc: Record<string, string> = { plan: '正在联网调研并编制方案…', ui_design: '正在设计界面与流程规范…', review: '正在审查方案漏项…', independent: '正在设计独立测试场景…' }
     this.#setPresence(empId, kindDesc[run.kind] ?? `正在执行 ${run.kind} 分析…`, run.project_id)
+    const linked = this.#createLinkedAbort(run.id)
     try {
       const snapshot=parse<AnalysisSnapshot>(run.snapshot)
       store.assertSourceScopes(run.project_id,snapshot.sources)
@@ -1888,6 +1951,7 @@ export class Supervisor {
             allowWebFetch: isUiDesign ? false : allowNet,
             disableTools: isUiDesign && !hasDesignMcp,
             maxSteps: isUiDesign ? (hasDesignMcp ? 4 : 1) : (bf?.isBrownfield ? 16 : (primaryRepo ? 10 : 4)),
+            signal: linked.signal,
             onDelta: delta => {
               this.#emit({ type: 'analysis_delta', projectId: run.project_id, analysisId: run.id, kind: delta.kind, chunk: delta.chunk, step: delta.step })
             },
@@ -1934,27 +1998,15 @@ export class Supervisor {
             '4. 兼容桌面 1280px 与手机 390px（720px 分屏下无横向溢出、主会话/作业区不被侧栏挤压），保持结构清晰（约 700~1150 行），确保 `</script></body></html>` 完整闭合且内联 JS 100% 零语法错误；',
             '5. 直接输出完整 HTML 代码，不要多余解说。',
           ].filter(Boolean).join('\n')
-          let pRes = await runNativeAgentLoop({
+          const { html, check } = await this.#generateValidatedHtml({
             connection: { ...snapshot.nativeConnection, thinking: false, toolProfile: 'readonly' },
             systemPrompt: '你是顶级 UI/UX 设计师与资深前端架构师，擅长用单文件零外链 HTML/CSS/JS 做出真实状态驱动、三端跨端联动的生产级交互原型。严禁写只弹 Toast 的假交互，直接输出完整闭合的 <!doctype html> 文档。',
             userPrompt: protoPrompt,
-            disableTools: true,
-            maxSteps: 1,
+            retrySystemPrompt: '你是资深前端原型师。请重新输出一版紧凑（≤340行、≤16KB）、CSS 单行压缩、所有三端切换与语音/点赞点踩交互均可点击且 </script></body></html> 完整闭合的 <!doctype html> 文档。',
+            retryPromptPrefix: '【修复要求】上一版失败原因：',
+            onRetry: reason => this.#setPresence(empId, `检测到原型语法/闭合问题（${reason}），正在紧凑重绘…`, run.project_id),
+            signal: linked.signal,
           })
-          let html = extractHtmlDocument(pRes.answer)
-          let check = validatePrototypeHtml(html)
-          if (!check.ok) {
-            this.#setPresence(empId, `检测到原型语法/闭合问题（${check.reason}），正在紧凑重绘…`, run.project_id)
-            pRes = await runNativeAgentLoop({
-              connection: { ...snapshot.nativeConnection, thinking: false, toolProfile: 'readonly' },
-              systemPrompt: '你是资深前端原型师。请重新输出一版紧凑（≤340行、≤16KB）、CSS 单行压缩、所有三端切换与语音/点赞点踩交互均可点击且 </script></body></html> 完整闭合的 <!doctype html> 文档。',
-              userPrompt: `${protoPrompt}\n\n【修复要求】上一版失败原因：${check.reason}。请精简 CSS 与模拟数据，确保完整闭合 </html> 且内联 JS 100% 无语法错误！`,
-              disableTools: true,
-              maxSteps: 1,
-            })
-            html = extractHtmlDocument(pRes.answer)
-            check = validatePrototypeHtml(html)
-          }
           if (html && check.ok) {
             const title = `${projName} · 三端一体交互原型（客户 / 坐席 / 运营后台）`
             const saved = store.saveUIPrototype({
@@ -1992,6 +2044,7 @@ export class Supervisor {
         output:'',detail:error instanceof Error?error.message:String(error)})
       this.#emit({ type: 'analysis_status', projectId: run.project_id, analysisId: run.id, state })
     } finally {
+      linked.cleanup()
       this.#clearPresence(empId)
     }
   }
@@ -2000,6 +2053,7 @@ export class Supervisor {
     const empPolicy = this.#store.getEmployeePolicy(job.employeeId)
     const allowWeb = (job.kind === 'competitor_watch' || job.kind === 'custom_watch') && empPolicy.webAccess
     this.#setPresence(job.employeeId, `正在主动巡检：${job.title}`, job.projectId)
+    const linked = this.#createLinkedAbort(`proactive:${job.id}`)
     try {
       const promptLines = [
         `你是 Bench 工作室的专属 Person Agent 数字员工 ${job.employeeName}（${job.roleTitle}）。`,
@@ -2021,6 +2075,7 @@ export class Supervisor {
         allowWebFetch: allowWeb,
         disableTools: !allowWeb,
         maxSteps: allowWeb ? 4 : 1,
+        signal: linked.signal,
         onEvent: (kind, body) => {
           if (kind === 'tool_call') {
             this.#setPresence(job.employeeId, `巡检中 · ${String(body ?? '').slice(0, 48)}`, job.projectId)
@@ -2058,6 +2113,7 @@ export class Supervisor {
       })
       this.#emit({ type: 'proactive_done', projectId: job.projectId, employeeId: job.employeeId, jobId: job.id, ok: false })
     } finally {
+      linked.cleanup()
       this.#clearPresence(job.employeeId)
     }
   }
@@ -2067,6 +2123,7 @@ export class Supervisor {
       ? `正在回应评审并对齐方案 v${ho.proposalOrdinal}…`
       : `正在接力回应${ho.fromMemberName ? ' @' + ho.fromMemberName : '同事'}…`
     this.#setPresence(ho.employeeId, label, ho.projectId)
+    const linked = this.#createLinkedAbort(`handoff:${ho.id}`)
     try {
       if (ho.kind === 'review_align') {
         const revText = ho.reviews.map(r => {
@@ -2094,6 +2151,7 @@ export class Supervisor {
           userPrompt: prompt,
           disableTools: true,
           maxSteps: 1,
+          signal: linked.signal,
         })
         const answer = res.answer.trim()
         const posted = this.#store.postProjectNote(ho.projectId, `__AGENT__:align:团队评审对齐 (v${ho.proposalOrdinal})\n${answer}`, ho.toMemberId)
@@ -2142,6 +2200,7 @@ export class Supervisor {
         allowWebFetch: ho.depth === 1,
         disableTools: ho.depth >= 2,
         maxSteps: ho.depth === 1 ? 3 : 1,
+        signal: linked.signal,
       })
       const badgeTitle = ho.fromMemberName ? `接力回应 @${ho.fromMemberName}` : '同事接力回应'
       const posted = this.#store.postProjectNote(ho.projectId, `__AGENT__:handoff:${badgeTitle}\n${res.answer.trim()}`, ho.toMemberId)
@@ -2152,12 +2211,14 @@ export class Supervisor {
       this.#store.finishTeamHandoff(ho.id, { ok: false, detail })
       this.#emit({ type: 'handoff_done', projectId: ho.projectId, handoffId: ho.id, kind: ho.kind, ok: false })
     } finally {
+      linked.cleanup()
       this.#clearPresence(ho.employeeId)
     }
   }
 
   async #runProductResearchSession(rs: NonNullable<ReturnType<TeamStore['claimProductResearchSession']>>) {
     this.#setPresence(rs.prodEmployeeId, `正在执行 Stage 0 行业与竞品调研…`, rs.projectId)
+    const linked = this.#createLinkedAbort(`research:${rs.id}`)
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
@@ -2220,33 +2281,15 @@ export class Supervisor {
         mcpPool,
         allowWebFetch: false,
         maxSteps: mcpPool && mcpPool.listExposedTools().length ? 5 : 2,
+        signal: linked.signal,
       })
 
-      const cleaned = res.answer.replace(/<\/?[|｜]{2}DSML[|｜]{2}[^>]*>/g, '').trim()
-      const fenced = cleaned.match(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/i)
-      const jsonCandidates: string[] = []
-      if (fenced?.[1]) jsonCandidates.push(fenced[1].trim())
-      const cIdx = cleaned.indexOf('"competitors"')
-      if (cIdx > 0) {
-        const sb = cleaned.lastIndexOf('{', cIdx)
-        const eb = cleaned.lastIndexOf('}')
-        if (sb >= 0 && eb > sb) jsonCandidates.push(cleaned.slice(sb, eb + 1))
-      }
-      const fb = cleaned.indexOf('{')
-      const lb = cleaned.lastIndexOf('}')
-      if (fb >= 0 && lb > fb) jsonCandidates.push(cleaned.slice(fb, lb + 1))
-
       type RawComp = Record<string, unknown>
-      let parsed: { summary?: string; competitors?: RawComp[]; gaps?: unknown[]; reportMarkdown?: string } | null = null
-      for (const cand of jsonCandidates) {
-        try {
-          const obj = JSON.parse(cand.replace(/,\s*([}\]])/g, '$1')) as { summary?: string; competitors?: RawComp[]; gaps?: unknown[]; reportMarkdown?: string }
-          if (obj && (obj.summary || obj.reportMarkdown || Array.isArray(obj.competitors))) {
-            parsed = obj
-            break
-          }
-        } catch { /* try next */ }
-      }
+      const parsed = extractStructuredJson<{ summary?: string; competitors?: RawComp[]; gaps?: unknown[]; reportMarkdown?: string }>(
+        res.answer,
+        ['competitors'],
+        obj => Boolean(obj.summary || obj.reportMarkdown || Array.isArray(obj.competitors)),
+      )
       if (!parsed) throw new Error('未能从模型输出中提取合法的调研 JSON')
 
       const competitors = Array.isArray(parsed.competitors)
@@ -2325,6 +2368,7 @@ export class Supervisor {
       })
       this.#emit({ type: 'research_done', projectId: rs.projectId, sessionId: rs.id, ok: false })
     } finally {
+      linked.cleanup()
       if (mcpPool) await mcpPool.closeAll().catch(() => {})
       this.#clearPresence(rs.prodEmployeeId)
     }
@@ -2333,6 +2377,7 @@ export class Supervisor {
   async #runCapabilityDiscovery(cd: NonNullable<ReturnType<TeamStore['claimCapabilityDiscoveryRun']>>) {
     const isDeepDive = Boolean(cd.focus)
     this.#setPresence(cd.prodEmployeeId, isDeepDive ? `正在对抗式深挖「${cd.focus.slice(0, 24)}」遗漏功能…` : `正在按 3 端 × 5 维穷举领域功能全景清单…`, cd.projectId)
+    const linked = this.#createLinkedAbort(`capdisc:${cd.id}`)
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
@@ -2372,29 +2417,14 @@ export class Supervisor {
         mcpPool,
         allowWebFetch: false,
         maxSteps: mcpPool && mcpPool.listExposedTools().length ? 3 : 1,
+        signal: linked.signal,
       })
 
-      const cleaned = res.answer.replace(/<\/?[|｜]{2}DSML[|｜]{2}[^>]*>/g, '').trim()
-      const fenced = cleaned.match(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/i)
-      const candidates: string[] = []
-      if (fenced?.[1]) candidates.push(fenced[1].trim())
-      const cIdx = cleaned.indexOf('"capabilities"')
-      if (cIdx > 0) {
-        const sb = cleaned.lastIndexOf('{', cIdx)
-        const eb = cleaned.lastIndexOf('}')
-        if (sb >= 0 && eb > sb) candidates.push(cleaned.slice(sb, eb + 1))
-      }
-      const fb = cleaned.indexOf('{')
-      const lb = cleaned.lastIndexOf('}')
-      if (fb >= 0 && lb > fb) candidates.push(cleaned.slice(fb, lb + 1))
-
-      let parsed: { summary?: string; capabilities?: Record<string, unknown>[] } | null = null
-      for (const cand of candidates) {
-        try {
-          const obj = JSON.parse(cand.replace(/,\s*([}\]])/g, '$1')) as { summary?: string; capabilities?: Record<string, unknown>[] }
-          if (obj && Array.isArray(obj.capabilities)) { parsed = obj; break }
-        } catch { /* next */ }
-      }
+      const parsed = extractStructuredJson<{ summary?: string; capabilities?: Record<string, unknown>[] }>(
+        res.answer,
+        ['capabilities'],
+        obj => Array.isArray(obj.capabilities),
+      )
       if (!parsed || !parsed.capabilities?.length) throw new Error('未能从模型输出中提取有效的能力清单 JSON')
 
       const caps = parsed.capabilities.map(c => ({
@@ -2422,6 +2452,7 @@ export class Supervisor {
       this.#store.finishCapabilityDiscoveryRun(cd.id, { ok: false, summary: `功能全景发现失败：${detail.slice(0, 300)}` })
       this.#emit({ type: 'capability_discovery_done', projectId: cd.projectId, runId: cd.id, ok: false })
     } finally {
+      linked.cleanup()
       if (mcpPool) await mcpPool.closeAll().catch(() => {})
       this.#clearPresence(cd.prodEmployeeId)
     }
@@ -2429,6 +2460,7 @@ export class Supervisor {
 
   async #runClarificationSession(cl: NonNullable<ReturnType<TeamStore['claimClarificationSession']>>) {
     this.#setPresence(cl.prodEmployeeId, `正在做 Gate 0 需求拆解并准备多维澄清单…`, cl.projectId)
+    const linked = this.#createLinkedAbort(`clarify:${cl.id}`)
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
@@ -2486,6 +2518,7 @@ export class Supervisor {
         mcpPool,
         allowWebFetch: false,
         maxSteps: mcpPool && mcpPool.listExposedTools().length ? 4 : 1,
+        signal: linked.signal,
       })
 
       type ClQuestion = {
@@ -2500,26 +2533,11 @@ export class Supervisor {
       const allowedKinds = new Set(['ux_paradigm', 'ux_density', 'ux_trust', 'scale', 'deploy', 'scope', 'business', 'integration', 'policy'])
       let analysisSummary = '已梳理出影响 PRD 方向与架构定标的核心分叉，请确认后进入 6 层活体 PRD 生成。'
       let questions: ClQuestion[] = []
-      const cleaned = res.answer.replace(/<\/?[|｜]{2}DSML[|｜]{2}[^>]*>/g, '').trim()
-      const fenced = cleaned.match(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/i)
-      const jsonCandidates: string[] = []
-      if (fenced?.[1]) jsonCandidates.push(fenced[1].trim())
-      const qIdx = cleaned.indexOf('"questions"')
-      if (qIdx > 0) {
-        const startBrace = cleaned.lastIndexOf('{', qIdx)
-        const endBrace = cleaned.lastIndexOf('}')
-        if (startBrace >= 0 && endBrace > startBrace) jsonCandidates.push(cleaned.slice(startBrace, endBrace + 1))
-      }
-      const fb = cleaned.indexOf('{')
-      const lb = cleaned.lastIndexOf('}')
-      if (fb >= 0 && lb > fb) jsonCandidates.push(cleaned.slice(fb, lb + 1))
-      let parsed: { analysisSummary?: string; questions?: Record<string, unknown>[] } | null = null
-      for (const cand of jsonCandidates) {
-        try {
-          parsed = JSON.parse(cand.replace(/,\s*([}\]])/g, '$1')) as { analysisSummary?: string; questions?: Record<string, unknown>[] }
-          if (parsed && Array.isArray(parsed.questions)) break
-        } catch { /* try next candidate */ }
-      }
+      const parsed = extractStructuredJson<{ analysisSummary?: string; questions?: Record<string, unknown>[] }>(
+        res.answer,
+        ['questions'],
+        obj => Array.isArray(obj.questions),
+      )
       if (!parsed) throw new Error('未能从模型输出中提取合法的澄清 JSON')
       if (parsed.analysisSummary) analysisSummary = String(parsed.analysisSummary).slice(0, 600)
       if (Array.isArray(parsed.questions)) {
@@ -2568,6 +2586,7 @@ export class Supervisor {
       })
       this.#emit({ type: 'clarification_ready', projectId: cl.projectId, sessionId: cl.id, ok: false })
     } finally {
+      linked.cleanup()
       await mcpPool?.closeAll()
       this.#clearPresence(cl.prodEmployeeId)
     }
@@ -2575,6 +2594,7 @@ export class Supervisor {
 
   async #runArchClarification(ac: NonNullable<ReturnType<TeamStore['claimArchClarification']>>) {
     this.#setPresence(ac.engEmployeeId, `${ac.engMemberName} 正在按本项目 PRD 动态生成架构选型澄清单与总流程图…`, ac.projectId)
+    const linked = this.#createLinkedAbort(`archclarify:${ac.id}`)
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
@@ -2673,21 +2693,14 @@ export class Supervisor {
         mcpPool,
         allowWebFetch: false,
         maxSteps: mcpPool && mcpPool.listExposedTools().length ? 3 : 1,
+        signal: linked.signal,
       })
 
-      const cleaned = res.answer
-        .replace(/<\/?[|｜]{2}DSML[|｜]{2}[^>]*>/g, '')
-        .trim()
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/```\s*$/i, '')
-        .trim()
-      const fb = cleaned.indexOf('{')
-      const lb = cleaned.lastIndexOf('}')
-      const rawJson = fb >= 0 && lb > fb ? cleaned.slice(fb, lb + 1) : cleaned
-      const parsed = parseRelaxedJson(rawJson) as {
+      const parsed = extractStructuredJson<{
         questions?: Record<string, unknown>[]
         masterFlow?: Record<string, unknown>
-      }
+      }>(res.answer, ['questions', 'masterFlow'])
+      if (!parsed) throw new Error('未能从模型输出中提取合法的架构选型澄清 JSON')
 
       const rawQs = Array.isArray(parsed?.questions) ? parsed.questions : []
       const usedKeys = new Set<string>()
@@ -2865,6 +2878,7 @@ export class Supervisor {
       })
       this.#emit({ type: 'arch_clarification_ready', projectId: ac.projectId, sessionId: ac.id, ok: false })
     } finally {
+      linked.cleanup()
       await mcpPool?.closeAll()
       this.#clearPresence(ac.engEmployeeId)
     }
@@ -2876,6 +2890,7 @@ export class Supervisor {
     const specListText = rt.specialists.map(s => `${s.icon} ${s.name}`).join(' · ')
     const activeEmpId = isProductBoard ? rt.prodEmployeeId : rt.engEmployeeId
     this.#setPresence(activeEmpId, isProductBoard ? `产品专家团正在审视商业闭环与 MVP 范围…` : `特邀架构专家团正在执行 5 维架构红队压测…`, rt.projectId)
+    const linked = this.#createLinkedAbort(`redteam:${rt.id}`)
     const mcpConfigs = this.#store.listMCPServers().filter(s => s.enabled)
     const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
     if (mcpPool) {
@@ -2959,19 +2974,17 @@ export class Supervisor {
         mcpPool,
         allowWebFetch: false,
         maxSteps: mcpPool && mcpPool.listExposedTools().length ? 4 : 1,
+        signal: linked.signal,
       })
 
       type RtFinding = { specialist: string; dimension: string; severity: 'high' | 'medium' | 'low'; title: string; detail: string }
       let findings: RtFinding[] = []
       let summary = isProductBoard ? '已完成 Gate 1 产品专家团 4 维评审。' : '已完成 Gate 2 5 维架构专家红队压测。'
-      try {
-        const cleaned = beat1.answer.replace(/<\/?[|｜]{2}DSML[|｜]{2}[^>]*>/g, '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim()
-        const fb = cleaned.indexOf('{')
-        const lb = cleaned.lastIndexOf('}')
-        const parsed = JSON.parse((fb >= 0 && lb > fb ? cleaned.slice(fb, lb + 1) : cleaned).replace(/,\s*([}\]])/g, '$1')) as { summary?: string; findings?: Record<string, unknown>[] }
-        if (parsed.summary) summary = String(parsed.summary).slice(0, 400)
-        if (Array.isArray(parsed.findings)) {
-          findings = parsed.findings.slice(0, 8).map(f => ({
+      const parsedBeat1 = extractStructuredJson<{ summary?: string; findings?: Record<string, unknown>[] }>(beat1.answer, ['findings'])
+      if (parsedBeat1) {
+        if (parsedBeat1.summary) summary = String(parsedBeat1.summary).slice(0, 400)
+        if (Array.isArray(parsedBeat1.findings)) {
+          findings = parsedBeat1.findings.slice(0, 8).map(f => ({
             specialist: String(f.specialist ?? (isProductBoard ? '产品专家' : '架构专家')).slice(0, 60),
             dimension: String(f.dimension ?? (isProductBoard ? '产品审查' : '架构审查')).slice(0, 30),
             severity: (f.severity === 'high' || f.severity === 'low' ? f.severity : 'medium') as 'high' | 'medium' | 'low',
@@ -2979,7 +2992,7 @@ export class Supervisor {
             detail: String(f.detail ?? '').slice(0, 600),
           }))
         }
-      } catch {
+      } else {
         summary = beat1.answer.trim().slice(0, 500)
       }
 
@@ -3031,6 +3044,7 @@ export class Supervisor {
           userPrompt: prodDecisionPrompt,
           disableTools: true,
           maxSteps: 1,
+          signal: linked.signal,
         })
 
         const decisionText = beat2.answer.trim()
@@ -3151,6 +3165,7 @@ export class Supervisor {
         userPrompt: adrPrompt,
         disableTools: true,
         maxSteps: 1,
+        signal: linked.signal,
       })
 
       const adrText = beat2.answer.trim()
@@ -3191,27 +3206,15 @@ export class Supervisor {
           '4. View 3 展示核心表 ER 与可执行 PostgreSQL DDL + 代码仓目录树；View 4 展示容器拓扑与 MVP→Growth→Enterprise 演进对比；',
           '5. 确保 `</script></body></html>` 完整闭合且内联 JS 100% 零语法错误！直接输出完整 HTML。',
         ].filter(Boolean).join('\n')
-        let pRes = await runNativeAgentLoop({
+        const { html: pHtml, check: pCheck } = await this.#generateValidatedHtml({
           connection: { ...rt.engConnection, thinking: false, toolProfile: 'readonly' },
           systemPrompt: `你是首席系统架构师与信息图可视化专家，正在为「${projName}」绘制 5 层可点击钻取商用架构全景图。严禁出现 Bench Vault 字样，钻取抽屉必须带真实 API 路径、表名、ms 预算与 ADR 编号。直接返回完整闭合的 <!doctype html> 代码。`,
           userPrompt: panoPrompt,
-          disableTools: true,
-          maxSteps: 1,
+          retrySystemPrompt: `请输出紧凑（≤450行）、完整闭合 </html>、零语法错且钻取抽屉带真实 API/表名/ADR 的「${projName}」5 层架构全景图 HTML。`,
+          retryPromptPrefix: '【修复要求】上一版失败原因：',
+          signal: linked.signal,
         })
-        let pHtml = extractHtmlDocument(pRes.answer)
-        let pCheck = validatePrototypeHtml(pHtml)
-        if (!pCheck.ok) {
-          pRes = await runNativeAgentLoop({
-            connection: { ...rt.engConnection, thinking: false, toolProfile: 'readonly' },
-            systemPrompt: `请输出紧凑（≤450行）、完整闭合 </html>、零语法错且钻取抽屉带真实 API/表名/ADR 的「${projName}」5 层架构全景图 HTML。`,
-            userPrompt: `${panoPrompt}\n\n【修复要求】上一版失败原因：${pCheck.reason}。请精简 CSS 确保完整闭合且 JS 零语法错！`,
-            disableTools: true,
-            maxSteps: 1,
-          })
-          pHtml = extractHtmlDocument(pRes.answer)
-          pCheck = validatePrototypeHtml(pHtml)
-        }
-        if (pHtml && pCheck.ok) {
+        if (pHtml && pCheck.ok && !linked.signal.aborted) {
           const savedPano = this.#store.saveUIPrototype({
             projectId: rt.projectId,
             employeeId: rt.engEmployeeId,
@@ -3255,6 +3258,7 @@ export class Supervisor {
       })
       this.#emit({ type: 'redteam_done', projectId: rt.projectId, sessionId: rt.id, ok: false, targetKind: rt.targetKind })
     } finally {
+      linked.cleanup()
       await mcpPool?.closeAll()
       this.#clearPresence(activeEmpId)
     }
@@ -3263,7 +3267,9 @@ export class Supervisor {
   async #executeChatDelegation(
     job: NonNullable<ReturnType<TeamStore['claimReply']>>,
     delegation: ParsedDelegation,
+    signal?: AbortSignal,
   ): Promise<{ note: string; action?: ChatAction } | null> {
+    if (signal?.aborted) return null
     const targetProjectId = delegation.projectId || job.projectId || null
     const policy = this.#store.getEmployeePolicy(job.employeeId)
     const empName = String(job.driver?.name ?? '该员工')
@@ -3311,27 +3317,16 @@ export class Supervisor {
         '5. **严格控制体量在 420 行 / 18 KB 以内**（CSS 紧凑单行规则、精简重复数据），确保 `</script></body></html>` 完整闭合且 JS 零语法错误，严禁因过长被截断！',
         '6. 直接输出 HTML 代码，不要输出冗长解说。',
       ].filter(Boolean).join('\n')
-      let res = await runNativeAgentLoop({
+      const { html } = await this.#generateValidatedHtml({
         connection: { ...job.nativeConnection, thinking: false, toolProfile: 'readonly' },
         systemPrompt: '你是顶级产品 UI 设计师与前端原型师，擅长用紧凑精炼的纯 HTML/CSS/JS（<16KB）打造克制高审、真可点击试玩的双端交互原型。直接返回完整闭合的 <!doctype html> 代码。',
         userPrompt: protoPrompt,
-        disableTools: true,
-        maxSteps: 1,
+        retrySystemPrompt: '你是资深前端原型师。上一版输出超长导致截断或 JS 语法错，请重新输出一版极其紧凑（≤ 300 行、≤ 14 KB）、CSS 单行压缩、所有按钮与状态切换 100% 可点击且 </script></body></html> 完整闭合的 <!doctype html> 文档。',
+        retryPromptPrefix: '【重要修复要求】上一版失败原因：',
+        onRetry: reason => this.#setPresence(job.employeeId, `检测到原型代码问题（${reason}），正在紧凑重绘修复…`, targetProjectId),
+        signal,
       })
-      let html = extractHtmlDocument(res.answer)
-      let check = validatePrototypeHtml(html)
-      if (!check.ok) {
-        this.#setPresence(job.employeeId, `检测到原型代码问题（${check.reason}），正在紧凑重绘修复…`, targetProjectId)
-        res = await runNativeAgentLoop({
-          connection: { ...job.nativeConnection, thinking: false, toolProfile: 'readonly' },
-          systemPrompt: '你是资深前端原型师。上一版输出超长导致截断或 JS 语法错，请重新输出一版极其紧凑（≤ 300 行、≤ 14 KB）、CSS 单行压缩、所有按钮与状态切换 100% 可点击且 </script></body></html> 完整闭合的 <!doctype html> 文档。',
-          userPrompt: `${protoPrompt}\n\n【重要修复要求】上一版失败原因：${check.reason}。请大幅精简 CSS 空格与模拟数据条数（每列表 3 条即可），确保完整闭合 </html> 且内联 <script> 语法 100% 合法、首屏立即渲染完整数据与交互事件！`,
-          disableTools: true,
-          maxSteps: 1,
-        })
-        html = extractHtmlDocument(res.answer)
-        check = validatePrototypeHtml(html)
-      }
+      if (signal?.aborted) return null
       const saved = this.#store.saveUIPrototype({
         projectId: targetProjectId,
         employeeId: job.employeeId,
@@ -3417,27 +3412,16 @@ export class Supervisor {
         '3. **严格控制体量在 380 行 / 17 KB 以内**（CSS 紧凑单行、钻取详情用紧凑 JSON 字典驱动），确保 `</script></body></html>` 完整闭合且 JS 零语法错误，严禁被截断！',
         '4. 直接输出 HTML 代码，不要输出冗长解说。',
       ].filter(Boolean).join('\n')
-      let res = await runNativeAgentLoop({
+      const { html, check } = await this.#generateValidatedHtml({
         connection: { ...job.nativeConnection, thinking: false, toolProfile: 'readonly' },
         systemPrompt: '你是首席系统架构师与信息图可视化专家，擅长用紧凑纯 HTML/CSS/JS（<16KB）输出商业级可点击钻取的全景架构图。直接返回完整闭合的 <!doctype html> 代码。',
         userPrompt: archPrompt,
-        disableTools: true,
-        maxSteps: 1,
+        retrySystemPrompt: '你是首席架构师与前端工程师。上一版输出超长导致截断或 JS 语法错，请重新输出一版极其紧凑（≤ 300 行、≤ 14 KB）、CSS 单行压缩、所有模块可点击钻取且 </script></body></html> 完整闭合的 <!doctype html> 架构全景图。',
+        retryPromptPrefix: '【重要修复要求】上一版失败原因：',
+        onRetry: reason => this.#setPresence(job.employeeId, `检测到架构图代码问题（${reason}），正在紧凑重绘修复…`, targetProjectId),
+        signal,
       })
-      let html = extractHtmlDocument(res.answer)
-      let check = validatePrototypeHtml(html)
-      if (!check.ok) {
-        this.#setPresence(job.employeeId, `检测到架构图代码问题（${check.reason}），正在紧凑重绘修复…`, targetProjectId)
-        res = await runNativeAgentLoop({
-          connection: { ...job.nativeConnection, thinking: false, toolProfile: 'readonly' },
-          systemPrompt: '你是首席架构师与前端工程师。上一版输出超长导致截断或 JS 语法错，请重新输出一版极其紧凑（≤ 300 行、≤ 14 KB）、CSS 单行压缩、所有模块可点击钻取且 </script></body></html> 完整闭合的 <!doctype html> 架构全景图。',
-          userPrompt: `${archPrompt}\n\n【重要修复要求】上一版失败原因：${check.reason}。请大幅精简 CSS 空格，用紧凑数据对象渲染模块与钻取抽屉，确保完整闭合 </html> 且内联 <script> 语法 100% 合法！`,
-          disableTools: true,
-          maxSteps: 1,
-        })
-        html = extractHtmlDocument(res.answer)
-        check = validatePrototypeHtml(html)
-      }
+      if (signal?.aborted) return null
       const saved = this.#store.saveUIPrototype({
         projectId: targetProjectId,
         employeeId: job.employeeId,
@@ -3471,6 +3455,7 @@ export class Supervisor {
     }
 
     if (delegation.action === 'revise_proposal' && targetProjectId) {
+      if (signal?.aborted) return null
       const bd = this.#store.board(targetProjectId)
       const pendingProp = bd.proposals.find(p => p.status === 'pending')
       if (!pendingProp) return { note: `⚠️ 项目 \`${targetProjectId}\` 当前没有待确认的方案可修订。` }
@@ -3486,6 +3471,7 @@ export class Supervisor {
     }
 
     if (delegation.action === 'align_reviews' && targetProjectId) {
+      if (signal?.aborted) return null
       const bd = this.#store.board(targetProjectId)
       const pendingProp = bd.proposals.find(p => p.status === 'pending')
       if (!pendingProp) return { note: `⚠️ 项目 \`${targetProjectId}\` 当前没有待审方案。` }
@@ -3501,7 +3487,8 @@ export class Supervisor {
   }
 
   async #reply(job:NonNullable<ReturnType<TeamStore['claimReply']>>) {
-    const replyAc = new AbortController()
+    const linkedReply = this.#createLinkedAbort(undefined)
+    const replyAc = linkedReply.ac
     this.#replyAborts.set(job.id, replyAc)
     this.#setPresence(job.employeeId, job.projectId ? '正在群聊中回复并查阅资料…' : '正在私聊中回复并查阅资料…', job.projectId)
     try {
@@ -3510,7 +3497,7 @@ export class Supervisor {
         const repos = job.projectId ? this.#store.listRepositories(job.projectId) : []
         const primaryRepo = repos[0]?.directory && existsSync(repos[0].directory) ? repos[0].directory : undefined
         const empPolicy = this.#store.getEmployeePolicy(job.employeeId)
-        const mcpConfigs = this.#mergeEmployeeMCPs(job.employeeId, primaryRepo)
+        const mcpConfigs = this.#mergeEmployeeMCPs(job.employeeId, primaryRepo, job.projectId, primaryRepo)
         const chatRepoInst = this.#projectRepoInstructionsPrompt(job.projectId, primaryRepo)
         const chatSkillExpansion = expandSkillMentionsInText(job.prompt, primaryRepo)
         const mcpPool = mcpConfigs.length ? new MCPPool() : undefined
@@ -3551,17 +3538,21 @@ export class Supervisor {
       let finalText = parsed.text
       const actions = [...parsed.actions]
       if (delegateParsed.delegation) {
+        if (replyAc.signal.aborted) return
         try {
-          const delegated = await this.#executeChatDelegation(job, delegateParsed.delegation)
+          const delegated = await this.#executeChatDelegation(job, delegateParsed.delegation, replyAc.signal)
+          if (replyAc.signal.aborted) return
           if (delegated) {
             finalText = `${finalText}\n\n${delegated.note}`
             if (delegated.action) actions.unshift(delegated.action)
           }
         } catch (err) {
+          if (replyAc.signal.aborted) return
           const msg = err instanceof Error ? err.message : String(err)
           finalText = `${finalText}\n\n⚠️ 委派执行失败：${msg.slice(0, 200)}`
         }
       }
+      if (replyAc.signal.aborted) return
       const savedTitles: string[] = []
       const savedOwnerTitles: string[] = []
       if (memParsed.memories.length) {
@@ -3626,6 +3617,7 @@ export class Supervisor {
       this.#store.settleReply(job.id,'failed',detail)
       this.#emit({ type: 'reply_done', projectId: job.projectId, messageId: job.id, state: 'failed', text: detail, actions: [] })
     } finally {
+      linkedReply.cleanup()
       this.#replyAborts.delete(job.id)
       this.#clearPresence(job.employeeId)
     }

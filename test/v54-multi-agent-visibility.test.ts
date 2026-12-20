@@ -174,6 +174,9 @@ test('v54: demo seed populates multi-agent capabilities, reviews, reply_meta, an
     for (const file of uiFiles) {
       const text = readFileSync(join(process.cwd(), 'src', 'ui', file), 'utf8')
       assert.ok(!/\sstyle\s*=/.test(text), `${file} must contain zero inline style= attributes (strict CSP)`)
+      if (file.endsWith('.js')) {
+        assert.ok(!/\.style\./.test(text), `${file} must contain zero .style. mutations (strict CSP)`)
+      }
     }
 
     const appJs = readFileSync(join(process.cwd(), 'src', 'ui', 'app.js'), 'utf8')
@@ -222,6 +225,8 @@ test('v55: extractOfficeSceneSnapshot maps roles into architectural zones, hando
   assert.equal(snap.handoffs.length, 1)
   assert.equal(snap.handoffs[0].fromId, 'm1')
   assert.equal(snap.handoffs[0].toId, 'm2')
+  assert.equal(typeof snap.handoffs[0].label, 'string')
+  assert.ok(snap.handoffs[0].label.length > 0)
 })
 
 test('v55: renderInlineMarkdown preserves balanced <code> tags around @mentions and EN i18n covers dynamic replies/composer', async () => {
@@ -247,5 +252,8 @@ test('v55: renderInlineMarkdown preserves balanced <code> tags around @mentions 
   for (const s of samplePhrases) {
     const out = translatePhraseToEn(s)
     assert.ok(!/[\u4e00-\u9fff]/.test(out), `Expected full EN translation for "${s}", got "${out}"`)
+  }
+  for (const enPhrase of ['Ask Approval', 'High Catches: 2', 'Relay']) {
+    assert.equal(translatePhraseToEn(enPhrase), enPhrase)
   }
 })

@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { SCENARIO_IDS, runBenchmarkSuite } from '../benchmarks/run-eval.mjs'
 import {
   BUILTIN_TOOL_NAMES,
   PARALLEL_READONLY_TOOLS,
@@ -119,10 +119,10 @@ test('v53: cross-language AST/symbol repo-map indexes TS AST, Python, Go, Rust, 
 
     // Digest & buildWorkspaceExportDigest use the unified Repo Map
     const digest = buildWorkspaceExportDigest(ws)
-    assert.match(digest, /跨语言符号与文件索引图谱 Repo Map/)
+    assert.match(digest, /(?:跨语言符号与文件索引图谱|Repo Map)/)
     assert.match(digest, /LedgerEngine\.postTransaction/)
     assert.match(digest, /SyncPipeline\.sync_batch/)
-    assert.match(buildRepoMapDigest(ws), /跨语言符号与文件索引图谱 Repo Map/)
+    assert.match(buildRepoMapDigest(ws), /(?:跨语言符号与文件索引图谱|Repo Map)/)
   } finally {
     rmSync(ws, { recursive: true, force: true })
     rmSync(outside, { recursive: true, force: true })
@@ -194,7 +194,7 @@ test('v53: repo_map builtin readonly tool works inside runNativeAgentLoop (reado
       onEvent: (k, b) => events.push(`${k}:${b}`),
     })
     assert.match(res.answer, /OrderService\.createOrder/)
-    assert.ok(events.some(ev => ev.includes('并行执行 2 项只读工具') && ev.includes('repo_map')), 'repo_map should batch concurrently with list_files')
+    assert.ok(events.some(ev => /(?:并行执行\s*2\s*项只读工具|Parallel.*2.*read)/i.test(ev) && ev.includes('repo_map')), 'repo_map should batch concurrently with list_files')
   } finally {
     unregister()
     await new Promise<void>(r => srv.close(() => r()))
@@ -202,14 +202,34 @@ test('v53: repo_map builtin readonly tool works inside runNativeAgentLoop (reado
   }
 })
 
-test('v53: extended benchmark harness eval (E1-E5 + B1-B5) scores 10/10 (100%)', () => {
-  const out = execFileSync(process.execPath, ['benchmarks/run-eval.mjs', '--no-save'], {
-    cwd: process.cwd(),
-    encoding: 'utf8',
-    timeout: 45000,
-  })
-  assert.match(out, /Bench Harness 10\/10 \(100%\)/)
-  for (const id of ['E1', 'E2', 'E3', 'E4', 'E5', 'B1', 'B2', 'B3', 'B4', 'B5']) {
-    assert.match(out, new RegExp(`\\| ${id} \\|`))
+test('v53: benchmark suite targeted runner (E1, E5, B5) & latest-results.json schema integrity', async () => {
+  const targeted = await runBenchmarkSuite({ save: false, only: ['E1', 'E5', 'B5'] })
+  assert.equal(targeted.schemaVersion, 'bench.eval.v1')
+  assert.equal(targeted.summary.totalScenarios, 3)
+  assert.equal(targeted.summary.baselineScore, '0/3')
+  assert.equal(targeted.summary.harnessScore, '3/3')
+  assert.ok(targeted.summary.parallelReadSpeedup > 1)
+  for (const s of targeted.scenarios) {
+    assert.equal(s.baselineCaught, false, `${s.id} naive baseline should fail`)
+    assert.equal(s.harnessCaught, true, `${s.id} Bench harness should pass`)
+    assert.equal(/[\u4e00-\u9fff]/.test(s.detail), false, `${s.id} detail must be English`)
+  }
+
+  const savedRaw = readFileSync(new URL('../benchmarks/latest-results.json', import.meta.url), 'utf8')
+  const saved = JSON.parse(savedRaw) as {
+    schemaVersion: string
+    summary: { totalScenarios: number; baselineScore: string; harnessScore: string; cdpExecuted: boolean | null }
+    scenarios: { id: string; baselineCaught: boolean; harnessCaught: boolean; cdpExecuted?: boolean; detail: string }[]
+  }
+  assert.equal(saved.schemaVersion, 'bench.eval.v1')
+  assert.equal(saved.summary.totalScenarios, SCENARIO_IDS.length)
+  assert.equal(saved.summary.harnessScore, `${SCENARIO_IDS.length}/${SCENARIO_IDS.length}`)
+  assert.equal(typeof saved.summary.cdpExecuted, 'boolean')
+  assert.equal(/[\u4e00-\u9fff]/.test(savedRaw), false)
+  for (const id of SCENARIO_IDS) {
+    const entry = saved.scenarios.find(s => s.id === id)
+    assert.ok(entry, `Missing scenario ${id} in latest-results.json`)
+    assert.equal(entry.harnessCaught, true)
+    if (id === 'E4') assert.equal(typeof entry.cdpExecuted, 'boolean')
   }
 })

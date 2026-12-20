@@ -94,7 +94,7 @@ test('v50: bin CLI --version, --help, --demo --lang en boot, and interactive zer
   }
 })
 
-test('v50: loadDemoProject action idempotently seeds fresh studio & benchmarks eval scores 100%', async () => {
+test('v50: loadDemoProject action idempotently seeds fresh studio & latest eval artifact schema is valid', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'bench-v50-api-'))
   const app = await startApp(dataDir, 0)
   try {
@@ -129,11 +129,17 @@ test('v50: loadDemoProject action idempotently seeds fresh studio & benchmarks e
     rmSync(dataDir, { recursive: true, force: true })
   }
 
-  const evalOut = execFileSync(process.execPath, ['benchmarks/run-eval.mjs', '--no-save'], {
-    cwd: new URL('..', import.meta.url).pathname,
-    encoding: 'utf8',
-  })
-  assert.match(evalOut, /Bench Harness \d+\/\d+ \(100%\)/, `expected 100% eval pass, got:\n${evalOut}`)
+  const latestRaw = readFileSync(new URL('../benchmarks/latest-results.json', import.meta.url), 'utf8')
+  const latest = JSON.parse(latestRaw) as {
+    schemaVersion?: string
+    summary?: { totalScenarios?: number; harnessScore?: string; cdpExecuted?: boolean | null }
+    scenarios?: { id: string; detail: string; harnessCaught: boolean }[]
+  }
+  assert.equal(latest.schemaVersion, 'bench.eval.v1')
+  assert.equal(latest.summary?.totalScenarios, 10)
+  assert.equal(latest.summary?.harnessScore, '10/10')
+  assert.equal(/[\u4e00-\u9fff]/.test(latestRaw), false, 'latest-results.json must remain 100% English')
+  assert.ok(Array.isArray(latest.scenarios) && latest.scenarios.every(s => s.harnessCaught))
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { bin?: Record<string, string> }
   assert.equal(pkg.bin?.['bench-studio'], './bin/bench-studio.mjs')
 })

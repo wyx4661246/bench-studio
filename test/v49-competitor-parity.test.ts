@@ -95,7 +95,7 @@ test('v49: parallel read-only tool batching runs reads concurrently, serializes 
         return
       }
       assert.ok(body.includes('alpha-content') && body.includes('beta-content'))
-      assert.ok(body.includes('a.txt') && !body.includes('未知工具'), 'list_files must execute cleanly without unknown tool error')
+      assert.ok(body.includes('a.txt') && !/(?:未知工具|unknown tool)/i.test(body), 'list_files must execute cleanly without unknown tool error')
       res.end(JSON.stringify({
         id: 'req-v49-2',
         model: 'deepseek-chat',
@@ -130,7 +130,7 @@ test('v49: parallel read-only tool batching runs reads concurrently, serializes 
     assert.equal(out.attestation.parallelToolCalls, 3)
     assert.equal(out.attestation.cachedInputTokens, 1500)
     assert.ok((out.attestation.cacheHitRate ?? 0) > 60)
-    assert.ok(events.some(e => e.includes('并行执行 3 项只读工具')))
+    assert.ok(events.some(e => /(?:并行执行\s*3\s*项只读工具|Parallel.*3.*read)/i.test(e)))
   } finally {
     await new Promise<void>(r => stub.close(() => r()))
     rmSync(ws, { recursive: true, force: true })
@@ -180,7 +180,7 @@ test('v49: repo AGENTS.md/CLAUDE.md auto-loader, safe Git Diff inspector, non-de
   assert.ok(!wtDiff.files.some(f => f.path === '.env'), 'sensitive .env must never appear in git diff output')
 
   // Dirty tree must reject safe revert before touching git history
-  assert.throws(() => revertWorkspaceSliceCommit(repoDir, slice2Sha), /未提交变更/)
+  assert.throws(() => revertWorkspaceSliceCommit(repoDir, slice2Sha), /未提交变更|uncommitted/i)
 
   // Clean untracked files and execute non-destructive git revert
   rmSync(join(repoDir, 'src', 'draft.mjs'))
@@ -234,11 +234,14 @@ test('v49: repo AGENTS.md/CLAUDE.md auto-loader, safe Git Diff inspector, non-de
     assert.equal(diffJson.mode, 'commit_range')
     assert.ok(diffJson.files.some(f => f.path === 'src/index.mjs'))
 
-    // Strict CSP check: zero inline style="..." across new & updated UI files
+    // Strict CSP check: zero inline style attributes and zero direct .style. mutations across UI files
     const repoRoot = new URL('..', import.meta.url).pathname
     for (const uiFile of ['src/ui/cmdk.js', 'src/ui/files-view.js', 'src/ui/build-view.js', 'src/ui/app.js', 'src/ui/index.html']) {
       const src = readFileSync(join(repoRoot, uiFile), 'utf8')
-      assert.equal(/\sstyle="/.test(src), false, `${uiFile} must have zero inline style attributes`)
+      assert.equal(/\sstyle\s*=/.test(src), false, `${uiFile} must have zero inline style attributes`)
+      if (uiFile.endsWith('.js')) {
+        assert.equal(/\.style\./.test(src), false, `${uiFile} must have zero .style. mutations`)
+      }
     }
   } finally {
     await app.close()

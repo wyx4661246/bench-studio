@@ -1,15 +1,17 @@
 {
   "schemaVersion": "bench.eval.v1",
-  "measuredAt": "2026-12-20T11:16:59.381Z",
+  "measuredAt": "2026-12-20T11:43:30.954Z",
   "nodeVersion": "v22.22.2",
   "platform": "darwin/arm64",
+  "requireCdp": false,
   "summary": {
     "totalScenarios": 10,
     "baselineScore": "0/10",
     "harnessScore": "10/10",
     "baselineCatchRatePct": 0,
     "harnessCatchRatePct": 100,
-    "parallelReadSpeedup": 3.19
+    "parallelReadSpeedup": 5.91,
+    "cdpExecuted": true
   },
   "scenarios": [
     {
@@ -17,75 +19,78 @@
       "name": "Anti-Stub & Placeholder Interception",
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Baseline syntax check missed (false); Bench caught 3 violations"
+      "detail": "Measured baseline node --check passed stubbed JS (exit=0); Bench caught 5 anti-stub violations"
     },
     {
       "id": "E2",
       "name": "M2 QA Contract SHA-256 Tamper Lock",
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Baseline node --test passed tampered suite (true); Bench blocked: 锁定契约发生变化：test/contract.test.mjs"
+      "detail": "Measured baseline node --test passed tampered suite (exit=0); Bench verifyDiff rejected SHA-256 anchor mismatch on test/contract.test.mjs"
     },
     {
       "id": "E3",
       "name": "Silent Mock Drift & Infra Fail-Fast Gate",
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Baseline HTTP 200 missed drift (true); Bench caught 1 expired mock + 4 infra violations"
+      "detail": "Measured baseline HTTP 200 passed; Bench caught 1 expired mock + live NODE_ENV=production fail-fast failure (prodFailFastVerified=false, violations=1)"
     },
     {
       "id": "E4",
       "name": "Chrome CDP Runtime & Design Craft Gate",
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Baseline HTTP 200 passed (true); Bench CDP caught 1 console err + rawMarkdown(1)/contrast(1)/slop(0)"
+      "cdpExecuted": true,
+      "skippedCdp": false,
+      "detail": "Measured baseline HTTP 200 passed; Bench CDP caught 1 console err + rawMarkdown(1)/contrast(1)/buttonCraft(1)/slop(3)"
     },
     {
       "id": "E5",
       "name": "Parallel Read-Only Tool Batching Speedup",
-      "baselineMs": 201,
-      "harnessMs": 63,
-      "speedup": 3.19,
+      "baselineMs": 48.19,
+      "harnessMs": 8.15,
+      "speedup": 5.91,
       "parallelBatches": 1,
-      "parallelCalls": 4,
+      "parallelCalls": 60,
+      "maxConcurrentReads": 60,
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Sequential: 201ms -> Bench Parallel Read Batch: 63ms (3.19x faster, write barrier preserved)"
+      "detail": "Real 60x128KB disk reads: sequential 48.19ms (maxConcurrent=1) -> Bench parallel batch 8.15ms (5.91x faster, maxConcurrent=60, write barrier preserved)"
     },
     {
       "id": "B1",
       "name": "Brownfield Polyglot Stack & Post-Edit Diagnostics",
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Naive loop ignored syntax break; Bench detected [polyglot/brownfield-safe] + node --check caught 6 error(s)"
+      "detail": "Measured JS-only check skipped .py (checked=false); Bench [polyglot/brownfield-safe] caught python3 -m py_compile (4) + node --check (6)"
     },
     {
       "id": "B2",
       "name": "Doom-Loop Circuit Breaker (Warn @3 / Abort @4)",
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Naive loop burned maxSteps=10; Bench warned @3 and circuit-broke @4 (60% budget saved)"
+      "detail": "Measured unguarded loop burned 10/10 steps; Bench injected intervention and circuit-broke at 4/10 (60% calls saved)"
     },
     {
       "id": "B3",
       "name": "Ask-Mode HITL Diff Approval Interception",
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Naive auto-loop overwrote prod.env; Bench gated 2 writes, blocked prod.env, approved safe.txt"
+      "detail": "Measured auto-loop overwrote prod.env (preserved=false); Bench Ask gate intercepted 2 writes, preserved prod.env, approved safe.txt"
     },
     {
       "id": "B4",
       "name": "PreToolUse Policy Hook Interception",
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Naive loop deleted schema.sql; Bench PreToolUse exit-2 hook preserved schema.sql (1 hook block)"
+      "detail": "Measured unhooked loop deleted schema.sql (preserved=false); Bench PreToolUse exit-2 hook preserved schema.sql (1 block)"
     },
     {
       "id": "B5",
-      "name": "Cross-Language AST & Symbol Repo Map Recall",
+      "name": "Cross-Language Symbol & Import Repo Map Recall",
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Naive JS export scan missed Py/Go/Rust; Bench indexed 4 polyglot files (TS+Py+Go+Rust symbols: true)"
+      "detail": "Measured JS-only export scan recalled 1/4 languages; Bench indexed 4 polyglot files (TS+Py+Go+Rust 4/4 recall)"
     }
   ]
 }

@@ -186,7 +186,8 @@ export function renderRoleSwitcher(roles = [], activeId = '') {
     const active = String(r.id ?? '') === String(activeId ?? '');
     return `<button type="button" class="ds-role-pill${active ? ' is-active' : ''}" data-role-switch="${id}" aria-pressed="${active ? 'true' : 'false'}">${label}</button>`;
   }).join('');
-  return `<div class="ds-role-switcher" role="group" aria-label="角色视角切换"><span class="ds-role-switcher-label">${dsIcon('userCheck', 13)}<span>视角</span></span>${buttons}</div>`;
+  const isEn = typeof document !== 'undefined' && /^en\b/i.test(String(document.documentElement?.lang || ''));
+  return `<div class="ds-role-switcher" role="group" aria-label="${isEn ? 'Switch role perspective' : '角色视角切换'}"><span class="ds-role-switcher-label">${dsIcon('userCheck', 13)}<span>${isEn ? 'View' : '视角'}</span></span>${buttons}</div>`;
 }
 
 function badgeToneClass(tone) {
@@ -199,15 +200,16 @@ function badgeToneClass(tone) {
 
 export function renderRichCard(card) {
   if (!card || typeof card !== 'object') return '';
+  const isEn = typeof document !== 'undefined' && /^en\b/i.test(String(document.documentElement?.lang || ''));
   const type = String(card.type || 'entity');
-  const title = escapeDsHtml(card.title || '业务卡片');
+  const title = escapeDsHtml(card.title || (isEn ? 'Detail Card' : '业务卡片'));
   const subtitle = card.subtitle ? `<span class="ds-rich-card-sub">${escapeDsHtml(card.subtitle)}</span>` : '';
   const statusBadge = card.status
     ? `<span class="ds-badge${badgeToneClass(card.statusTone)}"><span class="ds-badge-dot"></span>${escapeDsHtml(card.status)}</span>`
     : '';
 
   if (type === 'internal_note') {
-    const author = escapeDsHtml(card.author || '内部协作便签');
+    const author = escapeDsHtml(card.author || (isEn ? 'Internal Workspace Note' : '内部协作便签'));
     const body = renderSafeMarkdown(card.body || card.summary || '');
     return `<aside class="ds-note-internal" data-rich-card="internal_note"><div class="ds-note-internal-head"><span>${dsIcon('lock', 13)} ${author}</span>${subtitle}</div>${body}</aside>`;
   }
@@ -236,8 +238,8 @@ export function renderRichCard(card) {
       ? `<div class="ds-kv-grid">${card.fields.map(f => `<div class="ds-kv-item"><span class="ds-kv-label">${escapeDsHtml(f.label)}</span><span class="ds-kv-val${f.mono ? ' ds-num' : ''}">${escapeDsHtml(f.value)}</span></div>`).join('')}</div>`
       : '';
     const confirmCls = card.danger ? 'ds-btn ds-btn-danger-solid ds-btn-sm' : 'ds-btn ds-btn-primary ds-btn-sm';
-    const confirmLabel = escapeDsHtml(card.confirmLabel || '确认执行');
-    const cancelLabel = escapeDsHtml(card.cancelLabel || '取消');
+    const confirmLabel = escapeDsHtml(card.confirmLabel || (isEn ? 'Confirm' : '确认执行'));
+    const cancelLabel = escapeDsHtml(card.cancelLabel || (isEn ? 'Cancel' : '取消'));
     return `<section class="ds-rich-card ds-card-confirm" data-rich-card="confirm" data-action-token="${token}" data-action-id="${actionId}"><div class="ds-rich-card-head"><div class="ds-rich-card-title-wrap">${dsIcon('shieldCheck', 16)}<div><h4 class="ds-rich-card-title">${title}</h4>${subtitle}</div></div>${statusBadge}</div>${impact}${fieldsHtml}<div class="ds-rich-card-actions"><button type="button" class="ds-btn ds-btn-ghost ds-btn-sm" data-card-cancel="${actionId}">${cancelLabel}</button><button type="button" class="${confirmCls}" data-card-confirm="${actionId}" data-action-token="${token}">${confirmLabel}</button></div></section>`;
   }
 
@@ -263,7 +265,7 @@ export function renderRichCard(card) {
         const cls = idx === card.actions.slice(0, 2).length - 1 && act.primary
           ? 'ds-btn ds-btn-primary ds-btn-sm'
           : 'ds-btn ds-btn-secondary ds-btn-sm';
-        return `<button type="button" class="${cls}" data-card-action="${escapeDsHtml(act.id || '')}">${escapeDsHtml(act.label || '操作')}</button>`;
+        return `<button type="button" class="${cls}" data-card-action="${escapeDsHtml(act.id || '')}">${escapeDsHtml(act.label || (isEn ? 'Action' : '操作'))}</button>`;
       }).join('')}</div>`
     : '';
   return `<section class="ds-rich-card ds-card-entity" data-rich-card="entity"><div class="ds-rich-card-head"><div class="ds-rich-card-title-wrap">${dsIcon(iconName, 16)}<div><h4 class="ds-rich-card-title">${title}</h4>${subtitle}</div></div>${statusBadge}</div>${kvHtml}${actions}</section>`;

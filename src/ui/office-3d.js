@@ -4,6 +4,8 @@
 // Driven 100% by real-time Project / Employee / Presence / Handoff / Ask telemetry
 // ============================================================================
 
+import { getUiLang } from './i18n.js'
+
 const ROLE_COLORS = {
   product: { main: '#D97706', light: '#FDE68A', dark: '#92400E', badge: '#B45309' },
   design: { main: '#7C3AED', light: '#DDD6FE', dark: '#5B21B6', badge: '#6D28D9' },
@@ -404,7 +406,7 @@ function drawAgentBody(ctx, p, state, pal, timeSec, isSelected, isHovered, label
   }
 }
 
-function drawAgentLabelsPass(ctx, labels, pal) {
+function drawAgentLabelsPass(ctx, labels, pal, lang = 'en') {
   // De-overlap screen-space upright nameplates cleanly
   labels.sort((a, b) => a.y - b.y)
   for (let i = 0; i < labels.length; i++) {
@@ -441,8 +443,8 @@ function drawAgentLabelsPass(ctx, labels, pal) {
     }
 
     const bubbleText = state.hasPendingAsk
-      ? '⚠ Ask 审批'
-      : (state.activeBubble || (isSelected && state.highCatches > 0 ? `🛡 拦截 ${state.highCatches}` : ''))
+      ? (lang === 'en' ? '⚠ Ask Approval' : '⚠ Ask 审批')
+      : (state.activeBubble || (isSelected && state.highCatches > 0 ? (lang === 'en' ? `🛡 ${state.highCatches} Caught` : `🛡 拦截 ${state.highCatches}`) : ''))
     if (bubbleText) {
       const clipped = bubbleText.length > 20 ? bubbleText.slice(0, 19) + '…' : bubbleText
       ctx.font = '500 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
@@ -469,6 +471,7 @@ export function extractOfficeSceneSnapshot({
   roster = [],
   board = {},
   liveTraceEvents = [],
+  lang = getUiLang(),
 }) {
   const toolApprovals = board?.toolApprovals ?? []
   const pendingApprovals = toolApprovals.filter(a => a.status === 'pending')
@@ -524,7 +527,7 @@ export function extractOfficeSceneSnapshot({
     const mention = (body + ' ' + reply).match(/@(Maya|Sora|Claire|Ethan|Noah|[A-Za-z0-9_\u4e00-\u9fff]{2,16})/)
     if (mention) {
       const toAgent = agents.find(a => a.name.toLowerCase() === mention[1].toLowerCase() && a.memberId !== fromAgent.memberId)
-      if (toAgent) handoffs.push({ fromId: fromAgent.memberId, toId: toAgent.memberId, label: '接力协同' })
+      if (toAgent) handoffs.push({ fromId: fromAgent.memberId, toId: toAgent.memberId, label: lang === 'en' ? 'Relay' : '接力协同' })
     }
   }
   if (!handoffs.length && stageReviews.length) {
@@ -548,7 +551,7 @@ export function mountOffice3DCanvas({
   canvas,
   sceneData,
   selectedMemberId = '',
-  lang = 'zh',
+  lang = getUiLang(),
   onSelectMember,
   onControlsReady,
 }) {
@@ -612,10 +615,14 @@ export function mountOffice3DCanvas({
     if (width < 40 || height < 40) return
 
     const pal = getPalette()
-    const timeSec = nowMs / 1000
+    const timeSec = reducedMotion ? 0 : nowMs / 1000
     const targetAngle = persistedCam.yawIdx * (Math.PI / 2)
-    persistedCam.angle += (targetAngle - persistedCam.angle) * 0.16
-    if (Math.abs(targetAngle - persistedCam.angle) < 0.002) persistedCam.angle = targetAngle
+    if (reducedMotion) {
+      persistedCam.angle = targetAngle
+    } else {
+      persistedCam.angle += (targetAngle - persistedCam.angle) * 0.16
+      if (Math.abs(targetAngle - persistedCam.angle) < 0.002) persistedCam.angle = targetAngle
+    }
 
     ctx.save()
     ctx.scale(dpr, dpr)
@@ -859,7 +866,7 @@ export function mountOffice3DCanvas({
       drawCornerZoneCallout(ctx, p, zq.gx, zq.gy, cs.x, cs.y, width, zq.label, zq.sub, zq.color, pal)
     }
 
-    drawAgentLabelsPass(ctx, agentLabels, pal)
+    drawAgentLabelsPass(ctx, agentLabels, pal, lang)
 
     if (currentScene.pendingAskCount > 0) {
       const [ax, ay] = p.project(10.2, 2.2, 2.25 + Math.sin(timeSec * 4) * 0.08)
@@ -878,18 +885,46 @@ export function mountOffice3DCanvas({
     ctx.restore()
   }
 
-  function tick(now) {
+  const reduceMotionQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null
+  let reducedMotion = Boolean(reduceMotionQuery?.matches)
+
+  function scheduleFrame() {
     if (disposed || !canvas.isConnected) return
-    drawScene(now)
-    rafId = window.requestAnimationFrame(tick)
+    if (reducedMotion) {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      rafId = window.requestAnimationFrame(now => {
+        rafId = 0
+        drawScene(now)
+      })
+      return
+    }
+    if (!rafId) rafId = window.requestAnimationFrame(tick)
   }
 
+  function tick(now) {
+    rafId = 0
+    if (disposed || !canvas.isConnected) return
+    drawScene(now)
+    if (!reducedMotion) rafId = window.requestAnimationFrame(tick)
+  }
+
+  const onMotionChange = ev => {
+    reducedMotion = Boolean(ev.matches)
+    scheduleFrame()
+  }
+  reduceMotionQuery?.addEventListener?.('change', onMotionChange)
+
   const ro = typeof ResizeObserver !== 'undefined'
-    ? new ResizeObserver(() => resizeCanvas())
+    ? new ResizeObserver(() => { resizeCanvas(); scheduleFrame() })
     : null
   if (ro && canvas.parentElement) ro.observe(canvas.parentElement)
   resizeCanvas()
-  rafId = window.requestAnimationFrame(tick)
+  scheduleFrame()
 
   function canvasCoords(ev) {
     const rect = canvas.getBoundingClientRect()
@@ -922,12 +957,14 @@ export function mountOffice3DCanvas({
       if (dragging.moved > 4) {
         persistedCam.panX = Math.max(-240, Math.min(240, dragging.startPanX + dx))
         persistedCam.panY = Math.max(-160, Math.min(160, dragging.startPanY + dy))
+        if (reducedMotion) scheduleFrame()
       }
       return
     }
     const hit = findHit(cx, cy)
     hoveredMemberId = hit ? hit.memberId : ''
     canvas.classList.toggle('is-hover-agent', Boolean(hit))
+    if (reducedMotion) scheduleFrame()
   }
   const onPointerUp = ev => {
     if (!dragging) return
@@ -938,12 +975,14 @@ export function mountOffice3DCanvas({
       const hit = findHit(cx, cy)
       curSelectedId = hit ? (curSelectedId === hit.memberId ? '' : hit.memberId) : ''
       onSelectMember?.(curSelectedId)
+      if (reducedMotion) scheduleFrame()
     }
   }
   const onWheel = ev => {
     ev.preventDefault()
     const delta = ev.deltaY > 0 ? -0.08 : 0.08
     persistedCam.zoom = Math.max(0.7, Math.min(1.65, Number((persistedCam.zoom + delta).toFixed(2))))
+    if (reducedMotion) scheduleFrame()
   }
 
   canvas.addEventListener('pointerdown', onPointerDown)
@@ -954,22 +993,27 @@ export function mountOffice3DCanvas({
   onControlsReady?.({
     rotate() {
       persistedCam.yawIdx = (persistedCam.yawIdx + 1) % 4
+      if (reducedMotion) scheduleFrame()
     },
     zoomIn() {
       persistedCam.zoom = Math.min(1.65, Number((persistedCam.zoom + 0.14).toFixed(2)))
+      if (reducedMotion) scheduleFrame()
     },
     zoomOut() {
       persistedCam.zoom = Math.max(0.7, Number((persistedCam.zoom - 0.14).toFixed(2)))
+      if (reducedMotion) scheduleFrame()
     },
     reset() {
       persistedCam.yawIdx = 0
       persistedCam.zoom = 1.0
       persistedCam.panX = 0
       persistedCam.panY = 0
+      if (reducedMotion) scheduleFrame()
     },
     update({ sceneData: nextScene, selectedMemberId: nextId }) {
       currentScene = nextScene
       curSelectedId = nextId
+      if (reducedMotion) scheduleFrame()
     },
   })
 
@@ -977,6 +1021,7 @@ export function mountOffice3DCanvas({
     disposed = true
     if (rafId) window.cancelAnimationFrame(rafId)
     ro?.disconnect()
+    reduceMotionQuery?.removeEventListener?.('change', onMotionChange)
     canvas.removeEventListener('pointerdown', onPointerDown)
     canvas.removeEventListener('pointermove', onPointerMove)
     canvas.removeEventListener('pointerup', onPointerUp)

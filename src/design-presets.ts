@@ -168,8 +168,24 @@ export function resolveDesignPreset(themeId?: string | null, hintText = ''): Des
   return DESIGN_PRESETS['crisp-saas']
 }
 
-export function formatDesignPresetPrompt(preset: DesignPreset): string {
+export function formatDesignPresetPrompt(preset: DesignPreset, lang: 'zh' | 'en' = 'zh'): string {
   const tokenLines = Object.entries(preset.tokens).map(([k, v]) => `  ${k}: ${v};`).join('\n')
+  if (lang === 'en') {
+    return [
+      `[Design System Preset: ${preset.name} (${preset.id}) · Geist / Linear Standard]`,
+      `- Category: ${preset.category}`,
+      `- Summary: ${preset.summary}`,
+      `- CSS variables (must define in :root):`,
+      tokenLines,
+      `- Typography: ${preset.typography} (strict 12/13/14/16/20/24px scale; 6/8/12/999px radii)`,
+      `- Layout skeleton: ${preset.layoutRules.join('; ')}`,
+      `- Component craft:`,
+      `  1) Max 1 solid primary CTA per toolbar/footer; secondary actions use crisp shadow-as-border; single-line button copy with 15px linear SVG icons;`,
+      `  2) No nested cards (>2 levels) and no thick border-left stripes; use borderless KPI strips and clean dividers;`,
+      `  3) Enforce WCAG AA contrast (>=4.5:1) and render all Markdown safely without raw **stars**.`,
+      `- Anti-patterns: ${preset.antiPatterns.join('; ')}`,
+    ].join('\n')
+  }
   return [
     `【预制设计体系主题包：${preset.name} (${preset.id}) · Geist / Linear 精工标准】`,
     `- 适用场景：${preset.category}`,
@@ -207,8 +223,22 @@ export const ARCHITECTURE_PANORAMA_SPEC = {
   },
 } as const
 
-export function formatArchitecturePanoramaPrompt(): string {
+export function formatArchitecturePanoramaPrompt(lang: 'zh' | 'en' = 'zh'): string {
   const tokenLines = Object.entries(ARCHITECTURE_PANORAMA_SPEC.tokens).map(([k, v]) => `  ${k}: ${v};`).join('\n')
+  if (lang === 'en') {
+    return [
+      `[Engineering-Grade 4-View Architecture Blueprint: ${ARCHITECTURE_PANORAMA_SPEC.name} (${ARCHITECTURE_PANORAMA_SPEC.id})]`,
+      `- CSS variables (:root):`,
+      tokenLines,
+      '- **No empty PPT box diagrams — every node maps directly to code modules, routes, tables, and latency budgets**:',
+      '  1. **Pinned Tech Stack Bar + 4 Switchable Views**:',
+      '     - View 1 · System Architecture & Tech Stack Layers (5 tiers + interactive slide-out implementation drawer);',
+      '     - View 2 · Interactive Sequence Flows (step-through controls + branch toggles + real payload inspection);',
+      '     - View 3 · Data Model DDL & Repository Tree (keys/indexes + monorepo directory responsibilities);',
+      '     - View 4 · Deployment Topology & Scale Simulator (MVP / Growth / Enterprise ADR transitions).',
+      '  2. **Prohibitions**: Never cite unrelated template names, external CDNs, purple-pink neon gradients, or shallow stub drawers.',
+    ].join('\n')
+  }
   return [
     `【研发实现级 · 四视图工程架构蓝图规范：${ARCHITECTURE_PANORAMA_SPEC.name} (${ARCHITECTURE_PANORAMA_SPEC.id})】`,
     `- CSS 变量基线（写入 :root）：`,

@@ -290,19 +290,33 @@ export function inferDomainNavigationArchetype(hintText: string, presetId?: Desi
   }
 }
 
-export function formatUiKitPromptGuide(preset: DesignPreset, projectName = '本项目', kitMaterialized = false): string {
+export function formatUiKitPromptGuide(preset: DesignPreset, projectName = 'this project', kitMaterialized = false, lang: 'en' | 'zh' = 'en'): string {
   const arch = inferDomainNavigationArchetype(`${projectName} ${preset.category}`, preset.id)
+  if (lang === 'zh') {
+    const recipeLines = UI_PRIMITIVE_CATALOG.map(r =>
+      `- **${r.title}**：核心类 \`${r.classes.slice(0, 6).join(' / ')}\` —— ${r.rules.join(' ')}`
+    ).join('\n')
+    return [
+      `【Bench v0.42 统一精工 UI 组件原语契约 · ${preset.name} (data-ds-skin="${preset.id}")】`,
+      `- 推荐信息架构骨架：**${arch.label}**（${arch.navPattern}；${arch.blueprintSummary}）`,
+      kitMaterialized
+        ? `- **已预置零依赖组件基座（必须直接复用，禁止重造轮子）**：工作区已自动生成 \`public/ui-kit/ui-kit.css\`、\`public/ui-kit/ui-kit.js\` 与 \`docs/DESIGN.md\`：\n  1) 在 \`public/index.html\` 的 \`<html lang="zh-CN" data-ds-skin="${preset.id}">\` 中引入 \`<link rel="stylesheet" href="/ui-kit/ui-kit.css">\`，并在前端脚本 \`import { dsIcon, renderSafeMarkdown, renderRichCard, renderRoleSwitcher, setButtonLoading, showDsToast } from '/ui-kit/ui-kit.js'\`（同时确保后端静态服务安全放行 \`/ui-kit/ui-kit.css\` 与 \`/ui-kit/ui-kit.js\`）；\n  2) 凡涉及订单/工单/资产核验、高危操作二次确认（actionToken）、多步排障/流程进度与链路耗时披露，优先调用 \`renderRichCard(card)\` 渲染生成式富业务卡片；业务自定义布局统一收敛在单一 \`public/style.css\` 中，**严禁每个切片各自新建 \`_append.css\` 散装补丁文件**！`
+        : `- **原语与样式纪律**：严格使用 \`:root\` 三层语义变量与 \`.ds-*\` 语义组件类（按钮 \`.ds-btn-primary/.ds-btn-secondary/.ds-btn-ghost\`、分段器 \`.ds-seg\`、表单 \`.ds-field/.ds-input\`、指标带 \`.ds-kpi-strip\`、表格 \`.ds-table\`、弹窗 \`dialog.ds-dialog\`、富文本 \`.ds-prose\`）。`,
+      '- **五大核心组件模版与外环 CDP 审美门禁红线（违规将由 Design Craft Gate 自动打回）**：',
+      recipeLines,
+    ].join('\n')
+  }
   const recipeLines = UI_PRIMITIVE_CATALOG.map(r =>
-    `- **${r.title}**：核心类 \`${r.classes.slice(0, 6).join(' / ')}\` —— ${r.rules.join(' ')}`
+    `- **${r.title}**: Core classes \`${r.classes.slice(0, 6).join(' / ')}\` — ${r.rules.join(' ')}`
   ).join('\n')
 
   return [
-    `【Bench v0.42 统一精工 UI 组件原语契约 · ${preset.name} (data-ds-skin="${preset.id}")】`,
-    `- 推荐信息架构骨架：**${arch.label}**（${arch.navPattern}；${arch.blueprintSummary}）`,
+    `[Bench UI Component Primitives Contract · ${preset.name} (data-ds-skin="${preset.id}")]`,
+    `- Recommended IA archetype: **${arch.label}** (${arch.navPattern}; ${arch.blueprintSummary})`,
     kitMaterialized
-      ? `- **已预置零依赖组件基座（必须直接复用，禁止重造轮子）**：工作区已自动生成 \`public/ui-kit/ui-kit.css\`、\`public/ui-kit/ui-kit.js\` 与 \`docs/DESIGN.md\`：\n  1) 在 \`public/index.html\` 的 \`<html lang="zh-CN" data-ds-skin="${preset.id}">\` 中引入 \`<link rel="stylesheet" href="/ui-kit/ui-kit.css">\`，并在前端脚本 \`import { dsIcon, renderSafeMarkdown, renderRichCard, renderRoleSwitcher, setButtonLoading, showDsToast } from '/ui-kit/ui-kit.js'\`（同时确保后端静态服务安全放行 \`/ui-kit/ui-kit.css\` 与 \`/ui-kit/ui-kit.js\`）；\n  2) 凡涉及订单/工单/资产核验、高危操作二次确认（actionToken）、多步排障/流程进度与链路耗时披露，优先调用 \`renderRichCard(card)\` 渲染生成式富业务卡片；业务自定义布局统一收敛在单一 \`public/style.css\` 中，**严禁每个切片各自新建 \`_append.css\` 散装补丁文件**！`
-      : `- **原语与样式纪律**：严格使用 \`:root\` 三层语义变量与 \`.ds-*\` 语义组件类（按钮 \`.ds-btn-primary/.ds-btn-secondary/.ds-btn-ghost\`、分段器 \`.ds-seg\`、表单 \`.ds-field/.ds-input\`、指标带 \`.ds-kpi-strip\`、表格 \`.ds-table\`、弹窗 \`dialog.ds-dialog\`、富文本 \`.ds-prose\`）。`,
-    '- **五大核心组件模版与外环 CDP 审美门禁红线（违规将由 Design Craft Gate 自动打回）**：',
+      ? `- **Zero-dependency UI Kit materialized (reuse directly; do not reinvent primitives)**: Generated \`public/ui-kit/ui-kit.css\`, \`public/ui-kit/ui-kit.js\`, and \`docs/DESIGN.md\`:\n  1) In \`public/index.html\`, set \`<html lang="en" data-ds-skin="${preset.id}">\`, link \`<link rel="stylesheet" href="/ui-kit/ui-kit.css">\`, and import \`{ dsIcon, renderSafeMarkdown, renderRichCard, renderRoleSwitcher, setButtonLoading, showDsToast } from '/ui-kit/ui-kit.js'\` (ensure static serving allows \`/ui-kit/ui-kit.css\` and \`/ui-kit/ui-kit.js\`);\n  2) For entity verification, dangerous action confirmation (actionToken), multi-step traces, or internal handoff notes, render \`renderRichCard(card)\`. Consolidate app-specific layout rules in a single \`public/style.css\` and never scatter per-slice \`_append.css\` patches.`
+      : `- **Primitive & CSS discipline**: Use semantic \`:root\` CSS variables and \`.ds-*\` classes (\`.ds-btn-primary/.ds-btn-secondary/.ds-btn-ghost\`, \`.ds-seg\`, \`.ds-field/.ds-input\`, \`.ds-kpi-strip\`, \`.ds-table\`, \`dialog.ds-dialog\`, \`.ds-prose\`).`,
+    '- **Core UI primitives & Design Craft Gate requirements**:',
     recipeLines,
   ].join('\n')
 }

@@ -5,6 +5,13 @@
 
 const EXACT_EN = {
   // Static shell & sidebar
+  '切换栏位': 'Pane Switcher',
+  '工作区与会话导航': 'Workspace & Session Navigation',
+  '返回总台': 'Back to Studio Lobby',
+  '收起侧边栏': 'Collapse Sidebar',
+  '展开侧边栏': 'Expand Sidebar',
+  '快捷入口': 'Quick Access',
+  '切换明暗外观': 'Switch Appearance',
   '工作区': 'Workspaces',
   '主舞台': 'Stage',
   '新项目 / 新会话': 'New Project / Session',
@@ -207,7 +214,6 @@ const EXACT_EN = {
   'tok · 预估': 'tok · Est.',
   '· 条款': '· Clauses',
   '✓ 全量契约测试': '✓ Full Contract Suite',
-  '· 0 外部仿真桩': '· 0 External Mocks',
   '✓ 0 外部仿真桩': '✓ 0 External Mocks',
   '· 执行中': '· Running',
   '· 排队中': '· Queued',
@@ -230,12 +236,11 @@ const EXACT_EN = {
   '全量契约测试': 'Full Contract Suite',
   '✓ Chrome CDP 零报错': '✓ Chrome CDP Clean',
   '✓ 独立 QA 终审通过': '✓ Cold-Start QA Pass',
-  '✓ 0 外部仿真桩': '✓ 0 External Mocks',
 
   // Files Explorer & Unified Diff Viewer
   '工作区文件': 'Workspace Files',
   '主仓库': 'Main Repo',
-  '切换工作区视图': 'Switch Workspace View',
+  '切换工作区视图': 'Switch Worktree View',
   '切换代码仓库': 'Switch Repository',
   '全部': 'All',
   '文档': 'Docs',
@@ -265,7 +270,7 @@ const EXACT_EN = {
   '缺陷修复': 'Bug Fix',
   '紧急插单': 'Urgent',
   '智能意图路由': 'Auto Intent Route',
-  '派任务池': 'Enqueue',
+  '派任务池': 'Enqueue Task',
 
   // Cmd+K Palette
   '项目文件': 'Project Files',
@@ -345,12 +350,8 @@ const EXACT_EN = {
   '仅批准': 'Approve Only',
   '退回': 'Reject',
   '根目录': 'Root',
-  '主仓库': 'Main Repository',
-  '切换代码仓库': 'Switch Repository',
-  '切换工作区视图': 'Switch Worktree View',
   '视图切换': 'View Switcher',
   '刷新文件树': 'Refresh File Tree',
-  '运行预览': 'Live Preview',
 
   // v0.54 Multi-Agent Team Hub, Relay Strip, Lobby Squad & Reply Provenance
   '多角色接力': 'Agent Relay',
@@ -359,16 +360,16 @@ const EXACT_EN = {
   'Judge / Player 权责隔离与协同拓扑': 'Judge / Player Isolation & Role Topology',
   '全局岗位与模型路由': 'Studio Roles & Routing',
   '＋ 派入任务池': '+ Enqueue Task',
-  '规划与交互原型组': 'Planning & Prototype Group',
+  '规划与交互原型组': 'Planning & UX Prototype Group',
   '仅读取工作区并产出 PRD、流程图与交互原型，严格禁止直接改动源码。': 'Read-only workspace inspection for PRDs, flows & prototypes; source edits strictly blocked.',
-  '受控工程实施组': 'Scoped Build Group',
+  '受控工程实施组': 'Scoped Engineering Delivery Group',
   '运行在隔离 Git Worktree 中，受 Plan/Ask/Auto 权限门禁与 Step 检查点约束。': 'Runs in isolated Git worktrees gated by Plan/Ask/Auto permissions & step checkpoints.',
-  '独立评测与红队组': 'Independent QA & Red-Team',
+  '独立评测与红队组': 'Independent QA & Red-Team Group',
   'Judge/Player 分离：读取锁卷测试用例与真实浏览器跑测，禁止研发自写自测放行。': 'Judge/Player split: verifies sealed test contracts & real Chromium smoke; blocks self-grading.',
   '当前未指派成员': 'No member assigned yet',
   '项目成员能力矩阵与上下文配额': 'Member Capability Matrix & Context Quotas',
   '工作室专家名册': 'Studio Roster',
-  '从工作室增派员工': 'Assign Studio Member',
+  '从工作室增派员工': 'Assign Studio Agent',
   '跨角色评审与制衡拦截记录': 'Cross-Role Stage Reviews & Gate Catches',
   '当 QA / 产品 / 架构专家执行跨角色评审或拦截回归风险时，此处将记录每条裁决与证据。': 'Verdicts and evidence appear here when QA, PM, or Architects run cross-role reviews or catch regressions.',
   '项目根目录、Git 仓库与底层执行器配置': 'Project Root, Git Repos & Executor Settings',
@@ -409,7 +410,6 @@ const EXACT_EN = {
   '空闲待命': 'Standby',
   '成长履历': 'Dossier',
   '@TA 协同': '@Mention',
-  '派任务池': 'Enqueue Task',
   '工程授权': 'Repo Access',
   '记忆': 'Memories',
   '私有 SOP': 'Private SOPs',
@@ -483,7 +483,6 @@ const EXACT_EN = {
   '记录': 'Record',
   '我': 'Me',
   '负责人': 'Owner',
-  '团队': 'Team',
   '成员': 'Member',
   '专家': 'Agent',
   '执行交接': 'Execution Handoff',
@@ -497,27 +496,13 @@ const EXACT_EN = {
   '仅提建议，动作需人工确认': 'Suggests plans only; actions require human approval',
   '可执行原型与常规修订协同': 'Can build prototypes & collaborate on revisions',
   '高度自主推进多步交付与复核': 'High autonomy for multi-step delivery & review',
-  '进入协作对话': 'Open Full Chat',
-  '多角色接力': 'Multi-Role Relay',
   '主动巡检简报': 'Proactive Studio Briefing',
   '主动竞品巡检': 'Competitor Watch',
   '卡点提醒': 'Blocker Nudge',
   '工作室简报': 'Studio Briefing',
   '主动巡检': 'Proactive Watch',
-  '当前未指派成员': 'No member assigned yet',
   '开始构建或探讨需求': 'Start Building or Discuss Requirements',
   '直接描述目标、追问设计细节，或 @某位专家 协同推进。': 'Describe your goal, ask design details, or @mention an agent to collaborate.',
-  '规划与交互原型组': 'Planning & UX Prototype Group',
-  '仅读取工作区并产出 PRD、流程图与交互原型，严格禁止直接改动源码。': 'Read-only access for PRDs, user flows, and prototypes; strict zero source mutation.',
-  '受控工程实施组': 'Scoped Engineering Delivery Group',
-  '运行在隔离 Git Worktree 中，受 Plan/Ask/Auto 权限门禁与 Step 检查点约束。': 'Runs in isolated Git worktrees under Plan/Ask/Auto gates and step checkpoints.',
-  '独立评测与红队组': 'Independent QA & Red-Team Group',
-  'Judge/Player 分离：读取锁卷测试用例与真实浏览器跑测，禁止研发自写自测放行。': 'Judge/Player split: reads SHA-256 locked tests and real Chrome verification.',
-  'Judge / Player 权责隔离与协同拓扑': 'Judge / Player Isolation & Collaboration Topology',
-  '工作室专家名册': 'Studio Roster',
-  '从工作室增派员工': 'Assign Studio Agent',
-  '＋ 派入任务池': '+ Enqueue Task',
-  '全局岗位与模型路由': 'Roles & Model Routing',
   '点击切换清朗亮色 / 深色 / 跟随系统': 'Switch Light / Dark / Auto theme',
   '快捷搜文件与命令 (⌘K / ⌘P)': 'Quick Search Files & Commands (⌘K / ⌘P)',
 }
@@ -699,8 +684,29 @@ export function getUiLang() {
     const saved = localStorage.getItem('bench_lang')
     if (saved === 'en' || saved === 'zh') return saved
   } catch { /* ignore */ }
-  const meta = document.querySelector('meta[name=harness-lang]')?.getAttribute('content')
-  return meta === 'en' ? 'en' : 'zh'
+  const meta = typeof document !== 'undefined'
+    ? document.querySelector('meta[name=harness-lang]')?.getAttribute('content')
+    : null
+  if (meta === 'en') return 'en'
+  const navLang = typeof navigator !== 'undefined' ? String(navigator.language || '') : ''
+  if (navLang) return /^zh\b/i.test(navLang) ? 'zh' : 'en'
+  return meta === 'zh' ? 'zh' : 'en'
+}
+
+export function isEn() {
+  return getUiLang() === 'en'
+}
+
+export function t(zh, en) {
+  return getUiLang() === 'en' ? en : zh
+}
+
+export function uiLocale() {
+  return getUiLang() === 'en' ? 'en-US' : 'zh-CN'
+}
+
+export function tr(zh) {
+  return getUiLang() === 'en' ? translatePhraseToEn(zh) : zh
 }
 
 export function setUiLang(lang) {

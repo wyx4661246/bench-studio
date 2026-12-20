@@ -4,6 +4,8 @@
  * replacing previously duplicated Markdown parsers.
  */
 
+import { t } from './i18n.js'
+
 export const esc = value =>
   String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 
@@ -29,7 +31,7 @@ export function renderInlineMarkdown(raw, { mode = 'doc' } = {}) {
   } else {
     s = s.replace(/\[P0\]/g, '<span class="md-pill p0">P0</span>')
     s = s.replace(/\[P1\]/g, '<span class="md-pill p1">P1</span>')
-    s = s.replace(/\[待核实\]/g, '<span class="md-pill defer">待核实</span>')
+    s = s.replace(/\[待核实\]/g, `<span class="md-pill defer">${t('待核实', 'Verify')}</span>`)
   }
   return s
 }
@@ -55,22 +57,22 @@ export function renderChatMarkdown(raw) {
       html.push(`<pre class="chat-code"><code>${esc(buf.join('\n'))}</code></pre>`)
       continue
     }
-    if (/^👑\s*已写入老板全局偏好/.test(trimmed)) {
+    if (/^(?:👑\s*已写入老板全局偏好|👑\s*Saved to Owner Preferences)/.test(trimmed)) {
       html.push(`<div class="chat-owner-badge">${inline(trimmed)}</div>`)
       i++
       continue
     }
-    if (/^🧠\s*已写入个人跨项目记忆/.test(trimmed)) {
+    if (/^(?:🧠\s*已写入个人跨项目记忆|🧠\s*Saved to Agent Memory)/.test(trimmed)) {
       html.push(`<div class="chat-mem-badge">${inline(trimmed)}</div>`)
       i++
       continue
     }
-    if (/^↪\s*已转交/.test(trimmed)) {
+    if (/^(?:↪\s*已转交|↪\s*Delegated to)/.test(trimmed)) {
       html.push(`<div class="chat-handoff-badge">${inline(trimmed)}</div>`)
       i++
       continue
     }
-    if (/^🛡️\s*\*\*信任等级拦截/.test(trimmed)) {
+    if (/^(?:🛡️\s*\*\*信任等级拦截|🛡️\s*\*\*Trust Gate Blocked)/.test(trimmed)) {
       html.push(`<div class="chat-guard-badge">${inline(trimmed)}</div>`)
       i++
       continue
@@ -225,7 +227,7 @@ export function renderDocumentMarkdown(md, opts = {}) {
     html.push(`<p>${para.map(inline).join('<br>')}</p>`)
   }
   const tocHtml = opts.withToc && toc.length >= 2
-    ? `<nav class="md-toc" aria-label="目录">${toc.map(t => `<button type="button" data-toc-target="${esc(t.anchor)}">${esc(t.title)}</button>`).join('')}</nav>`
+    ? `<nav class="md-toc" aria-label="${t('目录', 'Table of Contents')}">${toc.map(item => `<button type="button" data-toc-target="${esc(item.anchor)}">${esc(item.title)}</button>`).join('')}</nav>`
     : ''
   return `${tocHtml}<article class="md-doc">${html.join('')}</article>`
 }

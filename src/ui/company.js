@@ -123,7 +123,7 @@ export function companyInterface({e,button,block,empty,tag,small,item,p,field,op
     const runtimeTags = os ? Object.entries(os.runtimes ?? {}).filter(([,v]) => v).map(([k,v]) => tag(`${k} ${String(v).replace(/^v/,'').slice(0,18)}`)).join('') : ''
     const osCard = os ? item(
       `本机系统 · ${os.platform} (${os.arch})`,
-      `${tag(os.sandboxAvailable ? 'macOS 沙箱可用' : '受限工作区隔离')} ${small(`${os.cpus} 核 · 可用内存 ${os.freeMemGB}/${os.totalMemGB} GB`)}${p(`内置工具能力（${(os.builtinTools ?? []).length} 项）：文件读写/移动/删除、Glob 搜索、受控 Shell、Git Diff、公开网页抓取、实时 Todo`)}${runtimeTags ? `<div class="chips">${runtimeTags}</div>` : ''}`,
+      `${tag(os.sandboxAvailable ? 'macOS 沙箱可用' : '受限工作区隔离')} ${small(`${os.cpus} 核 · 可用内存 ${os.freeMemGB}/${os.totalMemGB} GB`)}${p(`内置工具能力（${(os.builtinTools ?? []).length} 项）：文件读写/Patch、AST Repo Map、Glob 搜索、受控 Shell、Git Diff、公开网页抓取、实时 Todo`)}${runtimeTags ? `<div class="chips">${runtimeTags}</div>` : ''}`,
       ''
     ) : ''
     const mcps = office.mcpServers ?? []
@@ -146,7 +146,7 @@ export function companyInterface({e,button,block,empty,tag,small,item,p,field,op
       `${p('Agent 启动仅读取名称与简介，执行时按需调用 load_skill 加载完整 SOP（含内置质量门禁技能与本机 ~/.agents/skills）。')}<div class="chips">${skillChips}</div>`,
       ''
     ) : ''
-    return block('操作系统环境、SKILL.md 与外部工具 (OS / Skills / MCP)', osCard + skillsCard + (mcpRows || empty('尚未挂载外部 stdio MCP 服务。内置 17 项 OS/Skill 工具（受控 Shell / 文件操作 / Git Diff / 网页抓取 / load_skill / Todo）已默认就绪。')),
+    return block('操作系统环境、SKILL.md 与外部工具 (OS / Skills / MCP)', osCard + skillsCard + (mcpRows || empty(`尚未在设置挂载外部 MCP 服务（亦可通过项目 .mcp.json 自动发现 stdio / HTTP MCP）。内置 ${(os.builtinTools ?? []).length || 21} 项 OS/Skill 工具（含 AST Repo Map / Patch / 受控 Shell / Git Diff / 网页抓取 / load_skill）已默认就绪。`)),
       button('＋ 挂载 MCP 服务','companyMCPServer'))
   }
 

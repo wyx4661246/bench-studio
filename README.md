@@ -64,7 +64,7 @@ npm start             # Clean blank workspace server
 
 ## 📊 Reproducible Harness Benchmark
 
-Bench Studio includes an offline, deterministic evaluation suite ([`benchmarks/run-eval.mjs`](benchmarks/run-eval.mjs)) that runs actual guard modules from `src/` against classic AI agent failure modes (`E1`–`E5`) and compares them side-by-side against a **Naive Single-Agent Loop**:
+Bench Studio includes an offline, deterministic evaluation suite ([`benchmarks/run-eval.mjs`](benchmarks/run-eval.mjs)) that runs actual guard and runtime modules from `src/` against 10 real failure-mode & capability benchmarks (`E1`–`E5` + `B1`–`B5`) and compares them side-by-side against a **Naive Single-Agent Loop**:
 
 ```bash
 npm run eval
@@ -72,15 +72,20 @@ npm run eval
 
 Measured locally on **Node v22.22.2 (`darwin/arm64`)** (see [`benchmarks/latest-results.json`](benchmarks/latest-results.json)):
 
-| ID | Engineering Failure Mode | Naive Loop | Bench Harness | Measured Outcome (Sample Run) |
+| ID | Scenario / Failure Mode | Naive Loop | Bench Harness | Measured Outcome (Sample Run) |
 | :---: | :--- | :---: | :---: | :--- |
 | `E1` | **Anti-Stub & Placeholder Leakage** | MISSED | CAUGHT ✓ | `node --check` passed despite `TODO` / `alert()` / empty handlers; `runAntiStubGate` caught **3 violations** |
 | `E2` | **QA Contract Tampering (`M2` Lock)** | MISSED | CAUGHT ✓ | `node --test` passed tampered `test/contract.test.mjs`; `verifyDiff` **SHA-256 lock blocked** tampered hash |
 | `E3` | **Silent Mock Drift & Prod Fallbacks** | MISSED | CAUGHT ✓ | Static `HTTP 200` missed missing `DATABASE_URL`; `probeTargetMockLedger` + `runInfraContractGate` caught **1 expired mock + 4 infra violations** |
 | `E4` | **Browser Runtime Errors & UI Slop** | MISSED | CAUGHT ✓ | Static `curl` returned `200 OK`; headless Chrome CDP caught **1 console error** + **`rawMarkdown(1)` + `contrast(1)`** |
-| `E5` | **Sequential Tool Wait Bottleneck** | MISSED | CAUGHT ✓ | Sequential read loop (`199ms`) → `executeToolCallsBatch` concurrent reads (`63ms`, **3.16x faster**, write barrier preserved) |
+| `E5` | **Sequential Tool Wait Bottleneck** | MISSED | CAUGHT ✓ | Sequential read loop (`204ms`) → `executeToolCallsBatch` concurrent reads (`64ms`, **3.19x faster**, write barrier preserved) |
+| `B1` | **Brownfield Polyglot Stack & Post-Edit Diagnostics** | MISSED | CAUGHT ✓ | Auto-detected `[polyglot/brownfield-safe]` stack & caught **6 syntax error(s)** immediately via `runPostEditDiagnostics` |
+| `B2` | **Doom-Loop Circuit Breaker (`3` Warn / `4` Abort)** | MISSED | CAUGHT ✓ | Intervened @3 and aborted repeated tool calls @4 instead of burning `maxSteps=10` (**60% step budget saved**) |
+| `B3` | **Ask-Mode HITL Diff Approval Gate** | MISSED | CAUGHT ✓ | Gated mutating writes with diff preview, blocked protected file, and honored `approved_session` policy |
+| `B4` | **`PreToolUse` Declarative Policy Hook** | MISSED | CAUGHT ✓ | Workspace `.bench/hooks.json` (`exit 2`) blocked protected `delete_file` before any disk write |
+| `B5` | **Cross-Language AST & Symbol Repo Map Recall** | MISSED | CAUGHT ✓ | Extracted TypeScript, Python, Go, Rust & SQL symbols cleanly vs. naive JS-only export scans |
 
-**Overall Failure Interception:** Naive Single-Agent Loop **`0/5 (0%)`** vs. Bench Studio Harness **`5/5 (100%)`** · Parallel Read Speedup: **`3.16x`**
+**Overall Failure Interception:** Naive Single-Agent Loop **`0/10 (0%)`** vs. Bench Studio Harness **`10/10 (100%)`** · Parallel Read Speedup: **`3.19x`**
 
 ---
 
@@ -118,13 +123,15 @@ Inspect the real project tree (guarded by strict `realpathSync` workspace fencin
 | Capability | Naive CLI Agent Loop | Bench Studio Harness |
 | :--- | :--- | :--- |
 | **Runtime Dependencies** | Heavy framework / node_modules | **0 runtime npm dependencies** (`Node 22` stdlib only) |
-| **Test Integrity** | Agent can rewrite tests to force green | **Judge / Player separation (`M2` SHA-256 locked QA contract)** |
+| **Brownfield & Polyglot repos** | Assumes greenfield or single language | **Auto-detects TS/Node/Py/Go/Rust stacks, `edit_file`/`apply_patch` + post-edit diagnostics** |
+| **Codebase Navigation** | Repeated full-file `read_file` loops | **Cross-language AST/Symbol Repo Map (`repo_map`) + centrality ranking** |
+| **Safety & Execution Control** | All-or-nothing shell auto-exec | **`Plan / Ask / Auto` HITL modes, diff preview approvals, Step Git Checkpoints & Rewind, Doom-Loop breaker** |
+| **Test Integrity** | Agent can rewrite tests to force green | **Judge / Player separation (`M2` SHA-256 locked QA contract) + 3-way merge release sync** |
 | **Mock / Stub Detection** | Silent stubs pass syntax checks | **`runAntiStubGate` + explicit `mock_ledger` hot-bind upgrade** |
 | **UI Quality Verification** | Blind `curl` or untyped HTML strings | **Zero-dep Chrome CDP (`console`, HTTP ≥400, contrast, slop, CSP)** |
 | **Tool Batch Concurrency** | Sequential turn-by-turn waits | **Concurrent read-only `Promise.all` batching (`executeToolCallsBatch`)** |
-| **Cost & Cache Visibility** | Opaque total spend | **Live token, cache hit %, USD estimate & SSE stream observatory** |
-| **Safe Recovery & Audit** | Manual `git reset` | **Per-slice unified Red/Green Git Diff + non-destructive `git revert`** |
-| **Repo Instruction Support** | Custom prompt hacks | **Native `AGENTS.md` / `CLAUDE.md` discovery (`src/repo-instructions.ts`)** |
+| **Provider & Protocol Parity** | Basic ChatCompletions text loop | **OpenAI + Anthropic SSE/Thinking/Cache + Ollama, live Shell SSE stream (`SIGINT → SIGKILL`)** |
+| **Open Standards** | Proprietary prompt & tool hacks | **`.mcp.json` (Stdio & Streamable HTTP/SSE `resources`/`prompts`), recursive `AGENTS.md` / `.claude/rules/*.md`, `Pre/PostToolUse` Hooks & `/skill:<name>`** |
 
 ---
 
@@ -149,8 +156,8 @@ flowchart TB
     subgraph Runtime["Supervisor & Multi-Agent Execution Engine"]
         Sup["Supervisor & Role Task Pool<br/>runtime.ts · runtime-helpers.ts"]
         Plan["Vertical Story & Multi-Wave Planner<br/>wave-planner.ts · specialists.ts"]
-        Loop["Multi-Step Tool Loop + Parallel Reads<br/>agent-loop.ts · model-tiers.ts"]
-        Tools["17 OS Tools · Stdio MCP · SKILL.md<br/>os-tools.ts · mcp-client.ts · skills-loader.ts"]
+        Loop["Multi-Step Tool Loop + Plan/Ask/Auto + Doom-Loop<br/>agent-loop.ts · model-tiers.ts · repo-map.ts"]
+        Tools["21 OS Tools · Stdio/HTTP MCP · Hooks · SKILL.md<br/>os-tools.ts · mcp-client.ts · hooks.ts · brownfield.ts"]
     end
 
     subgraph Gates["Deterministic Verification Gates"]
@@ -180,29 +187,32 @@ bench-studio/
 ├── bin/
 │   └── bench-studio.mjs        # CLI entrypoint (--demo, --lang, --port, --data-dir, --no-open)
 ├── benchmarks/
-│   ├── README.md               # Scenario specs (E1–E5) & methodology
+│   ├── README.md               # Scenario specs (E1–E5, B1–B5) & methodology
 │   ├── run-eval.mjs            # Reproducible offline Naive Loop vs. Bench Harness evaluator
 │   └── latest-results.json     # Last recorded benchmark report
 ├── src/
 │   ├── server.ts               # Local HTTP server, SSE event bus, auth & static UI host
 │   ├── demo-seed.ts            # Idempotent Zero-Key Showcase seeder (real Git commits + L1–L4)
-│   ├── agent-loop.ts           # Multi-step tool-calling loop, parallel read batching & cache telemetry
-│   ├── runtime.ts              # Supervisor runtime, role task pools, checkpointing & crash recovery
+│   ├── agent-loop.ts           # Tool-calling loop, Plan/Ask/Auto HITL, Anthropic SSE/cache & Doom-Loop
+│   ├── brownfield.ts           # Polyglot stack detector (TS/Py/Go/Rust), post-edit diagnostics & worktree GC
+│   ├── repo-map.ts             # Cross-language AST/Symbol Repo Map with centrality & focus scoring
+│   ├── hooks.ts                # Workspace PreToolUse / PostToolUse / Stop declarative hooks
+│   ├── runtime.ts              # Supervisor runtime, role task pools, step checkpoints & crash recovery
 │   ├── runtime-helpers.ts      # Gate evaluation, artifact & SHA-256 diff verification helpers
-│   ├── team-store.ts           # Project state machine, clarify/PRD/arch/slices & attestations
+│   ├── team-store.ts           # Project state machine, 3-way merge syncRelease & tool approvals
 │   ├── company-store.ts        # Studio roster, model connections & encrypted secret refs
-│   ├── project-store.ts        # SQLite WAL engine, 32 versioned migrations & event idempotency
+│   ├── project-store.ts        # SQLite WAL engine, 33 versioned migrations & event idempotency
 │   ├── wave-planner.ts         # Vertical story slicing, arch coverage & multi-wave planning
 │   ├── quality-gates.ts        # Anti-Stub, Anti-Mock ledger, Chrome CDP smoke & craft gates
 │   ├── infra-contract.ts       # AES-256-GCM local vault, hot-bind env & NODE_ENV fail-fast check
-│   ├── repo-instructions.ts    # Autoloader for workspace AGENTS.md / CLAUDE.md
-│   ├── workspace-files.ts      # Realpath-fenced file tree, line reader, Git Diff & Host Open
-│   ├── os-tools.ts             # 17 controlled OS tools & macOS sandbox-exec isolation
-│   ├── mcp-client.ts           # Stdio MCP client integration & tool discovery
-│   ├── skills-loader.ts        # Progressive SKILL.md discovery & injection
-│   ├── migrations/             # 002..033 (32 versioned SQLite migrations)
+│   ├── repo-instructions.ts    # Recursive AGENTS.md / CLAUDE.md / .claude/rules/*.md autoloader
+│   ├── workspace-files.ts      # Realpath-fenced file tree, line reader, Git Diff & candidate worktrees
+│   ├── os-tools.ts             # 21 controlled OS tools, shell hardening & macOS sandbox-exec
+│   ├── mcp-client.ts           # .mcp.json discovery, Stdio & Streamable HTTP/SSE MCP (resources/prompts)
+│   ├── skills-loader.ts        # Progressive SKILL.md discovery & /skill:<name> prompt expansion
+│   ├── migrations/             # 002..034 (33 versioned SQLite migrations)
 │   └── ui/                     # Zero-framework strict-CSP studio UI + live i18n.js + cmdk.js
-├── test/                       # 52 test files (101 unit, HTTP E2E, security & headless Chrome CDP checks)
+├── test/                       # 55 test files (113 unit, HTTP E2E, security & headless Chrome CDP checks)
 ├── desktop/                    # Optional Electron desktop wrapper
 ├── docs/assets/                # English (en-*) & Chinese (0*) workbench screenshots
 ├── .github/

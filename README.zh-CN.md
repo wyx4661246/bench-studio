@@ -57,9 +57,9 @@
 
 ## ⚡ 可复现工程门禁评测
 
-运行 `npm run eval`（[benchmarks/run-eval.mjs](benchmarks/run-eval.mjs)）可在完全离线、确定性的环境下横向对比 **朴素单 Agent 循环（Naive Loop）** 与 **Bench Studio 确定性工程护栏（Harness）** 在真实源码模块上的拦截率与吞吐收益（详见 [benchmarks/README.md](benchmarks/README.md) 与 [`benchmarks/latest-results.json`](benchmarks/latest-results.json)）：
+运行 `npm run eval`（[benchmarks/run-eval.mjs](benchmarks/run-eval.mjs)）可在完全离线、确定性的环境下横向对比 **朴素单 Agent 循环（Naive Loop）** 与 **Bench Studio 确定性工程护栏（Harness）** 在真实源码模块上的 10 项工程门禁与内核能力评测（`E1`–`E5` + `B1`–`B5`，详见 [benchmarks/README.md](benchmarks/README.md) 与 [`benchmarks/latest-results.json`](benchmarks/latest-results.json)）：
 
-> 本地实测（Node v22.22.2 · `darwin/arm64`）：故障模式拦截率 **Bench Harness `5/5 (100%)`** vs. **Naive Loop `0/5 (0%)`**；并发只读工具批处理加速 **`3.16x`**（`199ms → 63ms`）。
+> 本地实测（Node v22.22.2 · `darwin/arm64`）：全部 **Bench Harness `10/10 (100%)`** vs. **Naive Loop `0/10 (0%)`**（含 Brownfield 多语言诊断、Doom-Loop 熔断、Ask 人机审批、PreToolUse Hook 拦截、跨语言 AST Repo Map 召回）；并发只读工具批处理加速 **`3.19x`**（`204ms → 64ms`）。
 
 ---
 
@@ -110,12 +110,12 @@ npm run desktop
 
 | 模块 | 能力要点 |
 | --- | --- |
-| **原生多步 Agent Loop** | 0 外部 CLI 依赖，支持 OpenAI 兼容网关、Anthropic Claude 与本机 Ollama；流式 SSE 输出、**只读工具并发批处理（`Promise.all`）**、Prompt Cache 命中率与参考费用统计、32K 推理思考与 3 级模型路由（`L3` / `L2` / `L1`） |
+| **原生多步 Agent Loop** | 0 外部 CLI 依赖，完整支持 OpenAI 兼容网关、**Anthropic SSE 流式 / Extended Thinking / Prompt Caching** 与本机 Ollama；**`Plan / Ask / Auto` 权限审批与工作区 Hooks（`PreToolUse`/`PostToolUse`/`Stop`）**、步骤级 Git 检查点与 1 键时光回溯、**只读工具并发批处理（`Promise.all`）**、**Doom-Loop 熔断** 与语义上下文压缩 |
+| **多语言 Brownfield & AST Repo Map** | 自动探测 TS/Node/Python/Go/Rust 多语言技术栈并生成安全验证命令；支持缩进模糊匹配 `edit_file` + 原子多 hunk `apply_patch` + **改后即时编译诊断**；内置零外部依赖 **跨语言 AST/符号 Repo Map (`repo_map`)** 按引用中心性与关键词加权引导定位 |
 | **结构化需求与设计工作台** | Gate 0 需求澄清 → 竞品拆解与 AI 联网调研 → 结构化 PRD（业务上下文 + EARS 条款 + 追溯矩阵 + 可交互原型）→ 架构选型澄清与 L1–L4 交互沙盘 |
-| **长程切片与角色任务池** | 垂直用户故事切片（`docs/03-tasks.md`）、`M1 契约冻结 → M2 QA 锁卷 → US 切片编码`、角色个人优先级任务池（支持 P0 插队、群聊中途插话纠偏抢占、服务重启孤儿任务自动恢复） |
+| **长程切片、3-Way 合并与任务池** | 垂直用户故事切片（`docs/03-tasks.md`）、`M1 契约冻结 → M2 QA 锁卷 → US 切片编码`、角色个人优先级任务池（支持 P0 插队、群聊插话抢占、断点检查点恢复），交付支持 **Git 3-Way Merge `syncRelease`** 与冲突自动安全中止 |
 | **防 Mock 漂移与热绑定** | `mock_ledger` 显式区分 `real` / `external_sandbox` / `internal_temp`，严禁将临时桩伪装为全真验收；支持 `.env` / 数据库密钥本地 AES-256-GCM 加密热绑定并自动重测转真 |
-| **确定性外环门禁** | Anti-Stub 静态拦截（拦截 TODO/空壳/占位文案）、Design Craft Gate（Geist/Linear 工艺与对比度）、Chrome CDP 真浏览器交互冒烟、生产模式 `NODE_ENV=production` Fail-Fast 校验 |
-| **安全文件工作台、Diff 审阅与工具生态** | 严格 `realpathSync` 边界限制（屏蔽 `.git` / `node_modules` / `.env*` / `*.sqlite*` / 私钥），内置**红绿行级 Git Diff 审阅 + 非破坏性单切片 `git revert` 安全回滚**、`Cmd+K / Cmd+P` 全局命令与文件快搜、实时 SSE 执行轨迹流、自动继承仓库 `AGENTS.md / CLAUDE.md`，以及 17 项受控 OS 工具 + Stdio MCP + `SKILL.md` |
+| **开放生态标准与工作台** | 严格 `realpathSync` 边界（屏蔽 `.git` / `node_modules` / `.env*` / `*.sqlite*` / 私钥），内置**红绿行级 Git Diff + 非破坏性单切片 `git revert`**、候选 Worktree 查看器、`Cmd+K / Cmd+P` 快搜、实时 SSE Shell 流；原生支持 **`.mcp.json` / `.cursor/mcp.json` 自动发现**、**Streamable HTTP/SSE MCP（含 `resources` / `prompts`）**、递归 **`AGENTS.md` / `CLAUDE.md` / `.claude/rules/*.md`**、**21 项 OS 工具** 与 **`/skill:<name>`** 显式展开 |
 
 ---
 
@@ -140,8 +140,8 @@ flowchart TB
     subgraph Runtime["Supervisor & Multi-Agent Execution Engine"]
         Sup["Supervisor & Role Task Pool<br/>runtime.ts · runtime-helpers.ts"]
         Plan["Vertical Story & Multi-Wave Planner<br/>wave-planner.ts · specialists.ts"]
-        Loop["Native Multi-Step Agent Loop<br/>agent-loop.ts · model-tiers.ts"]
-        Tools["17 OS Tools · Stdio MCP · SKILL.md<br/>os-tools.ts · mcp-client.ts · skills-loader.ts"]
+        Loop["Native Multi-Step Agent Loop + HITL + Doom-Loop<br/>agent-loop.ts · model-tiers.ts · repo-map.ts"]
+        Tools["21 OS Tools · Stdio/HTTP MCP · Hooks · SKILL.md<br/>os-tools.ts · mcp-client.ts · hooks.ts · brownfield.ts"]
     end
 
     subgraph Gates["Deterministic Verification Gates"]
@@ -170,26 +170,30 @@ flowchart TB
 bench-studio/
 ├── src/
 │   ├── server.ts               # 本地 HTTP 服务、SSE 事件总线、鉴权与跨平台 CLI 入口
-│   ├── agent-loop.ts           # 原生多步 Tool-Calling Agent Loop、模型探测与目录拉取
-│   ├── runtime.ts              # Supervisor 运行时、角色任务池调度、长程执行与异常恢复
-│   ├── runtime-helpers.ts      # 交付门禁判定、产物检查与运行辅助函数
-│   ├── team-store.ts           # 项目全生命周期状态机、需求/架构/切片与验收账本
+│   ├── agent-loop.ts           # 原生 Agent Loop、Plan/Ask/Auto 审批、Anthropic 流式缓存与 Doom-Loop 熔断
+│   ├── brownfield.ts           # 多语言存量仓库识别（TS/Py/Go/Rust）、改后即时编译诊断与 worktree 清理
+│   ├── repo-map.ts             # 跨语言 AST / 符号索引图谱生成器（TS/JS/Py/Go/Rust/SQL/HTML）
+│   ├── hooks.ts                # PreToolUse / PostToolUse / Stop 声明式工作区生命周期 Hooks
+│   ├── runtime.ts              # Supervisor 运行时、任务池调度、步骤 Git 检查点与异常恢复
+│   ├── runtime-helpers.ts      # 交付门禁判定、Repo Map 摘要与 SHA-256 契约核验
+│   ├── team-store.ts           # 项目状态机、3-Way Merge syncRelease、审批流与切片账本
 │   ├── company-store.ts        # 工作室、专家岗位、模型连接（含加密凭据）与路由记忆
 │   ├── project-store.ts        # SQLite WAL 底座、33 个版本化 SQL 迁移与事件幂等账本
 │   ├── wave-planner.ts         # 垂直故事拆单、架构覆盖率/Diff 与多波次路线图规划
 │   ├── quality-gates.ts        # Anti-Stub、防 Mock 漂移、Chrome CDP 真浏览器与视觉门禁
 │   ├── infra-contract.ts       # AES-256-GCM 本地密钥库、环境热绑定与生产 Fail-Fast 检查
-│   ├── workspace-files.ts      # 目录边界隔离的项目文件检索、读取与本机 Finder/编辑器联动
+│   ├── repo-instructions.ts    # 递归继承仓库 AGENTS.md / CLAUDE.md / .claude/rules/*.md
+│   ├── workspace-files.ts      # 目录边界隔离的文件/Diff/候选 Worktree 浏览器与本机联动
 │   ├── repo-teardown.ts        # 标杆代码仓静态拆解与 Bench Vault 模式沉淀
-│   ├── os-tools.ts             # 17 项受控 OS 工具与 macOS sandbox-exec 隔离
-│   ├── mcp-client.ts           # 标准 Stdio MCP 客户端挂载与工具探测
-│   ├── skills-loader.ts        # 渐进式 SKILL.md 技能发现与加载
-│   ├── migrations/             # 002..033（共 32 个）增量式 SQLite schema 迁移脚本
+│   ├── os-tools.ts             # 21 项受控 OS 工具、Shell 加固与 macOS sandbox-exec 隔离
+│   ├── mcp-client.ts           # .mcp.json 自动发现、Stdio 与 Streamable HTTP/SSE MCP (resources/prompts)
+│   ├── skills-loader.ts        # 渐进式 SKILL.md 技能发现与 /skill:<name> 显式展开
+│   ├── migrations/             # 002..034（共 33 个）增量式 SQLite schema 迁移脚本
 │   └── ui/                     # 零框架、严格 CSP（0 内联 style）、EN/中文实时切换前端工作台
 ├── bin/
 │   └── bench-studio.mjs        # 跨平台 CLI 入口（--demo / --lang / --port / --data-dir / --no-open）
-├── benchmarks/                 # 离线可复现工程门禁对比基准套件（npm run eval）
-├── test/                       # 52 个测试文件（101 项单元、HTTP E2E 与无头 Chrome CDP 用例）
+├── benchmarks/                 # 离线可复现工程门禁对比基准套件（E1–E5 + B1–B5，npm run eval）
+├── test/                       # 55 个测试文件（113 项单元、HTTP E2E 与无头 Chrome CDP 用例）
 ├── desktop/                    # Electron 桌面壳包装入口
 ├── docs/assets/                # 实机中英文界面预览截图
 ├── .github/workflows/ci.yml    # GitHub Actions CI（严格 tsc + 全量测试 + benchmarks 校验）
@@ -201,7 +205,7 @@ bench-studio/
 
 ## 🛠 开发与验证
 
-运行全部静态类型检查、自动化测试套件与可复现门禁评测（包含 `tsc --noEmit` 严格模式 + 101 项单元/HTTP E2E/Chrome CDP 用例 + 5 项 Harness 基准评测）：
+运行全部静态类型检查、自动化测试套件与可复现门禁评测（包含 `tsc --noEmit` 严格模式 + 113 项单元/HTTP E2E/Chrome CDP 用例 + 10 项 Harness 基准评测）：
 
 ```bash
 # 仅需安装 devDependencies（CI 或纯 Web 模式可跳过 Electron 二进制下载）

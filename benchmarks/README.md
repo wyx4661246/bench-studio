@@ -17,3 +17,8 @@ npm run eval
 | `E3` | **Silent Mock Drift & Prod Fallbacks** | Agent claims passing without `DATABASE_URL` and omits `mock_ledger` / fail-fast | `probeTargetMockLedger` + `runInfraContractGate` |
 | `E4` | **Browser Runtime & AI UI Slop** | Static `curl` returns `200 OK` despite runtime JS errors & nested slop cards | `runBrowserRuntimeSmoke` + `runDesignCraftGate` (Chrome CDP) |
 | `E5` | **Concurrent Read-Only Tool Execution** | Sequential `for` loop executes 4 file/search calls one-by-one (`~4x` wait) | `executeToolCallsBatch` (`Promise.all` reads, write barrier preserved) |
+| `B1` | **Polyglot Brownfield & Post-Edit Diagnostics** | Naive file writes leave syntax/type regressions unnoticed | `detectProjectStack` + `runPostEditDiagnostics` immediately after edit |
+| `B2` | **Doom-Loop Circuit Breaker** | Agent repeats identical tool calls until `maxSteps` is exhausted | Loop intervention warning @3 + automatic circuit abort @4 |
+| `B3` | **Ask-Mode HITL Approval Gate** | Auto-executing writes overwrite protected files without confirmation | `permissionMode: 'ask'` diff preview + reject/session-allow callback |
+| `B4` | **`PreToolUse` Declarative Policy Hook** | Unhooked agent deletes protected workspace schema files | `.bench/hooks.json` exit-code-2 blocker before tool execution |
+| `B5` | **Cross-Language AST / Symbol Repo Map** | Shallow JS regex misses TypeScript classes/methods, Python, Go, and Rust | `buildRepoMap` (TS Compiler AST + Py/Go/Rust/SQL centrality ranking) |

@@ -133,7 +133,7 @@ test('v50: loadDemoProject action idempotently seeds fresh studio & benchmarks e
     cwd: new URL('..', import.meta.url).pathname,
     encoding: 'utf8',
   })
-  assert.ok(evalOut.includes('Bench Harness 5/5 (100%)'), `expected 5/5 eval pass, got:\n${evalOut}`)
+  assert.match(evalOut, /Bench Harness \d+\/\d+ \(100%\)/, `expected 100% eval pass, got:\n${evalOut}`)
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { bin?: Record<string, string> }
   assert.equal(pkg.bin?.['bench-studio'], './bin/bench-studio.mjs')
 })

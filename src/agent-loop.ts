@@ -24,6 +24,7 @@ import { runLocalBrowserScenario } from './quality-gates.ts'
 import type { BrowserActionStep } from './quality-gates.ts'
 import { runPostEditDiagnostics } from './brownfield.ts'
 import { executeWorkspaceHooks } from './hooks.ts'
+import { buildRepoMap } from './repo-map.ts'
 
 export type ModelProtocol = 'openai' | 'anthropic' | 'ollama'
 export type ToolProfile = 'readonly' | 'scoped_write' | 'qa_verify'
@@ -94,6 +95,7 @@ export const PARALLEL_READONLY_TOOLS = new Set<string>([
   'list_files',
   'find_files',
   'grep_search',
+  'repo_map',
   'git_status',
   'git_diff',
   'os_info',
@@ -576,6 +578,18 @@ const TOOL_SPECS = [
     },
   },
   {
+    name: 'repo_map',
+    description: '生成多语言 AST 与符号索引图谱（TypeScript/JS/Python/Go/Rust/SQL/HTML），按引用中心性与关键词聚焦排序，免盲目逐个 read_file。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '可选子目录（默认为当前工作区根目录，也支持 _upstream/<repoId>）' },
+        focus: { type: 'string', description: '可选聚焦关键词（如 auth, order, SQLite），命中路径或符号名自动加权排前' },
+        max_files: { type: 'integer', description: '最多展示的文件数（默认 35，上限 80）' },
+      },
+    },
+  },
+  {
     name: 'read_file',
     description: '读取当前工作区或 _upstream/<repoId> 中的文本文件（带行号）。',
     parameters: {
@@ -823,9 +837,9 @@ function toolsForProfile(profile: ToolProfile, hasWorkspace: boolean, opts?: Age
   if (hasWorkspace) {
     const netTools = opts?.allowWebFetch !== false ? ['web_search', 'web_fetch'] : []
     const allowed = effectiveProfile === 'readonly'
-      ? new Set(['list_files', 'find_files', 'read_file', 'grep_search', 'git_status', 'git_diff', 'os_info', 'load_skill', 'submit_deliverable', ...netTools])
+      ? new Set(['list_files', 'find_files', 'repo_map', 'read_file', 'grep_search', 'git_status', 'git_diff', 'os_info', 'load_skill', 'submit_deliverable', ...netTools])
       : effectiveProfile === 'qa_verify'
-        ? new Set(['list_files', 'find_files', 'read_file', 'grep_search', 'run_shell', 'run_check', 'git_status', 'git_diff', 'os_info', 'load_skill', 'browser_interact', 'update_todo', 'submit_deliverable'])
+        ? new Set(['list_files', 'find_files', 'repo_map', 'read_file', 'grep_search', 'run_shell', 'run_check', 'git_status', 'git_diff', 'os_info', 'load_skill', 'browser_interact', 'update_todo', 'submit_deliverable'])
         : new Set(TOOL_SPECS.filter(t => opts?.allowWebFetch !== false || (t.name !== 'web_fetch' && t.name !== 'web_search')).map(t => t.name))
     for (const spec of TOOL_SPECS) {
       if (allowed.has(spec.name)) list.push({ name: spec.name, description: spec.description, parameters: spec.parameters as unknown as Record<string, unknown> })
@@ -1268,6 +1282,21 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Pr
         result.upstreamRepos = upstreams.map(u => `_upstream/${u.repoId} (${u.taskTitle})`)
       }
       return { output: JSON.stringify(result) }
+    }
+
+    if (call.name === 'repo_map') {
+      const targetInfo = resolveReadTarget(String(args.path ?? '.'), workspace, upstreams)
+      if (targetInfo.target === '__UPSTREAM_ROOT__') {
+        return { output: JSON.stringify({ upstreamRepos: upstreams.map(u => `_upstream/${u.repoId}`), hint: '请传入具体路径如 _upstream/<repoId>' }) }
+      }
+      const subRel = relative(targetInfo.root, targetInfo.target) || '.'
+      const focus = typeof args.focus === 'string' ? args.focus.trim() : undefined
+      const maxFiles = typeof args.max_files === 'number' ? args.max_files : 35
+      const map = buildRepoMap(targetInfo.root, { subpath: subRel, focus, maxFiles, maxChars: 9000 })
+      const body = map.formatted || '(未扫描到代码符号文件)'
+      return {
+        output: `REPO MAP (${map.includedFiles}/${map.totalFilesScanned} files${map.usedTypeScriptAst ? ' · TypeScript AST' : ''})\n${body.slice(0, maxToolOutput)}`,
+      }
     }
 
     if (call.name === 'read_file') {

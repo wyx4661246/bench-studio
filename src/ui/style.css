@@ -2910,10 +2910,10 @@ details.section[open] > summary { margin-bottom: 12px; }
 .lh-trace-body { color: var(--ds-ink-primary); word-break: break-word; }
 
 /* Cmd+K / Cmd+P Global Command Palette */
-#studio-messenger .dsh-cmdk-btn {
+#studio-messenger .sm-head .dsh-head-tools > .dsh-cmdk-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   width: auto;
   min-width: max-content;
   font-family: var(--ds-font-mono);

@@ -454,6 +454,8 @@ const REGEX_EN = [
   [/^阶段停点待拍板 · (.+)$/, 'Stage Gate Review · $1'],
   [/^提案 v(\d+)$/, 'Proposal v$1'],
   [/^根目录(\s*\d*)$/, 'Root$1'],
+  [/^内置工具能力（(\d+) 项）：.+$/, 'Built-in Tools ($1): Edit/Patch, AST Repo Map, Glob/Grep, Shell, Git Diff, Web Fetch, Todo'],
+  [/^尚未在设置挂载外部 MCP 服务.+内置 (\d+) 项 OS\/Skill 工具.+$/, 'No studio MCP server configured (also auto-discovers project .mcp.json stdio/HTTP servers). $1 built-in OS/Skill tools (AST Repo Map, Patch, Shell, Git Diff, Web Fetch, load_skill) are ready.'],
 ]
 
 const PLACEHOLDER_EN = {

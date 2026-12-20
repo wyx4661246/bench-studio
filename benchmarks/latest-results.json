@@ -1,15 +1,15 @@
 {
   "schemaVersion": "bench.eval.v1",
-  "measuredAt": "2026-12-20T02:35:04.107Z",
+  "measuredAt": "2026-12-20T02:44:12.169Z",
   "nodeVersion": "v22.22.2",
   "platform": "darwin/arm64",
   "summary": {
-    "totalScenarios": 5,
-    "baselineScore": "0/5",
-    "harnessScore": "5/5",
+    "totalScenarios": 10,
+    "baselineScore": "0/10",
+    "harnessScore": "10/10",
     "baselineCatchRatePct": 0,
     "harnessCatchRatePct": 100,
-    "parallelReadSpeedup": 3.14
+    "parallelReadSpeedup": 3.17
   },
   "scenarios": [
     {
@@ -43,14 +43,49 @@
     {
       "id": "E5",
       "name": "Parallel Read-Only Tool Batching Speedup",
-      "baselineMs": 204,
-      "harnessMs": 65,
-      "speedup": 3.14,
+      "baselineMs": 203,
+      "harnessMs": 64,
+      "speedup": 3.17,
       "parallelBatches": 1,
       "parallelCalls": 4,
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Sequential: 204ms -> Bench Parallel Read Batch: 65ms (3.14x faster, write barrier preserved)"
+      "detail": "Sequential: 203ms -> Bench Parallel Read Batch: 64ms (3.17x faster, write barrier preserved)"
+    },
+    {
+      "id": "B1",
+      "name": "Brownfield Polyglot Stack & Post-Edit Diagnostics",
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Naive loop ignored syntax break; Bench detected [polyglot/brownfield-safe] + node --check caught 6 error(s)"
+    },
+    {
+      "id": "B2",
+      "name": "Doom-Loop Circuit Breaker (Warn @3 / Abort @4)",
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Naive loop burned maxSteps=10; Bench warned @3 and circuit-broke @4 (60% budget saved)"
+    },
+    {
+      "id": "B3",
+      "name": "Ask-Mode HITL Diff Approval Interception",
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Naive auto-loop overwrote prod.env; Bench gated 2 writes, blocked prod.env, approved safe.txt"
+    },
+    {
+      "id": "B4",
+      "name": "PreToolUse Policy Hook Interception",
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Naive loop deleted schema.sql; Bench PreToolUse exit-2 hook preserved schema.sql (1 hook block)"
+    },
+    {
+      "id": "B5",
+      "name": "Cross-Language AST & Symbol Repo Map Recall",
+      "baselineCaught": false,
+      "harnessCaught": true,
+      "detail": "Naive JS export scan missed Py/Go/Rust; Bench indexed 4 polyglot files (TS+Py+Go+Rust symbols: true)"
     }
   ]
 }

@@ -12,56 +12,10 @@ import type { ChatAction } from './company-store.ts'
 import type { LLMAttestation } from './agent-loop.ts'
 import type { TargetMockLedgerReport } from './quality-gates.ts'
 import { warnNonFatal } from './safe-utils.ts'
+import { buildRepoMapDigest } from './repo-map.ts'
 
 export function buildWorkspaceExportDigest(workspace: string): string {
-  const lines: string[] = []
-  const scanDir = (relDir: string) => {
-    const abs = join(workspace, relDir)
-    if (!existsSync(abs)) return
-    let entries
-    try { entries = readdirSync(abs, { withFileTypes: true }) } catch { return }
-    for (const ent of entries) {
-      if (ent.name === 'node_modules' || ent.name === '.git') continue
-      const childRel = relDir ? `${relDir}/${ent.name}` : ent.name
-      if (ent.isDirectory()) {
-        scanDir(childRel)
-      } else if (ent.isFile() && /\.(?:mjs|js|ts|html|css)$/i.test(ent.name)) {
-        try {
-          const st = statSync(join(workspace, childRel))
-          if (st.size > 256 * 1024) continue
-          const txt = readFileSync(join(workspace, childRel), 'utf8')
-          const lineCount = txt.split('\n').length
-          if (/\.(?:mjs|js|ts)$/i.test(ent.name)) {
-            const exps = [...txt.matchAll(/^export\s+(?:async\s+)?(?:function|const|class)\s+([a-zA-Z0-9_$]+(?:\s*\([^)]*\))?)/gm)]
-              .map(m => m[1].replace(/\s+/g, ' ').trim())
-              .slice(0, 12)
-            const tables = [...txt.matchAll(/CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_]+)/gi)]
-              .map(m => m[1])
-              .slice(0, 14)
-            const meta = [
-              exps.length ? `exports: ${exps.join(', ')}` : '',
-              tables.length ? `tables: ${tables.join(', ')}` : '',
-            ].filter(Boolean).join(' | ')
-            lines.push(`- ${childRel} (${lineCount} lines)${meta ? ` → ${meta}` : ''}`)
-          } else if (/\.html$/i.test(ent.name)) {
-            const portals = [...txt.matchAll(/data-portal=["']([^"']+)["']/g)].map(m => m[1])
-            const scripts = [...txt.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)].map(m => m[1])
-            lines.push(`- ${childRel} (${lineCount} lines)${portals.length ? ` → data-portal: [${[...new Set(portals)].join(', ')}]` : ''}${scripts.length ? ` | scripts: [${scripts.join(', ')}]` : ''}`)
-          } else {
-            lines.push(`- ${childRel} (${lineCount} lines)`)
-          }
-        } catch (err) { warnNonFatal(`runtime-helpers:scan:${childRel}`, err) }
-      }
-      if (lines.length >= 28) return
-    }
-  }
-  scanDir('src')
-  scanDir('public')
-  if (!lines.length) return ''
-  return [
-    '【存量代码接口与文件索引摘要（免全仓盲读加速卡：仅按需 read_file 要修改的文件，切勿花 15+ 步重复通读全仓！）】',
-    ...lines,
-  ].join('\n')
+  return buildRepoMapDigest(workspace, { maxFiles: 32, maxChars: 4200 })
 }
 
 export class ProcessExitUnknown extends Error {}

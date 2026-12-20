@@ -94,7 +94,7 @@ export function detectHostOSInfo(forceRefresh = false): HostOSInfo {
     sandboxAvailable,
     runtimes,
     builtinTools: [
-      'list_files', 'find_files', 'read_file', 'grep_search',
+      'list_files', 'find_files', 'repo_map', 'read_file', 'grep_search',
       'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file',
       'run_shell', 'run_check', 'git_status', 'git_diff',
       'os_info', 'load_skill', 'web_search', 'web_fetch', 'browser_interact',

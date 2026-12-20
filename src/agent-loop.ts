@@ -22,6 +22,7 @@ import type { ModelBenchmark, ModelCatalogEntry } from './model-tiers.ts'
 import { loadSkillByName, listSkillSummaries } from './skills-loader.ts'
 import { runLocalBrowserScenario } from './quality-gates.ts'
 import type { BrowserActionStep } from './quality-gates.ts'
+import { runPostEditDiagnostics } from './brownfield.ts'
 
 export type ModelProtocol = 'openai' | 'anthropic' | 'ollama'
 export type ToolProfile = 'readonly' | 'scoped_write' | 'qa_verify'
@@ -45,7 +46,7 @@ export type UpstreamRepo = {
 }
 
 export type StreamDelta = {
-  kind: 'text' | 'reasoning'
+  kind: 'text' | 'reasoning' | 'shell'
   chunk: string
   step: number
 }
@@ -88,9 +89,9 @@ export type LLMAttestation = {
 
 export const PARALLEL_READONLY_TOOLS = new Set<string>([
   'read_file',
-  'list_dir',
+  'list_files',
   'find_files',
-  'search_text',
+  'grep_search',
   'git_status',
   'git_diff',
   'os_info',
@@ -198,13 +199,21 @@ export type AgentLoopOptions = {
   onEvent?: (kind: string, body: string) => void
   onDelta?: (delta: StreamDelta) => void
   onTodo?: (todos: TodoItem[]) => void
-  sandboxRunner?: (executable: string, args: string[], cwd: string, timeout: number) => Promise<{ code: number | null; output: string }>
+  sandboxRunner?: (
+    executable: string,
+    args: string[],
+    cwd: string,
+    timeout: number,
+    onChunk?: (chunk: string, channel: 'stdout' | 'stderr') => void,
+  ) => Promise<{ code: number | null; output: string }>
 }
 
 type ToolCall = { id: string; name: string; arguments: Record<string, unknown>; parseError?: string }
+type AnthropicThinkingBlock = { type: 'thinking' | 'redacted_thinking'; thinking?: string; signature?: string; data?: string }
 type ProviderResponse = {
   text: string
   reasoning?: string
+  thinkingBlocks?: AnthropicThinkingBlock[]
   toolCalls: ToolCall[]
   model?: string
   tokens?: number
@@ -583,15 +592,42 @@ const TOOL_SPECS = [
   },
   {
     name: 'edit_file',
-    description: '精确替换工作区内已有文件的唯一连续片段，适合局部修改。',
+    description: '精确或缩进容错地局部修改工作区已有文件，支持可选行号范围与 replace_all；修改后自动运行语法诊断并反馈。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: '工作区内的相对路径' },
-        old_text: { type: 'string', description: '文件中唯一匹配的原文片段' },
+        old_text: { type: 'string', description: '待替换的原文片段' },
         new_text: { type: 'string', description: '替换后的新片段' },
+        replace_all: { type: 'boolean', description: '是否替换全部匹配项（默认 false）' },
+        start_line: { type: 'integer', description: '可选起始行号提示（从 1 开始）' },
+        end_line: { type: 'integer', description: '可选结束行号提示（含）' },
       },
       required: ['path', 'old_text', 'new_text'],
+    },
+  },
+  {
+    name: 'apply_patch',
+    description: '在单个文件内原子执行多个局部修改块（hunks）。所有块全部匹配后才落盘并自动触发语法诊断，适合多处局部更新。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '工作区内的相对路径' },
+        hunks: {
+          type: 'array',
+          description: '按顺序检查与应用的局部替换列表',
+          items: {
+            type: 'object',
+            properties: {
+              old_text: { type: 'string', description: '待匹配的原文片段' },
+              new_text: { type: 'string', description: '替换后的新片段' },
+              replace_all: { type: 'boolean', description: '是否替换该片段的全部出现（默认 false）' },
+            },
+            required: ['old_text', 'new_text'],
+          },
+        },
+      },
+      required: ['path', 'hunks'],
     },
   },
   {
@@ -757,6 +793,8 @@ const TOOL_SPECS = [
   },
 ] as const
 
+export const BUILTIN_TOOL_NAMES: readonly string[] = TOOL_SPECS.map(t => t.name)
+
 function toolsForProfile(profile: ToolProfile, hasWorkspace: boolean, opts?: AgentLoopOptions) {
   const list: { name: string; description: string; parameters: Record<string, unknown> }[] = []
   if (hasWorkspace) {
@@ -861,7 +899,15 @@ function walkFiles(dir: string, root: string, prefix: string, out: string[], lim
   }
 }
 
-async function runFallbackShell(executable: string, args: string[], cwd: string, timeout: number, home?: string, signal?: AbortSignal) {
+async function runFallbackShell(
+  executable: string,
+  args: string[],
+  cwd: string,
+  timeout: number,
+  home?: string,
+  signal?: AbortSignal,
+  onChunk?: (chunk: string, channel: 'stdout' | 'stderr') => void,
+) {
   return new Promise<{ code: number | null; output: string }>((resolveDone) => {
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
@@ -876,21 +922,35 @@ async function runFallbackShell(executable: string, args: string[], cwd: string,
     }
     const child = spawn(executable, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let out = ''
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined
     const killGroup = (sig: NodeJS.Signals) => {
       if (!child.pid) return
       try { process.kill(-child.pid, sig) } catch { /* exited */ }
     }
-    const timer = setTimeout(() => killGroup('SIGTERM'), timeout)
-    timer.unref()
-    const onAbort = () => killGroup('SIGTERM')
-    signal?.addEventListener('abort', onAbort, { once: true })
-    for (const s of [child.stdout, child.stderr]) {
-      s.setEncoding('utf8')
-      s.on('data', chunk => { out = (out + chunk).slice(-maxToolOutput) })
+    const stopGroup = () => {
+      killGroup('SIGTERM')
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => killGroup('SIGKILL'), 3000)
+        forceKillTimer.unref()
+      }
     }
+    const timer = setTimeout(stopGroup, timeout)
+    timer.unref()
+    const onAbort = () => stopGroup()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const attachStream = (stream: NodeJS.ReadableStream, channel: 'stdout' | 'stderr') => {
+      stream.setEncoding('utf8')
+      stream.on('data', (chunk: string) => {
+        out = (out + chunk).slice(-maxToolOutput)
+        onChunk?.(chunk, channel)
+      })
+    }
+    attachStream(child.stdout, 'stdout')
+    attachStream(child.stderr, 'stderr')
     child.once('error', err => { out += '\n' + err.message })
     child.once('close', code => {
       clearTimeout(timer)
+      if (forceKillTimer) clearTimeout(forceKillTimer)
       signal?.removeEventListener('abort', onAbort)
       killGroup('SIGKILL')
       resolveDone({ code, output: out })
@@ -898,7 +958,119 @@ async function runFallbackShell(executable: string, args: string[], cwd: string,
   })
 }
 
-async function executeTool(call: ToolCall, opts: AgentLoopOptions): Promise<{ output: string; submitted?: string; touched?: string }> {
+function applyEditBlock(
+  current: string,
+  params: { rel: string; oldText: string; newText: string; replaceAll?: boolean; startLine?: number; endLine?: number },
+): { updated: string; matchMode: 'exact' | 'window_exact' | 'indentation_fuzzy'; replacements: number } {
+  const { rel, oldText, newText, replaceAll = false, startLine, endLine } = params
+  if (!oldText) throw new Error('old_text 不能为空')
+
+  const replaceInSlice = (source: string, mode: 'exact' | 'window_exact') => {
+    const first = source.indexOf(oldText)
+    if (first < 0) return null
+    if (replaceAll) {
+      const parts = source.split(oldText)
+      return { updated: parts.join(newText), matchMode: mode, replacements: parts.length - 1 }
+    }
+    if (source.indexOf(oldText, first + 1) >= 0) {
+      throw new Error(`old_text 在 ${rel} 中出现多次，请补充上下文行、指定 start_line/end_line 或设置 replace_all=true`)
+    }
+    return { updated: source.slice(0, first) + newText + source.slice(first + oldText.length), matchMode: mode, replacements: 1 }
+  }
+
+  // 1) Optional line-window scoped exact match
+  if ((startLine && startLine > 0) || (endLine && endLine > 0)) {
+    const eol = current.includes('\r\n') ? '\r\n' : '\n'
+    const lines = current.split(eol)
+    const fromIdx = Math.max(0, (Number(startLine) || 1) - 1)
+    const toIdx = Math.min(lines.length, Number(endLine) || lines.length)
+    if (fromIdx < toIdx) {
+      const sliceStr = lines.slice(fromIdx, toIdx).join(eol)
+      const hit = replaceInSlice(sliceStr, 'window_exact')
+      if (hit) {
+        const prefix = lines.slice(0, fromIdx).join(eol)
+        const suffix = lines.slice(toIdx).join(eol)
+        const joined = [prefix, hit.updated, suffix].filter((_, idx) =>
+          (idx === 0 ? fromIdx > 0 : idx === 2 ? toIdx < lines.length : true)).join(eol)
+        return { updated: joined, matchMode: 'window_exact', replacements: hit.replacements }
+      }
+    }
+  }
+
+  // 2) Full-file exact match
+  const exactHit = replaceInSlice(current, 'exact')
+  if (exactHit) return exactHit
+
+  // 3) Indentation / trailing-whitespace-tolerant line-block fallback
+  const eol = current.includes('\r\n') ? '\r\n' : '\n'
+  const fileLines = current.split(/\r?\n/)
+  const oldLines = oldText.replace(/\r\n/g, '\n').split('\n')
+  if (oldLines.length > 1 && oldLines[oldLines.length - 1] === '' && oldText.endsWith('\n')) {
+    oldLines.pop()
+  }
+  const newLines = newText.replace(/\r\n/g, '\n').split('\n')
+  if (newLines.length > 1 && newLines[newLines.length - 1] === '' && newText.endsWith('\n')) {
+    newLines.pop()
+  }
+  if (!oldLines.length) throw new Error(`未在 ${rel} 中找到匹配的 old_text`)
+
+  const minLine = startLine && startLine > 0 ? Math.max(0, startLine - 1) : 0
+  const maxEnd = endLine && endLine > 0 ? Math.min(fileLines.length, endLine) : fileLines.length
+  const candidateStarts: { idx: number; indentDelta: string }[] = []
+
+  const getIndent = (s: string) => (s.match(/^[ \t]*/) ?? [''])[0]
+  for (let i = minLine; i <= maxEnd - oldLines.length; i++) {
+    let matched = true
+    let commonDelta: string | null = null
+    for (let k = 0; k < oldLines.length; k++) {
+      const fLine = fileLines[i + k]
+      const oLine = oldLines[k]
+      if (fLine.trim() !== oLine.trim()) {
+        matched = false
+        break
+      }
+      if (oLine.trim().length > 0) {
+        const fInd = getIndent(fLine)
+        const oInd = getIndent(oLine)
+        if (!fInd.startsWith(oInd) && !oInd.startsWith(fInd)) {
+          matched = false
+          break
+        }
+        const delta = fInd.length >= oInd.length ? `+${fInd.slice(oInd.length)}` : `-${oInd.slice(fInd.length)}`
+        if (commonDelta === null) commonDelta = delta
+        else if (commonDelta !== delta) {
+          matched = false
+          break
+        }
+      }
+    }
+    if (matched) candidateStarts.push({ idx: i, indentDelta: commonDelta ?? '+' })
+  }
+
+  if (!candidateStarts.length) {
+    throw new Error(`未在 ${rel} 中找到匹配的 old_text，请先调用 read_file 核对原文`)
+  }
+  if (candidateStarts.length > 1 && !replaceAll) {
+    throw new Error(`old_text 在 ${rel} 中容错匹配到 ${candidateStarts.length} 处，请补充上下文行或设置 replace_all=true`)
+  }
+
+  const reindent = (line: string, deltaSpec: string): string => {
+    if (!line.trim()) return ''
+    if (deltaSpec.startsWith('+')) return deltaSpec.slice(1) + line
+    const drop = deltaSpec.slice(1)
+    return line.startsWith(drop) ? line.slice(drop.length) : line
+  }
+
+  let nextLines = [...fileLines]
+  for (let c = candidateStarts.length - 1; c >= 0; c--) {
+    const { idx, indentDelta } = candidateStarts[c]
+    const adjusted = newLines.map(l => reindent(l, indentDelta))
+    nextLines.splice(idx, oldLines.length, ...adjusted)
+  }
+  return { updated: nextLines.join(eol), matchMode: 'indentation_fuzzy', replacements: candidateStarts.length }
+}
+
+async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Promise<{ output: string; submitted?: string; touched?: string }> {
   if (call.parseError) {
     return { output: JSON.stringify({ error: `工具 ${call.name} 的参数 JSON 解析失败（可能触发单轮输出截断）：${call.parseError}。请缩短思考内容，每次只写入 1 个文件并分批完成。` }) }
   }
@@ -1070,7 +1242,8 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions): Promise<{ ou
       if (checkRel === '..' || checkRel.startsWith('../')) throw new Error('路径超出工作区')
       mkdirSync(dirname(target), { recursive: true })
       writeFileSync(target, content, 'utf8')
-      return { output: JSON.stringify({ ok: true, path: rel, bytes: Buffer.byteLength(content) }), touched: rel }
+      const diagnostics = runPostEditDiagnostics(workspace, rel)
+      return { output: JSON.stringify({ ok: true, path: rel, bytes: Buffer.byteLength(content), diagnostics }), touched: rel }
     }
 
     if (call.name === 'edit_file') {
@@ -1082,15 +1255,73 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions): Promise<{ ou
       const checkRel = relative(workspace, target)
       if (checkRel === '..' || checkRel.startsWith('../')) throw new Error('路径超出工作区')
       const current = readFileSync(target, 'utf8')
-      const oldText = String(args.old_text ?? '')
-      const newText = String(args.new_text ?? '')
-      if (!oldText) throw new Error('old_text 不能为空')
-      const first = current.indexOf(oldText)
-      if (first < 0) throw new Error(`未在 ${rel} 中找到匹配的 old_text，请先调用 read_file 核对原文`)
-      if (current.indexOf(oldText, first + 1) >= 0) throw new Error(`old_text 在 ${rel} 中出现多次，请补充更多上下文行使其唯一`)
-      const updated = current.slice(0, first) + newText + current.slice(first + oldText.length)
-      writeFileSync(target, updated, 'utf8')
-      return { output: JSON.stringify({ ok: true, path: rel, bytes: Buffer.byteLength(updated) }), touched: rel }
+      const applied = applyEditBlock(current, {
+        rel,
+        oldText: String(args.old_text ?? ''),
+        newText: String(args.new_text ?? ''),
+        replaceAll: args.replace_all === true,
+        startLine: typeof args.start_line === 'number' ? args.start_line : undefined,
+        endLine: typeof args.end_line === 'number' ? args.end_line : undefined,
+      })
+      writeFileSync(target, applied.updated, 'utf8')
+      const diagnostics = runPostEditDiagnostics(workspace, rel)
+      return {
+        output: JSON.stringify({
+          ok: true,
+          path: rel,
+          bytes: Buffer.byteLength(applied.updated),
+          matchMode: applied.matchMode,
+          replacements: applied.replacements,
+          diagnostics,
+        }),
+        touched: rel,
+      }
+    }
+
+    if (call.name === 'apply_patch') {
+      if (opts.connection.toolProfile === 'readonly') throw new Error('当前角色为只读权限，禁止修改文件')
+      const rel = relativePath(String(args.path ?? ''))
+      const denied = isAllowedWrite(rel, opts.allowedPaths, opts.readOnlyAnchors)
+      if (denied) return { output: JSON.stringify({ error: denied }) }
+      const target = realpathSync(resolve(workspace, rel))
+      const checkRel = relative(workspace, target)
+      if (checkRel === '..' || checkRel.startsWith('../')) throw new Error('路径超出工作区')
+      const rawHunks = Array.isArray(args.hunks) ? args.hunks as { old_text?: unknown; new_text?: unknown; replace_all?: unknown }[] : []
+      if (!rawHunks.length) throw new Error('hunks 不能为空')
+      let nextContent = readFileSync(target, 'utf8')
+      const appliedModes: string[] = []
+      let totalReplacements = 0
+      for (let hi = 0; hi < rawHunks.length; hi++) {
+        const h = rawHunks[hi]
+        try {
+          const res = applyEditBlock(nextContent, {
+            rel: `${rel} (hunk #${hi + 1})`,
+            oldText: String(h?.old_text ?? ''),
+            newText: String(h?.new_text ?? ''),
+            replaceAll: h?.replace_all === true,
+          })
+          nextContent = res.updated
+          appliedModes.push(res.matchMode)
+          totalReplacements += res.replacements
+        } catch (err) {
+          throw new Error(`apply_patch 原子中止，第 ${hi + 1}/${rawHunks.length} 块未应用（原文件未改动）：${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+      if (Buffer.byteLength(nextContent) > maxFileSize) throw new Error('修改后文件超过 512 KB 上限')
+      writeFileSync(target, nextContent, 'utf8')
+      const diagnostics = runPostEditDiagnostics(workspace, rel)
+      return {
+        output: JSON.stringify({
+          ok: true,
+          path: rel,
+          bytes: Buffer.byteLength(nextContent),
+          hunksApplied: rawHunks.length,
+          replacements: totalReplacements,
+          matchModes: appliedModes,
+          diagnostics,
+        }),
+        touched: rel,
+      }
     }
 
     if (call.name === 'delete_file') {
@@ -1132,9 +1363,13 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions): Promise<{ ou
       const relCheck = relative(workspace, cwd)
       if (relCheck === '..' || relCheck.startsWith('../')) throw new Error('cwd 超出当前工作区')
       const timeoutMs = Math.max(1000, Math.min(120000, Number(args.timeout_ms) || 45000))
+      const onShellChunk = (chunk: string) => {
+        if (chunk) opts.onDelta?.({ kind: 'shell', chunk, step })
+      }
       const runner = opts.sandboxRunner
-        ?? ((exe: string, cmdArgs: string[], cDir: string, t: number) => runFallbackShell(exe, cmdArgs, cDir, t, opts.home, opts.signal))
-      const result = await runner('/bin/sh', ['-c', command], cwd, timeoutMs)
+        ?? ((exe: string, cmdArgs: string[], cDir: string, t: number, cb?: (c: string, ch: 'stdout' | 'stderr') => void) =>
+          runFallbackShell(exe, cmdArgs, cDir, t, opts.home, opts.signal, cb))
+      const result = await runner('/bin/sh', ['-c', command], cwd, timeoutMs, onShellChunk)
       const sandboxHint = /listen EPERM|EPERM: operation not permitted\s+(127\.0\.0\.1|0\.0\.0\.0|::)/i.test(result.output)
         ? '内层沙箱默认禁用端口监听(network-bind)，因此沙箱内启动 HTTP 服务报 listen EPERM 属于正常隔离而非代码错误！请勿 sleep 或重试端口绑定，改用 node --check 校验语法后直接 submit_deliverable，外层验收器会自动绑定端口执行完整 HTTP 测试。'
         : undefined
@@ -1143,8 +1378,12 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions): Promise<{ ou
 
     if (call.name === 'run_check') {
       if (opts.connection.toolProfile === 'readonly') throw new Error('当前角色为只读权限，禁止执行命令')
+      const onShellChunk = (chunk: string) => {
+        if (chunk) opts.onDelta?.({ kind: 'shell', chunk, step })
+      }
       const runner = opts.sandboxRunner
-        ?? ((exe: string, cmdArgs: string[], cwd: string, timeout: number) => runFallbackShell(exe, cmdArgs, cwd, timeout, opts.home, opts.signal))
+        ?? ((exe: string, cmdArgs: string[], cwd: string, timeout: number, cb?: (c: string, ch: 'stdout' | 'stderr') => void) =>
+          runFallbackShell(exe, cmdArgs, cwd, timeout, opts.home, opts.signal, cb))
       const buildCheckPayload = (extra: Record<string, unknown>, result: { code: number | null; output: string }) => {
         const sandboxHint = /listen EPERM|EPERM: operation not permitted\s+(127\.0\.0\.1|0\.0\.0\.0|::)/i.test(result.output)
           ? '内层沙箱默认禁用端口监听(network-bind)，因此沙箱内启动 HTTP 服务报 listen EPERM 属于正常隔离而非代码错误！请勿 sleep 或重试端口绑定，改用 node --check 校验语法后直接 submit_deliverable，外层验收器会自动绑定端口执行完整 HTTP 测试。'
@@ -1157,12 +1396,12 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions): Promise<{ ou
         const cmd = (opts.commands ?? []).find(c => c.id === rawCmdId || c.id === strippedId)
         if (!cmd) throw new Error(`未找到已登记验收命令：${rawCmdId}（可用：${(opts.commands ?? []).map(c => c.id).join('、') || '无'}）`)
         const cwd = resolve(workspace, cmd.directory || '.')
-        const result = await runner(cmd.executable, cmd.args, cwd, Math.min(cmd.timeout, 120000))
+        const result = await runner(cmd.executable, cmd.args, cwd, Math.min(cmd.timeout, 120000), onShellChunk)
         return buildCheckPayload({ command_id: cmd.id }, result)
       }
       const script = String(args.script ?? '').trim()
       validateShellCommand(script, opts.connection.toolProfile === 'qa_verify')
-      const result = await runner('/bin/sh', ['-c', script], workspace, 60000)
+      const result = await runner('/bin/sh', ['-c', script], workspace, 60000, onShellChunk)
       return buildCheckPayload({}, result)
     }
 
@@ -1401,6 +1640,126 @@ async function callOpenAICompatible(
   }
 }
 
+async function parseAnthropicSSE(
+  res: Response,
+  step: number,
+  onDelta?: (delta: StreamDelta) => void,
+): Promise<ProviderResponse> {
+  const reader = res.body?.getReader()
+  if (!reader) throw new Error('Anthropic 网关未返回可读流')
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let text = ''
+  let reasoning = ''
+  let model: string | undefined
+  let requestId = res.headers.get('request-id') ?? res.headers.get('x-request-id') ?? undefined
+  let promptTokens = 0
+  let completionTokens = 0
+  let cachedInputTokens = 0
+  let cacheCreationTokens = 0
+  let finishReason: string | undefined
+  const blocks = new Map<number, { type: string; text: string; thinking: string; signature?: string; id?: string; name?: string; inputJson: string; rawInput?: Record<string, unknown> }>()
+
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let nl: number
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).trim()
+      buffer = buffer.slice(nl + 1)
+      if (!line.startsWith('data:')) continue
+      const payload = line.slice(5).trim()
+      if (!payload || payload === '[DONE]') continue
+      let evt: Record<string, unknown>
+      try { evt = JSON.parse(payload) } catch { continue }
+      const kind = String(evt.type ?? '')
+      if (kind === 'message_start') {
+        const msg = evt.message as Record<string, unknown> | undefined
+        if (typeof msg?.id === 'string' && !requestId) requestId = msg.id
+        if (typeof msg?.model === 'string') model = msg.model
+        const u = msg?.usage as Record<string, number> | undefined
+        if (typeof u?.input_tokens === 'number') promptTokens = u.input_tokens
+        if (typeof u?.cache_read_input_tokens === 'number') cachedInputTokens = u.cache_read_input_tokens
+        if (typeof u?.cache_creation_input_tokens === 'number') cacheCreationTokens = u.cache_creation_input_tokens
+      } else if (kind === 'content_block_start') {
+        const idx = Number(evt.index ?? blocks.size)
+        const cb = (evt.content_block ?? {}) as Record<string, unknown>
+        blocks.set(idx, {
+          type: String(cb.type ?? 'text'),
+          text: typeof cb.text === 'string' ? cb.text : '',
+          thinking: typeof cb.thinking === 'string' ? cb.thinking : '',
+          signature: typeof cb.signature === 'string' ? cb.signature : undefined,
+          id: typeof cb.id === 'string' ? cb.id : undefined,
+          name: typeof cb.name === 'string' ? cb.name : undefined,
+          inputJson: '',
+          rawInput: cb.input && typeof cb.input === 'object' ? cb.input as Record<string, unknown> : undefined,
+        })
+      } else if (kind === 'content_block_delta') {
+        const idx = Number(evt.index ?? 0)
+        const cur = blocks.get(idx) ?? { type: 'text', text: '', thinking: '', inputJson: '' }
+        const d = (evt.delta ?? {}) as Record<string, unknown>
+        const dt = String(d.type ?? '')
+        if (dt === 'text_delta' && typeof d.text === 'string') {
+          cur.text += d.text
+          text += d.text
+          onDelta?.({ kind: 'text', chunk: d.text, step })
+        } else if (dt === 'thinking_delta' && typeof d.thinking === 'string') {
+          cur.thinking += d.thinking
+          reasoning += d.thinking
+          onDelta?.({ kind: 'reasoning', chunk: d.thinking, step })
+        } else if (dt === 'signature_delta' && typeof d.signature === 'string') {
+          cur.signature = (cur.signature ?? '') + d.signature
+        } else if (dt === 'input_json_delta' && typeof d.partial_json === 'string') {
+          cur.inputJson += d.partial_json
+        }
+        blocks.set(idx, cur)
+      } else if (kind === 'message_delta') {
+        const d = evt.delta as Record<string, unknown> | undefined
+        if (typeof d?.stop_reason === 'string') finishReason = d.stop_reason
+        const u = evt.usage as Record<string, number> | undefined
+        if (typeof u?.output_tokens === 'number') completionTokens = u.output_tokens
+      }
+    }
+  }
+
+  const thinkingBlocks: AnthropicThinkingBlock[] = []
+  const toolCalls: ToolCall[] = []
+  for (const [, blk] of [...blocks.entries()].sort((a, b) => a[0] - b[0])) {
+    if (blk.type === 'thinking') {
+      thinkingBlocks.push({
+        type: 'thinking',
+        thinking: blk.thinking,
+        ...(blk.signature ? { signature: blk.signature } : {}),
+      })
+    } else if (blk.type === 'tool_use' && blk.name) {
+      let parsed: Record<string, unknown> = blk.rawInput ?? {}
+      let parseError: string | undefined
+      if (blk.inputJson.trim()) {
+        try { parsed = JSON.parse(blk.inputJson) }
+        catch (err) { parseError = err instanceof Error ? err.message : 'invalid JSON' }
+      }
+      toolCalls.push({ id: blk.id || `tu_${toolCalls.length}`, name: blk.name, arguments: parsed, ...(parseError ? { parseError } : {}) })
+    }
+  }
+
+  const totalTok = (promptTokens + completionTokens) || undefined
+  return {
+    text,
+    reasoning: reasoning || undefined,
+    ...(thinkingBlocks.length ? { thinkingBlocks } : {}),
+    toolCalls,
+    model,
+    tokens: totalTok,
+    promptTokens: promptTokens || undefined,
+    completionTokens: completionTokens || undefined,
+    cachedInputTokens: cachedInputTokens || undefined,
+    cacheCreationTokens: cacheCreationTokens || undefined,
+    requestId,
+    finishReason,
+  }
+}
+
 async function callAnthropic(
   connection: NativeConnection,
   systemPrompt: string,
@@ -1413,54 +1772,121 @@ async function callAnthropic(
   const baseUrl = validateConnectionUrl('anthropic', connection.baseUrl)
   const secret = readSecret(connection)
   const endpoint = baseUrl.endsWith('/messages') ? baseUrl : `${baseUrl.replace(/\/v1$/, '')}/v1/messages`
-  const payload: Record<string, unknown> = {
-    model: connection.model,
-    system: systemPrompt,
-    max_tokens: 8192,
-    messages,
+
+  const buildPayload = (useCacheAndThinking: boolean, useStream: boolean, maxTokens: number) => {
+    const useThinking = useCacheAndThinking && connection.thinking
+    const payload: Record<string, unknown> = {
+      model: connection.model,
+      max_tokens: maxTokens,
+      messages,
+    }
+    if (systemPrompt.trim()) {
+      payload.system = useCacheAndThinking
+        ? [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }]
+        : systemPrompt
+    }
+    if (useThinking) {
+      const budget = Math.max(1024, Math.min(4096, Math.floor(maxTokens / 2)))
+      payload.thinking = { type: 'enabled', budget_tokens: budget }
+    }
+    if (useStream) payload.stream = true
+    if (tools.length) {
+      payload.tools = tools.map((t, idx) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters,
+        ...(useCacheAndThinking && idx === tools.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
+      }))
+    }
+    return payload
   }
-  if (tools.length) {
-    payload.tools = tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters }))
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'x-api-key': secret,
+    'anthropic-version': '2023-06-01',
   }
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': secret,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify(payload),
-    signal,
-  })
-  const raw = await res.text()
+  const wantStream = Boolean(onDelta)
+  const preferredMax = connection.thinking ? 16384 : 8192
+  let quotaStepDown = false
+  let res = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(buildPayload(true, wantStream, preferredMax)), signal })
+  if (res.status === 400) {
+    const errText = await res.text()
+    if (/thinking|cache_control|system|stream|max_tokens/i.test(errText)) {
+      res = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(buildPayload(false, false, 8192)), signal })
+    } else {
+      throw new Error(`Anthropic HTTP 400: ${redact(errText.slice(0, 400), secret)}`)
+    }
+  }
+  if ((res.status === 403 || res.status === 402) && preferredMax > 1024) {
+    const quotaText = await res.text()
+    if (/预扣费|insufficient_user_quota|pre[-_]?deduct/i.test(quotaText)) {
+      quotaStepDown = true
+      for (const fallbackMax of [2048, 768]) {
+        res = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(buildPayload(false, wantStream, fallbackMax)), signal })
+        if (res.status !== 403 && res.status !== 402) break
+      }
+    } else {
+      const err = new Error(`Anthropic HTTP ${res.status}: ${redact(quotaText.slice(0, 400), secret)}`) as Error & { status?: number }
+      err.status = res.status
+      throw err
+    }
+  }
   if (!res.ok) {
+    const raw = await res.text()
     const err = new Error(`Anthropic HTTP ${res.status}: ${redact(raw.slice(0, 400), secret)}`) as Error & { status?: number }
     err.status = res.status
     throw err
   }
+
+  const contentType = res.headers.get('content-type') ?? ''
+  if (contentType.includes('text/event-stream')) {
+    const sseResp = await parseAnthropicSSE(res, step, onDelta)
+    if (quotaStepDown) sseResp.quotaStepDown = true
+    return sseResp
+  }
+
+  const raw = await res.text()
   const data = JSON.parse(raw) as {
     id?: string
     model?: string
+    stop_reason?: string
     usage?: {
       input_tokens?: number
       output_tokens?: number
       cache_read_input_tokens?: number
       cache_creation_input_tokens?: number
     }
-    content?: { type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }[]
+    content?: { type: string; text?: string; thinking?: string; signature?: string; data?: string; id?: string; name?: string; input?: Record<string, unknown> }[]
   }
   const textParts: string[] = []
+  const thinkingParts: string[] = []
+  const thinkingBlocks: AnthropicThinkingBlock[] = []
   const toolCalls: ToolCall[] = []
   for (const block of data.content ?? []) {
-    if (block.type === 'text' && block.text) textParts.push(block.text)
-    if (block.type === 'tool_use' && block.name) {
+    if (block.type === 'thinking' && block.thinking) {
+      thinkingParts.push(block.thinking)
+      thinkingBlocks.push({
+        type: 'thinking',
+        thinking: block.thinking,
+        ...(block.signature ? { signature: block.signature } : {}),
+      })
+    } else if (block.type === 'redacted_thinking' && block.data) {
+      thinkingBlocks.push({ type: 'redacted_thinking', data: block.data })
+    } else if (block.type === 'text' && block.text) {
+      textParts.push(block.text)
+    } else if (block.type === 'tool_use' && block.name) {
       toolCalls.push({ id: block.id || `tu_${toolCalls.length}`, name: block.name, arguments: block.input ?? {} })
     }
   }
+  const joinedThinking = thinkingParts.join('\n')
+  if (joinedThinking && onDelta) onDelta({ kind: 'reasoning', chunk: joinedThinking, step })
   const joined = textParts.join('\n')
   if (joined && onDelta) onDelta({ kind: 'text', chunk: joined, step })
   return {
     text: joined,
+    reasoning: joinedThinking || undefined,
+    ...(thinkingBlocks.length ? { thinkingBlocks } : {}),
     toolCalls,
     model: data.model,
     tokens: (data.usage?.input_tokens ?? 0) + (data.usage?.output_tokens ?? 0),
@@ -1468,7 +1894,9 @@ async function callAnthropic(
     completionTokens: data.usage?.output_tokens,
     cachedInputTokens: data.usage?.cache_read_input_tokens,
     cacheCreationTokens: data.usage?.cache_creation_input_tokens,
-    requestId: res.headers.get('x-request-id') ?? data.id,
+    requestId: res.headers.get('request-id') ?? res.headers.get('x-request-id') ?? data.id,
+    quotaStepDown: quotaStepDown || undefined,
+    finishReason: data.stop_reason,
   }
 }
 
@@ -1663,7 +2091,7 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
         reply.toolCalls,
         async tc => {
           opts.onEvent?.('tool', `[第 ${step} 步] 调用 ${tc.name}(${JSON.stringify(tc.arguments).slice(0, 220)})`)
-          const res = await executeTool(tc, opts)
+          const res = await executeTool(tc, opts, step)
           if (res.touched) touchedFiles.add(res.touched)
           opts.onEvent?.('tool', `[第 ${step} 步] ${tc.name} → ${res.output.slice(0, 300)}`)
           return res
@@ -1682,6 +2110,9 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
 
     if (isAnthropic) {
       const assistantContent: Record<string, unknown>[] = []
+      for (const tb of reply.thinkingBlocks ?? []) {
+        assistantContent.push(tb)
+      }
       if (reply.text) assistantContent.push({ type: 'text', text: reply.text })
       for (const tc of reply.toolCalls) {
         assistantContent.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments })

@@ -237,7 +237,7 @@ async function runE5ParallelReadSpeedup() {
   const simulatedLatencyMs = 45
   const calls = [
     { name: 'read_file', id: '1' },
-    { name: 'search_text', id: '2' },
+    { name: 'grep_search', id: '2' },
     { name: 'find_files', id: '3' },
     { name: 'git_diff', id: '4' },
     { name: 'write_file', id: '5' },

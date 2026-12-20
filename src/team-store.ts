@@ -19,6 +19,7 @@ import { classifyConnectionProvenance, estimateRunCostUsd } from './agent-loop.t
 import { ensureDemoProjectSeeded } from './demo-seed.ts'
 import type { LLMAttestation, LLMCallKind, NativeConnection, UpstreamRepo } from './agent-loop.ts'
 import { loadRepoAgentInstructions } from './repo-instructions.ts'
+import { cleanupWorkspaceWorktree, detectProjectStack } from './brownfield.ts'
 import { pickEscalationModel } from './model-tiers.ts'
 import { detectRepoBrownfield } from './quality-gates.ts'
 import { ARCH_DECISION_CATALOG, ORTHOGONAL_PRIMITIVES, SCALE_TIER_META, composeProductSpecialistsForGoal, composeSpecialistsForGoal, computeArchFlowCoverage, computeArchFlowDiff, computeArchitectureQualityScore, defaultArchitectureChoices, formatScaleProfilePrompt, planSlicesFromArchitectureFlow, planVerticalStorySlices } from './specialists.ts'
@@ -159,9 +160,14 @@ export class TeamStore extends CompanyStore {
         this.#autoBootstrapRepo(projectId, rootDir)
       }
       if (a.autoPipeline === true && order.issueId) {
-        const previewCmd = typeof a.previewCommand === 'string' ? a.previewCommand.trim().slice(0, 400) : ''
+        const stack = detectProjectStack(rootDir)
+        const previewCmd = typeof a.previewCommand === 'string' && a.previewCommand.trim()
+          ? a.previewCommand.trim().slice(0, 400)
+          : stack.previewCommand
         const gateMode = a.gateMode ? choice(a.gateMode, ['fast', 'standard', 'milestone'] as const) : 'standard'
-        const constitution = typeof a.constitution === 'string' && a.constitution.trim() ? a.constitution.trim().slice(0, 4000) : 'zero-dep-node22'
+        const constitution = typeof a.constitution === 'string' && a.constitution.trim()
+          ? a.constitution.trim().slice(0, 4000)
+          : stack.constitutionId
         const preClarify = a.preClarify === true || a.preClarify === 'on'
         this.db.prepare(`INSERT OR REPLACE INTO project_pipelines(project_id,issue_id,mode,stage,max_auto_repairs,preview_command,gate_mode,constitution,updated_at)
           VALUES (?,?,'auto','planning',2,?,?,?,CURRENT_TIMESTAMP)`).run(projectId, order.issueId, previewCmd, gateMode, constitution)
@@ -191,10 +197,13 @@ export class TeamStore extends CompanyStore {
     const baseline = readGit(canonical, 'rev-parse', 'HEAD')
     this.db.prepare(`INSERT OR IGNORE INTO repos(project_id,id,directory,git_common_directory,baseline_branch,baseline_commit,revision)
       VALUES (?,'app',?,?,?,?,1)`).run(projectId, canonical, gitCommon, branch, baseline)
-    // Auto-register a sensible default check command
+    // Auto-register a sensible default verify command (respecting detected brownfield stack test runners)
+    const stack = detectProjectStack(canonical)
     const hasPkg = existsSync(join(canonical, 'package.json'))
-    const checkExe = hasPkg ? process.execPath : process.execPath
-    const checkArgs = hasPkg ? ['-e', 'JSON.parse(require("fs").readFileSync("package.json","utf8"))'] : ['-e', 'process.exit(0)']
+    const checkExe = stack.verifyCommand ? stack.verifyCommand.executable : process.execPath
+    const checkArgs = stack.verifyCommand
+      ? stack.verifyCommand.args
+      : (hasPkg ? ['-e', 'JSON.parse(require("fs").readFileSync("package.json","utf8"))'] : ['-e', 'process.exit(0)'])
     this.db.prepare(`INSERT OR IGNORE INTO repo_commands VALUES (?,'app','verify',1,?,?,'.',60000)`)
       .run(projectId, checkExe, JSON.stringify(checkArgs))
     // Auto-grant repo access to all assigned project members based on role
@@ -1661,7 +1670,7 @@ export class TeamStore extends CompanyStore {
         if (brownfields.length) {
           context.brownfield = {
             repos: brownfields.map(b => ({ repoId: b.repoId, fileCount: b.fileCount, sampleFiles: b.sampleFiles })),
-            instruction: '检测到存量代码仓库：请先使用只读工具（find_files / search_text / read_file）深度盘点现有代码结构、可复用模块与既有测试框架；在最终方案 description 中单列「现有可复用模块」与「拟修改/新增文件清单」，严禁盲目推倒重写，并合理利用 anchors 锁定不可破坏的核心基线文件。',
+            instruction: '检测到存量代码仓库：请先使用只读工具（find_files / grep_search / read_file）深度盘点现有代码结构、可复用模块与既有测试框架；在最终方案 description 中单列「现有可复用模块」与「拟修改/新增文件清单」，严禁盲目推倒重写，并合理利用 anchors 锁定不可破坏的核心基线文件。',
           }
         }
         if (a.revisionContext && typeof a.revisionContext === 'object') {
@@ -2957,64 +2966,86 @@ export class TeamStore extends CompanyStore {
     const proposalId = String(proposal.id)
     const origSpec = parse<Spec>(String(proposal.content))
     const repos = this.listRepositories(projectId)
+    const boundRepo = repos.find(r => r.repoId === (origSpec.rules?.[0]?.repoId)) ?? repos[0]
+    const detectedStack = detectProjectStack(boundRepo?.directory)
+    const rawConstitution = String(pipeRow?.constitution || '').trim()
+    const constitutionId = rawConstitution || detectedStack.constitutionId
+    const isZeroDep = constitutionId === 'zero-dep-node22'
+
     if (!origSpec.rules?.length && repos.length) {
       origSpec.rules = [{
         repoId: repos[0].repoId,
         baseline: repos[0].baselineCommit,
-        paths: ['docs', 'test', 'tests', 'src', 'public', 'web', 'db', 'migrations', 'package.json', 'README.md', '.env.example', 'docker-compose.yml', 'compose.yaml', 'Dockerfile'],
+        paths: detectedStack.recommendedWritablePaths,
         anchors: [],
         checks: [],
       }]
     }
     if (!origSpec.rules?.length) throw new Error('项目尚未绑定本地 Git 工程仓库')
 
-    const constitutionId = String(pipeRow?.constitution || 'zero-dep-node22')
-    const isZeroDep = constitutionId === 'zero-dep-node22'
-
-    // Ensure primary rule baseline & writable paths cover M1 (docs), M2 (test), and M3 (src/public)
+    // Ensure primary rule baseline & writable paths cover M1 (docs), M2 (test), M3 (src/public), and detected brownfield dirs
     const primaryRule = origSpec.rules[0]
-    const boundRepo = repos.find(r => r.repoId === primaryRule.repoId) ?? repos[0]
-    if (boundRepo) {
-      primaryRule.repoId = boundRepo.repoId
-      primaryRule.baseline = boundRepo.baselineCommit
+    const resolvedRepo = repos.find(r => r.repoId === primaryRule.repoId) ?? boundRepo
+    if (resolvedRepo) {
+      primaryRule.repoId = resolvedRepo.repoId
+      primaryRule.baseline = resolvedRepo.baselineCommit
     }
-    const requiredDirs = ['docs', 'test', 'tests', 'src', 'public', 'web', 'db', 'migrations', 'package.json', 'README.md', '.env.example', 'docker-compose.yml', 'compose.yaml', 'Dockerfile']
-    const pathSet = new Set([...(primaryRule.paths ?? []), ...requiredDirs])
+    const repoStack = resolvedRepo ? detectProjectStack(resolvedRepo.directory) : detectedStack
+    const pathSet = new Set([...(primaryRule.paths ?? []), ...repoStack.recommendedWritablePaths])
     primaryRule.paths = [...pathSet]
 
-    // Upgrade placeholder or non-slice-aware verify command so S1..Sk progressive prefix tests run cleanly!
-    const latestVerify = this.db.prepare("SELECT version, args FROM repo_commands WHERE project_id=? AND repo_id=? AND id='verify' ORDER BY version DESC LIMIT 1")
+    // Upgrade placeholder verify command: keep real brownfield stack runners (npm test/pytest/go/cargo),
+    // and upgrade blank scaffolds to cumulative slice runner when appropriate.
+    const latestVerify = this.db.prepare("SELECT version, executable, args FROM repo_commands WHERE project_id=? AND repo_id=? AND id='verify' ORDER BY version DESC LIMIT 1")
       .get(projectId, primaryRule.repoId)
     const verifyArgsStr = String(latestVerify?.args || '')
-    const needsSliceVerifyUpgrade = !latestVerify ||
+    const isPlaceholderVerify = !latestVerify ||
       verifyArgsStr.includes('process.exit(0)') ||
-      !verifyArgsStr.includes('HARNESS_CUMULATIVE_TESTS') ||
-      !verifyArgsStr.includes('--test-concurrency=1')
-    if (needsSliceVerifyUpgrade) {
-      const runnerScript = [
-        "const fs = require('node:fs');",
-        "const cp = require('node:child_process');",
-        "if (fs.existsSync('test')) {",
-        "  const want = (process.env.HARNESS_CUMULATIVE_TESTS || '').split(',').map(s => s.trim()).filter(Boolean);",
-        "  let files = want.filter(f => fs.existsSync(f));",
-        "  if (!files.length) {",
-        "    const all = fs.readdirSync('test').filter(f => /\\.(mjs|js|ts)$/.test(f)).sort().map(f => 'test/' + f);",
-        "    const ord = Number(process.env.HARNESS_SLICE_ORDER || 0);",
-        "    const sliced = ord > 0 ? all.filter(f => { const m = f.match(/slice-0*(\\d+)/i); return m && Number(m[1]) <= ord; }) : [];",
-        "    files = sliced.length ? sliced : all;",
-        "  }",
-        "  if (files.length) cp.execFileSync(process.execPath, ['--test', '--test-concurrency=1', ...files], { stdio: 'inherit' });",
-        "}",
-      ].join(' ')
-      const savedCmd = this.#saveCommand(projectId, {
-        repoId: primaryRule.repoId,
-        id: 'verify',
-        executable: process.execPath,
-        args: ['-e', runnerScript],
-        directory: '.',
-        timeout: 60000,
-      })
-      primaryRule.checks = [{ repoId: primaryRule.repoId, id: 'verify', version: savedCmd.version }]
+      verifyArgsStr.includes('readFileSync("package.json"')
+    if (repoStack.isBrownfield && repoStack.verifyCommand && !isZeroDep) {
+      if (isPlaceholderVerify) {
+        const savedCmd = this.#saveCommand(projectId, {
+          repoId: primaryRule.repoId,
+          id: 'verify',
+          executable: repoStack.verifyCommand.executable,
+          args: repoStack.verifyCommand.args,
+          directory: '.',
+          timeout: 120000,
+        })
+        primaryRule.checks = [{ repoId: primaryRule.repoId, id: 'verify', version: savedCmd.version }]
+      } else if (!primaryRule.checks?.length && latestVerify?.version) {
+        primaryRule.checks = [{ repoId: primaryRule.repoId, id: 'verify', version: Number(latestVerify.version) }]
+      }
+    } else {
+      const needsSliceVerifyUpgrade = isPlaceholderVerify ||
+        !verifyArgsStr.includes('HARNESS_CUMULATIVE_TESTS') ||
+        !verifyArgsStr.includes('--test-concurrency=1')
+      if (needsSliceVerifyUpgrade) {
+        const runnerScript = [
+          "const fs = require('node:fs');",
+          "const cp = require('node:child_process');",
+          "if (fs.existsSync('test')) {",
+          "  const want = (process.env.HARNESS_CUMULATIVE_TESTS || '').split(',').map(s => s.trim()).filter(Boolean);",
+          "  let files = want.filter(f => fs.existsSync(f));",
+          "  if (!files.length) {",
+          "    const all = fs.readdirSync('test').filter(f => /\\.(mjs|js|ts)$/.test(f)).sort().map(f => 'test/' + f);",
+          "    const ord = Number(process.env.HARNESS_SLICE_ORDER || 0);",
+          "    const sliced = ord > 0 ? all.filter(f => { const m = f.match(/slice-0*(\\d+)/i); return m && Number(m[1]) <= ord; }) : [];",
+          "    files = sliced.length ? sliced : all;",
+          "  }",
+          "  if (files.length) cp.execFileSync(process.execPath, ['--test', '--test-concurrency=1', ...files], { stdio: 'inherit' });",
+          "}",
+        ].join(' ')
+        const savedCmd = this.#saveCommand(projectId, {
+          repoId: primaryRule.repoId,
+          id: 'verify',
+          executable: process.execPath,
+          args: ['-e', runnerScript],
+          directory: '.',
+          timeout: 60000,
+        })
+        primaryRule.checks = [{ repoId: primaryRule.repoId, id: 'verify', version: savedCmd.version }]
+      }
     }
 
     // Choose slicing mode: default 'vertical_story' (DSH / Spec-Kit benchmark) when Step 3 masterFlow exists, 'arch_topology' when explicitly requested, or 'compact' fallback
@@ -3139,14 +3170,12 @@ export class TeamStore extends CompanyStore {
       }
     }
 
-    const defaultPreview = 'if [ -f src/server.mjs ]; then node src/server.mjs; elif [ -f src/server.ts ]; then node src/server.ts; else node src/server.js; fi'
-    const nextPreview = String(pipeRow?.preview_command || '').trim() || (isZeroDep ? defaultPreview : '')
     const dbGateMode = gateMode === 'step_by_step' ? 'milestone' : gateMode
     const pauseEveryStage = gateMode === 'step_by_step' ? 1 : 0
     this.db.prepare(`INSERT INTO project_pipelines(project_id,issue_id,mode,stage,max_auto_repairs,preview_command,gate_mode,pause_every_stage,pending_gate_run_id,pending_gate_stage,constitution,updated_at)
       VALUES (?,?,'auto','building',2,?,?,?,NULL,NULL,?,CURRENT_TIMESTAMP)
       ON CONFLICT(project_id,issue_id) DO UPDATE SET mode='auto',stage='building',preview_command=excluded.preview_command,gate_mode=excluded.gate_mode,pause_every_stage=excluded.pause_every_stage,pending_gate_run_id=NULL,pending_gate_stage=NULL,updated_at=CURRENT_TIMESTAMP`)
-      .run(projectId, issueId, nextPreview, dbGateMode, pauseEveryStage, constitutionId)
+      .run(projectId, issueId, String(pipeRow?.preview_command || '').trim() || repoStack.previewCommand || (isZeroDep ? 'if [ -f src/server.mjs ]; then node src/server.mjs; elif [ -f src/server.ts ]; then node src/server.ts; else node src/server.js; fi' : ''), dbGateMode, pauseEveryStage, constitutionId)
 
     const issueAfter = this.#issue(projectId, issueId)
     const approvedSpec = this.#approvedSpec(issueId, Number(issueAfter.current_revision))
@@ -3869,9 +3898,11 @@ export class TeamStore extends CompanyStore {
     let nextRun: unknown = null
     if (a.startPlan !== false) {
       const existingProp = this.db.prepare('SELECT id FROM proposals WHERE project_id=? AND issue_id=? ORDER BY ordinal DESC LIMIT 1').get(projectId, issueId)
+      const existingProj = this.#project(projectId)
+      const clarStack = detectProjectStack(existingProj.rootDirectory)
       this.db.prepare(`INSERT INTO project_pipelines(project_id,issue_id,mode,stage,gate_mode,constitution,updated_at)
-        VALUES (?,?, 'auto', 'planning', 'standard', 'zero-dep-node22', CURRENT_TIMESTAMP)
-        ON CONFLICT(project_id,issue_id) DO UPDATE SET mode='auto', stage='planning', updated_at=CURRENT_TIMESTAMP`).run(projectId, issueId)
+        VALUES (?,?, 'auto', 'planning', 'standard', ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(project_id,issue_id) DO UPDATE SET mode='auto', stage='planning', updated_at=CURRENT_TIMESTAMP`).run(projectId, issueId, clarStack.constitutionId)
       if (existingProp) {
         nextRun = this.#reviseProposal(projectId, {
           id: String(existingProp.id),
@@ -4326,12 +4357,41 @@ export class TeamStore extends CompanyStore {
       catch { readGit(repo.directory, 'fetch', run.workspace, artifact.commit) }
 
       const dirty = readGit(repo.directory, 'status', '--porcelain=v1').trim()
-      const currentHead = readGit(repo.directory, 'rev-parse', 'HEAD')
+      const currentBranch = readGit(repo.directory, 'rev-parse', '--abbrev-ref', 'HEAD').trim()
+      const currentHead = readGit(repo.directory, 'rev-parse', 'HEAD').trim()
       let targetBranch = repo.baselineBranch
       let mode = 'fast-forward'
+      let mergedCommit = ''
 
-      if (!dirty && currentHead === artifact.baseline) {
+      if (!dirty && currentBranch === repo.baselineBranch && currentHead === artifact.baseline) {
         readGit(repo.directory, '-c', 'core.hooksPath=/dev/null', 'merge', '--ff-only', artifact.commit)
+        mergedCommit = readGit(repo.directory, 'rev-parse', 'HEAD').trim()
+      } else if (!dirty && currentBranch === repo.baselineBranch) {
+        // Attempt clean 3-way merge when target branch moved ahead since baseline; never clobber or fake baseline_commit
+        try {
+          readGit(
+            repo.directory,
+            '-c', 'core.hooksPath=/dev/null',
+            '-c', 'user.name=Agent Team Harness',
+            '-c', 'user.email=harness@local.invalid',
+            '-c', 'commit.gpgsign=false',
+            'merge', '--no-edit', artifact.commit,
+          )
+          mode = 'three-way-merge'
+          mergedCommit = readGit(repo.directory, 'rev-parse', 'HEAD').trim()
+        } catch (mergeErr) {
+          let conflictFiles: string[] = []
+          try {
+            conflictFiles = readGit(repo.directory, 'diff', '--name-only', '--diff-filter=U').split('\n').map(s => s.trim()).filter(Boolean)
+          } catch { /* ignore */ }
+          try { readGit(repo.directory, 'merge', '--abort') } catch { /* ignore */ }
+          const releaseBranch = `harness-release-${artifact.commit.slice(0, 8)}`
+          readGit(repo.directory, 'branch', '-f', releaseBranch, artifact.commit)
+          const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr)
+          throw new Error(
+            `三路自动合并存在冲突（${conflictFiles.join(', ') || msg.slice(0, 140)}）。已安全中止合并保持主分支干净，并保留候选交付分支 ${releaseBranch}，请解决冲突后重试。`,
+          )
+        }
       } else {
         targetBranch = `harness-release-${artifact.commit.slice(0, 8)}`
         readGit(repo.directory, 'branch', '-f', targetBranch, artifact.commit)
@@ -4341,10 +4401,24 @@ export class TeamStore extends CompanyStore {
           mode = 'branch-checked-out'
         }
       }
-      const newBaseline = readGit(repo.directory, 'rev-parse', `refs/heads/${repo.baselineBranch}`)
-      this.db.prepare('UPDATE repos SET baseline_commit=?, revision=revision+1 WHERE project_id=? AND id=?')
-        .run(newBaseline, projectId, repo.repoId)
+      if (mergedCommit) {
+        this.db.prepare('UPDATE repos SET baseline_commit=?, revision=revision+1 WHERE project_id=? AND id=?')
+          .run(mergedCommit, projectId, repo.repoId)
+      }
       synced.push({ repoId: repo.repoId, directory: repo.directory, branch: targetBranch, commit: artifact.commit, mode })
+
+      // Prune temporary detached worktree for this synced repo + any older superseded worktrees once commit is safe in main repo
+      if (mergedCommit || mode === 'branch-checked-out') {
+        const staleRuns = this.db.prepare(`
+          SELECT w.id, w.workspace FROM work_runs w
+          JOIN tasks t ON t.id=w.task_id
+          WHERE w.project_id=? AND t.repo_id=? AND w.workspace IS NOT NULL
+            AND (w.id=? OR w.status='superseded')
+        `).all(projectId, repo.repoId, artifact.runId)
+        for (const sr of staleRuns) {
+          cleanupWorkspaceWorktree(repo.directory, String(sr.workspace))
+        }
+      }
     }
 
     this.db.prepare("UPDATE project_pipelines SET stage='released', updated_at=CURRENT_TIMESTAMP WHERE project_id=?")
@@ -4568,6 +4642,34 @@ export class TeamStore extends CompanyStore {
     return { stage: 'building', scheduled }
   }
 
+  listCandidateWorktrees(projectId: string) {
+    const rows = this.db.prepare(`
+      SELECT w.id AS runId, w.status, w.workspace, w.commit_sha, w.snapshot, t.title, t.milestone_id
+      FROM work_runs w
+      JOIN tasks t ON t.id = w.task_id
+      WHERE w.project_id = ? AND w.workspace IS NOT NULL AND w.status IN ('running', 'ready', 'accepted', 'paused')
+      ORDER BY w.rowid DESC
+      LIMIT 12
+    `).all(projectId)
+    const out: { runId: string; repoId: string; status: string; workspace: string; commit: string; label: string }[] = []
+    for (const r of rows) {
+      const ws = String(r.workspace || '')
+      if (!ws || !existsSync(ws)) continue
+      const snap = parse<Snapshot>(r.snapshot)
+      const ms = String(r.milestone_id || snap.milestoneId || '').trim()
+      const shaShort = r.commit_sha ? String(r.commit_sha).slice(0, 8) : String(r.status)
+      out.push({
+        runId: String(r.runId),
+        repoId: snap.repoId,
+        status: String(r.status),
+        workspace: realpathSync(ws),
+        commit: String(r.commit_sha ?? ''),
+        label: `${ms || String(r.title || 'Slice')} (${shaShort})`,
+      })
+    }
+    return out
+  }
+
   latestPreviewCandidates(projectId: string) {
     const project = this.#project(projectId)
     const pipe = this.db.prepare('SELECT preview_command, stage FROM project_pipelines WHERE project_id=? ORDER BY updated_at DESC LIMIT 1').get(projectId)
@@ -4586,6 +4688,18 @@ export class TeamStore extends CompanyStore {
         workspace: realpathSync(String(r.workspace)),
         commit: String(r.commit_sha ?? ''),
       })
+    }
+    if (byRepo.size === 0) {
+      for (const repo of this.listRepositories(projectId)) {
+        if (existsSync(repo.directory)) {
+          byRepo.set(repo.repoId, {
+            repoId: repo.repoId,
+            runId: 'released',
+            workspace: realpathSync(repo.directory),
+            commit: repo.baselineCommit,
+          })
+        }
+      }
     }
     return {
       project,
@@ -5636,8 +5750,9 @@ export class TeamStore extends CompanyStore {
         .run(projectId, code)
     }
 
+    const primaryStack = detectProjectStack(primaryRepo.directory)
     const pipeRow = this.db.prepare('SELECT constitution, preview_command, gate_mode, pause_every_stage FROM project_pipelines WHERE project_id=? AND issue_id=?').get(projectId, issueId)
-    const constitutionId = String(pipeRow?.constitution || 'zero-dep-node22')
+    const constitutionId = String(pipeRow?.constitution || '').trim() || primaryStack.constitutionId
     const isZeroDep = constitutionId === 'zero-dep-node22'
     const defaultGate = Number(pipeRow?.pause_every_stage ?? 0) === 1 ? 'step_by_step' : (pipeRow?.gate_mode ?? 'fast')
     const gateMode = choice(a.gateMode ?? defaultGate, ['fast', 'standard', 'milestone', 'step_by_step'] as const)
@@ -5656,14 +5771,13 @@ export class TeamStore extends CompanyStore {
     const primaryRule = origSpec.rules?.[0] ?? {
       repoId: primaryRepo.repoId,
       baseline: baselineCommit,
-      paths: ['docs', 'test', 'tests', 'src', 'public', 'web', 'db', 'migrations', 'package.json', 'README.md', '.env.example', 'docker-compose.yml', 'compose.yaml', 'Dockerfile'],
+      paths: primaryStack.recommendedWritablePaths,
       anchors: [],
       checks: [],
     }
     primaryRule.repoId = primaryRepo.repoId
     primaryRule.baseline = baselineCommit
-    const requiredDirs = ['docs', 'test', 'tests', 'src', 'public', 'web', 'db', 'migrations', 'package.json', 'README.md', '.env.example', 'docker-compose.yml', 'compose.yaml', 'Dockerfile']
-    primaryRule.paths = [...new Set([...(primaryRule.paths ?? []), ...requiredDirs])]
+    primaryRule.paths = [...new Set([...(primaryRule.paths ?? []), ...primaryStack.recommendedWritablePaths])]
 
     // Physically SHA-256 lock all Wave 1..N-1 test files into primaryRule.anchors!
     const existingAnchors = new Map((primaryRule.anchors ?? []).map(an => [an.file, an]))
@@ -5780,7 +5894,7 @@ export class TeamStore extends CompanyStore {
     const dbGateMode = gateMode === 'step_by_step' ? 'milestone' : gateMode
     const pauseEveryStage = gateMode === 'step_by_step' ? 1 : 0
     const defaultPreview = 'if [ -f src/server.mjs ]; then node src/server.mjs; elif [ -f src/server.ts ]; then node src/server.ts; else node src/server.js; fi'
-    const nextPreview = String(pipeRow?.preview_command || '').trim() || (isZeroDep ? defaultPreview : '')
+    const nextPreview = String(pipeRow?.preview_command || '').trim() || primaryStack.previewCommand || (isZeroDep ? defaultPreview : '')
     this.db.prepare(`
       UPDATE project_pipelines
       SET mode='auto', stage='building', preview_command=?, gate_mode=?, pause_every_stage=?, pending_gate_run_id=NULL, pending_gate_stage=NULL, updated_at=CURRENT_TIMESTAMP

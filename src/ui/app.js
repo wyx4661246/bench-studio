@@ -89,6 +89,7 @@ let enforceRealLLM = true
 const filesState = {
   projectId: '',
   repoId: '',
+  worktreeRunId: '',
   listing: null,
   loadingList: false,
   loadingFile: false,
@@ -129,7 +130,7 @@ async function loadProjectGitDiff(opts = {}) {
     filesState.diffReport = null
     filesState.activeDiffPath = ''
   }
-  const runId = opts.runId !== undefined ? String(opts.runId || '') : filesState.diffRunId
+  const runId = opts.runId !== undefined ? String(opts.runId || '') : (filesState.diffRunId || filesState.worktreeRunId)
   const baseRef = opts.baseRef !== undefined ? String(opts.baseRef || '') : filesState.diffBaseRef
   const headRef = opts.headRef !== undefined ? String(opts.headRef || '') : filesState.diffHeadRef
   filesState.diffRunId = runId
@@ -303,6 +304,7 @@ async function ensureProjectFilesLoaded(force = false) {
   if (filesState.projectId !== selected) {
     filesState.projectId = selected
     filesState.repoId = ''
+    filesState.worktreeRunId = ''
     filesState.listing = null
     filesState.activeFile = null
     filesState.activeArtifact = null
@@ -318,10 +320,14 @@ async function ensureProjectFilesLoaded(force = false) {
   filesState.loadingList = true
   if (page === 'files') render()
   try {
-    const data = await api(scoped('files', filesState.repoId ? { repo: filesState.repoId } : {}))
+    const filesParams = {}
+    if (filesState.repoId) filesParams.repo = filesState.repoId
+    if (filesState.worktreeRunId) filesParams.run = filesState.worktreeRunId
+    const data = await api(scoped('files', filesParams))
     if (filesState.projectId !== selected) return
     filesState.listing = data
     filesState.repoId = data.activeRepoId || ''
+    filesState.worktreeRunId = data.activeWorktreeRunId || ''
     filesState.loadingList = false
     filesState.error = ''
     if (!filesState.activeFile && !filesState.activeArtifact) {
@@ -354,7 +360,11 @@ async function openWorkspaceFileInViewer(relPath, repoId = filesState.repoId) {
   filesState.error = ''
   if (page === 'files') render()
   try {
-    const params = { path: relPath, ...(repoId ? { repo: repoId } : {}) }
+    const params = {
+      path: relPath,
+      ...(repoId ? { repo: repoId } : {}),
+      ...(filesState.worktreeRunId ? { run: filesState.worktreeRunId } : {}),
+    }
     const content = await api(scoped('file-content', params))
     if (filesState.projectId !== selected) return
     filesState.activeFile = content
@@ -2185,8 +2195,17 @@ document.addEventListener('input',ev=>{
 document.addEventListener('change', async ev => {
   if (ev.target.dataset?.filesRepoSelect) {
     filesState.repoId = ev.target.value || ''
+    filesState.worktreeRunId = ''
     filesState.activeFile = null
     await ensureProjectFilesLoaded(true)
+    return
+  }
+  if (ev.target.dataset?.filesWorktreeSelect) {
+    filesState.worktreeRunId = ev.target.value || ''
+    filesState.activeFile = null
+    filesState.diffRunId = filesState.worktreeRunId
+    await ensureProjectFilesLoaded(true)
+    if (filesState.filter === 'diff') await loadProjectGitDiff({ runId: filesState.worktreeRunId })
     return
   }
   if (ev.target.id === 'dsh-file-picker') {
@@ -4377,6 +4396,14 @@ function connectEventStream() {
       if (trace) {
         trace.hidden = false
         trace.textContent = `[实时执行 · ${payload.kind}] ${lineBody.slice(0, 140)}`
+      }
+      return
+    }
+    if (payload.type === 'run_delta' && payload.projectId === selected && payload.kind === 'shell' && payload.chunk) {
+      const trace = byId('live-trace')
+      if (trace) {
+        trace.hidden = false
+        trace.textContent = `[Shell 实时流 · step ${payload.step || 1}] ${String(payload.chunk).trim().slice(-140)}`
       }
       return
     }

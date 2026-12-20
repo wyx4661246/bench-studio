@@ -92,9 +92,10 @@ export function detectHostOSInfo(forceRefresh = false): HostOSInfo {
     runtimes,
     builtinTools: [
       'list_files', 'find_files', 'read_file', 'grep_search',
-      'write_file', 'edit_file', 'delete_file', 'move_file',
+      'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file',
       'run_shell', 'run_check', 'git_status', 'git_diff',
-      'os_info', 'web_fetch', 'update_todo', 'submit_deliverable',
+      'os_info', 'load_skill', 'web_search', 'web_fetch', 'browser_interact',
+      'update_todo', 'submit_deliverable',
     ],
   }
   return cachedOSInfo

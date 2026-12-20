@@ -204,8 +204,24 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         if (!proj) return json(response, 404, { error: '项目不存在' })
         const repos = store.listRepositories(pid)
         const repoParam = url.searchParams.get('repo') ?? ''
+        const runParam = (url.searchParams.get('run') ?? '').trim()
         const pickedRepo = repoParam ? repos.find(r => r.repoId === repoParam) : repos[0]
-        const targetDir = pickedRepo?.directory || proj.rootDirectory || ''
+        const candidateWorktrees = store.listCandidateWorktrees(pid)
+        let targetDir = pickedRepo?.directory || proj.rootDirectory || ''
+        let activeWorktreeRunId = ''
+        if (runParam) {
+          const matchedWt = candidateWorktrees.find(c => c.runId === runParam)
+          if (matchedWt) {
+            targetDir = matchedWt.workspace
+            activeWorktreeRunId = matchedWt.runId
+          } else {
+            const detail = store.runDetail(pid, id(runParam)) as { run?: { workspace?: string | null } }
+            if (detail?.run?.workspace && existsSync(String(detail.run.workspace))) {
+              targetDir = String(detail.run.workspace)
+              activeWorktreeRunId = id(runParam)
+            }
+          }
+        }
         const q = url.searchParams.get('q') ?? ''
         const entries = targetDir ? listWorkspaceFiles(targetDir, { query: q }) : []
         const repoInstructions = targetDir ? loadRepoAgentInstructions(targetDir) : { files: [], totalBytes: 0, combinedPrompt: '' }
@@ -223,6 +239,8 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
           rootDirectory: targetDir,
           projectRoot: proj.rootDirectory,
           activeRepoId: pickedRepo?.repoId ?? '',
+          activeWorktreeRunId,
+          candidateWorktrees,
           repos: repos.map(r => ({ repoId: r.repoId, directory: r.directory, baselineCommit: r.baselineCommit })),
           entries,
           artifacts,
@@ -268,8 +286,18 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         if (!proj) return json(response, 404, { error: '项目不存在' })
         const repos = store.listRepositories(pid)
         const repoParam = url.searchParams.get('repo') ?? ''
+        const runParam = (url.searchParams.get('run') ?? '').trim()
         const pickedRepo = repoParam ? repos.find(r => r.repoId === repoParam) : repos[0]
-        const allowedRoots = [...new Set([pickedRepo?.directory, proj.rootDirectory].filter((x): x is string => Boolean(x)))]
+        let wtDir: string | undefined
+        if (runParam) {
+          const cand = store.listCandidateWorktrees(pid).find(c => c.runId === runParam)
+          if (cand) wtDir = cand.workspace
+          else {
+            const detail = store.runDetail(pid, id(runParam)) as { run?: { workspace?: string | null } }
+            if (detail?.run?.workspace && existsSync(String(detail.run.workspace))) wtDir = String(detail.run.workspace)
+          }
+        }
+        const allowedRoots = [...new Set([wtDir, pickedRepo?.directory, proj.rootDirectory].filter((x): x is string => Boolean(x)))]
         const relPath = url.searchParams.get('path') ?? ''
         return json(response, 200, readWorkspaceFile(allowedRoots, relPath))
       }

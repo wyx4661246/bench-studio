@@ -175,6 +175,15 @@ export function renderWorkspaceFilesView({
       </select>`
     : ''
 
+  const candidateWorktrees = listing?.candidateWorktrees ?? []
+  const activeWorktreeRunId = listing?.activeWorktreeRunId || filesState.worktreeRunId || ''
+  const worktreeSelectorHtml = candidateWorktrees.length
+    ? `<select class="dsh-repo-select" data-files-worktree-select aria-label="切换工作区视图">
+        <option value=""${!activeWorktreeRunId ? ' selected' : ''}>主仓库</option>
+        ${candidateWorktrees.map(wt => `<option value="${e(wt.runId)}"${wt.runId === activeWorktreeRunId ? ' selected' : ''}>${e(wt.label)}</option>`).join('')}
+      </select>`
+    : ''
+
   // Build right-hand reader content
   let readerHeadHtml = ''
   let readerBodyHtml = ''
@@ -352,6 +361,7 @@ export function renderWorkspaceFilesView({
         </div>
         <div class="dsh-files-head-tools">
           ${repoSelectorHtml}
+          ${worktreeSelectorHtml}
           <button type="button" class="dsh-icon-btn ghost" data-files-refresh="1" title="刷新文件树" aria-label="刷新文件树">${dsIcon('refresh', 13)}</button>
           <button type="button" class="dsh-icon-btn ghost" data-host-open="" data-open-mode="reveal" title="在 Finder 中打开项目目录" aria-label="在 Finder 中打开项目目录">${dsIcon('external', 13)}</button>
         </div>

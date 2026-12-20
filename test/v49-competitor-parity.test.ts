@@ -32,7 +32,7 @@ test('v49: parallel read-only tool batching runs reads concurrently, serializes 
   const batch = await executeToolCallsBatch(
     [
       { name: 'read_file', id: '1' },
-      { name: 'search_text', id: '2' },
+      { name: 'grep_search', id: '2' },
       { name: 'find_files', id: '3' },
       { name: 'write_file', id: '4' },
       { name: 'read_file', id: '5' },
@@ -87,7 +87,7 @@ test('v49: parallel read-only tool batching runs reads concurrently, serializes 
               tool_calls: [
                 { id: 'c1', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'a.txt' }) } },
                 { id: 'c2', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'b.txt' }) } },
-                { id: 'c3', type: 'function', function: { name: 'list_dir', arguments: JSON.stringify({ path: '.' }) } },
+                { id: 'c3', type: 'function', function: { name: 'list_files', arguments: JSON.stringify({ path: '.' }) } },
               ],
             },
           }],
@@ -95,6 +95,7 @@ test('v49: parallel read-only tool batching runs reads concurrently, serializes 
         return
       }
       assert.ok(body.includes('alpha-content') && body.includes('beta-content'))
+      assert.ok(body.includes('a.txt') && !body.includes('未知工具'), 'list_files must execute cleanly without unknown tool error')
       res.end(JSON.stringify({
         id: 'req-v49-2',
         model: 'deepseek-chat',

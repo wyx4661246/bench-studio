@@ -166,7 +166,7 @@ const EXACT_EN = {
   '参考费用估算': 'Estimated Cost',
   '按公开单价估算 · Ollama 为 $0': 'Public list rates · $0 for local Ollama',
   '只读工具并行加速': 'Parallel Read-Only Batches',
-  '多文件 read/search 自动并发': 'Concurrent read_file / search_text / find_files',
+  '多文件 read/search 自动并发': 'Concurrent read_file / grep_search / find_files',
   '角色成员': 'Agent Role',
   '执行轮次': 'Runs',
   '累计步数': 'Steps',
@@ -229,6 +229,9 @@ const EXACT_EN = {
 
   // Files Explorer & Unified Diff Viewer
   '工作区文件': 'Workspace Files',
+  '主仓库': 'Main Repo',
+  '切换工作区视图': 'Switch Workspace View',
+  '切换代码仓库': 'Switch Repository',
   '全部': 'All',
   '文档': 'Docs',
   '源码': 'Code',
@@ -248,6 +251,10 @@ const EXACT_EN = {
   '最近提交 Diff': 'Latest Commit Diff',
   '查看源码': 'View Source',
   '切片提交审阅': 'Slice Commit Diff',
+  '当前工作区无未提交变更，可点击右侧按钮查看最近提交 Diff。': 'Working tree clean. Click Latest Commit Diff to inspect the last commit.',
+  '当前工作区干净（0 项未提交变更）': 'Working Tree Clean (0 uncommitted changes)',
+  '所有改动已提交。': 'All changes committed.',
+  '分支': 'Branch',
   '工作区内协同': 'Workspace Note',
   '新需求': 'Feature',
   '缺陷修复': 'Bug Fix',
@@ -417,7 +424,14 @@ export function getUiLang() {
 
 export function setUiLang(lang) {
   const next = lang === 'en' ? 'en' : 'zh'
-  try { localStorage.setItem('bench_lang', next) } catch {}
+  try {
+    localStorage.setItem('bench_lang', next)
+    const u = new URL(location.href)
+    if (u.searchParams.has('lang')) {
+      u.searchParams.set('lang', next)
+      history.replaceState(null, '', u.pathname + u.search + u.hash)
+    }
+  } catch {}
   document.documentElement.lang = next === 'en' ? 'en' : 'zh-CN'
   return next
 }

@@ -23,6 +23,7 @@ import { formatSkillCatalogPrompt } from './skills-loader.ts'
 import { checkDesignArtifact, checkQaContractDepth, detectRepoBrownfield, probeTargetMockLedger, runAntiStubGate, runBrowserRuntimeSmoke, runConditionalRuntimeChecks } from './quality-gates.ts'
 import type { BrowserRuntimeSmokeReport, ConditionalCheckResult, TargetMockLedgerReport } from './quality-gates.ts'
 import { formatInfraContractPrompt, runInfraContractGate } from './infra-contract.ts'
+import { cleanupWorkspaceWorktree, detectProjectStack } from './brownfield.ts'
 import { formatUiKitPromptGuide, inferDomainNavigationArchetype, materializeProjectUiKit } from './ui-kit.ts'
 import { warnNonFatal } from './safe-utils.ts'
 import {
@@ -169,11 +170,13 @@ export class Supervisor {
     const rootDir = candidates[0]?.workspace ?? info.project.rootDirectory
     if (!rootDir || !existsSync(rootDir)) throw new Error('暂无可预览的已验收产物或项目目录')
     const port = await allocatePort()
+    const stack = detectProjectStack(rootDir)
+    const waitMs = Math.max(4000, stack.startupTimeoutMs)
     const command = (customCommand ?? info.previewCommand ?? '').trim()
 
     // Case 1: Custom command configured
     if (command) {
-      return this.#spawnPreviewProcess(projectId, '/bin/sh', ['-c', command], rootDir, port, command, candidates)
+      return this.#spawnPreviewProcess(projectId, '/bin/sh', ['-c', command], rootDir, port, command, candidates, {}, waitMs)
     }
 
     // Case 2: Multi-repo Python service pattern (e.g. trade-erp: service/server.py + core + web/index.html)
@@ -191,7 +194,7 @@ export class Supervisor {
         ...(webHtml ? { ERP_WEB: webHtml } : {}),
         ...(coreCand ? { PYTHONPATH: coreCand.workspace } : {}),
       }
-      return this.#spawnPreviewProcess(projectId, '/usr/bin/python3', ['-B', serverPy], serviceCand.workspace, port, `python3 -B ${basename(serverPy)}`, candidates, extraEnv)
+      return this.#spawnPreviewProcess(projectId, '/usr/bin/python3', ['-B', serverPy], serviceCand.workspace, port, `python3 -B ${basename(serverPy)}`, candidates, extraEnv, waitMs)
     }
 
     // Case 3: Node package.json start/dev script or src/server.mjs (prioritized BEFORE static HTML so full-stack apps with public/index.html run their real API server!)
@@ -201,12 +204,17 @@ export class Supervisor {
         const pkg = JSON.parse(readFileSync(join(nodeCand.workspace, 'package.json'), 'utf8'))
         const script = pkg.scripts?.start ? 'start' : pkg.scripts?.dev ? 'dev' : ''
         if (script) {
-          return this.#spawnPreviewProcess(projectId, 'npm', ['run', script], nodeCand.workspace, port, `npm run ${script}`, candidates)
+          return this.#spawnPreviewProcess(projectId, 'npm', ['run', script], nodeCand.workspace, port, `npm run ${script}`, candidates, {}, Math.max(10000, waitMs))
         }
       }
       if (existsSync(join(nodeCand.workspace, 'src', 'server.mjs'))) {
-        return this.#spawnPreviewProcess(projectId, process.execPath, ['src/server.mjs'], nodeCand.workspace, port, 'node src/server.mjs', candidates)
+        return this.#spawnPreviewProcess(projectId, process.execPath, ['src/server.mjs'], nodeCand.workspace, port, 'node src/server.mjs', candidates, {}, waitMs)
       }
+    }
+
+    // Case 3b: Brownfield auto-detected preview command (e.g. app.py / server.ts)
+    if (stack.previewCommand) {
+      return this.#spawnPreviewProcess(projectId, '/bin/sh', ['-c', stack.previewCommand], rootDir, port, stack.previewCommand, candidates, {}, waitMs)
     }
 
     // Case 4: Pure Static HTML directory (index.html, web/index.html, public/index.html) when no backend server exists
@@ -256,6 +264,7 @@ export class Supervisor {
     label: string,
     candidates: { repoId: string; runId: string; workspace: string; commit: string }[],
     extraEnv: Record<string, string> = {},
+    waitTimeoutMs = 4000,
   ) {
     // Scope preview data directory by candidate commit/runId so a new build never inherits stale/incompatible SQLite data from older abandoned runs
     const commitScope = (candidates[0]?.commit || candidates[0]?.runId || 'live').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'live'
@@ -303,7 +312,7 @@ export class Supervisor {
       }
     }
     this.#previews.set(projectId, entry)
-    const portReady = await waitForPort(port, 3000)
+    const portReady = await waitForPort(port, waitTimeoutMs)
     if (portReady) {
       try { entry.mockLedger = await probeTargetMockLedger(entry.url, cwd) } catch (err) { warnNonFatal('runtime:probe-preview-mock-ledger', err) }
     }
@@ -589,7 +598,7 @@ export class Supervisor {
           stageBoundaryPrompt,
           snapshot.skills.length ? `遵循的 Skill 规范：\n${snapshot.skills.join('\n\n')}` : '',
           skillCatalog,
-          `你拥有完整的操作系统与受控工程工具：list_files / find_files / read_file / grep_search / write_file / edit_file / delete_file / move_file / run_shell / run_check / git_status / git_diff / os_info / load_skill / web_search / web_fetch / browser_interact / update_todo / submit_deliverable。`,
+          `你拥有完整的操作系统与受控工程工具：list_files / find_files / read_file / grep_search / write_file / edit_file / apply_patch / delete_file / move_file / run_shell / run_check / git_status / git_diff / os_info / load_skill / web_search / web_fetch / browser_interact / update_todo / submit_deliverable。`,
           `允许写入路径：${snapshot.rule.paths.join('、')}。锁定只读契约文件：${snapshot.rule.anchors.map(a => a.file).join('、') || '无'}。`,
           upstreamRepos.length ? `上游已验收依赖仓库已只读挂载在 _upstream/<repoId>（可直接 read_file 查看真实函数签名和接口）：${upstreamRepos.map(u => `_upstream/${u.repoId} (${u.taskTitle})`).join('、')}。` : '',
           `硬性质量门禁（外环会自动拦截并退回重修）：1) 禁止残留 TODO/FIXME/敬请期待/未实现异常/空事件处理函数/window.alert/confirm/prompt；2) Web 应用会自动拉起真浏览器 Chrome CDP 冒烟，必须零 JS 异常、零 console.error、零 4xx/5xx 资源或接口失败、非白屏；3) 若有 F-01..F-N 原子验收清单，独立 QA 会逐条核验。`,
@@ -690,7 +699,7 @@ export class Supervisor {
               store.recordRunTodos(run.id, todos)
               this.#emit({ type: 'run_todo', projectId: run.project_id, runId: run.id, todos })
             },
-            sandboxRunner: async (exe, cmdArgs, cwd, timeout) => {
+            sandboxRunner: async (exe, cmdArgs, cwd, timeout, onChunk) => {
               const env = environment('', home)
               env.HARNESS_TEST_DATA_DIR = home
               env.HARNESS_TEST_PORT = '0'
@@ -698,9 +707,27 @@ export class Supervisor {
               if (snapshot.cumulativeTestFiles?.length) env.HARNESS_CUMULATIVE_TESTS = snapshot.cumulativeTestFiles.join(',')
               const actualExe = sandboxAvailable ? sandbox : exe
               const actualArgs = sandboxAvailable ? ['-p', sandboxProfile(workspace!, home, upstreamPaths), exe, ...cmdArgs] : cmdArgs
-              const proc = startProcess(actualExe, actualArgs, cwd, env, timeout, () => {})
+              let shellBuf = ''
+              let lastFlushAt = 0
+              const flushShellBuf = (force = false) => {
+                const now = Date.now()
+                if (!shellBuf.trim() || (!force && shellBuf.length < 400 && now - lastFlushAt < 400)) return
+                const body = shellBuf.trim().slice(-1200)
+                shellBuf = ''
+                lastFlushAt = now
+                store.record(run.id, 'shell', body)
+                this.#emit({ type: 'run_event', projectId: run.project_id, runId: run.id, kind: 'shell', body })
+              }
+              const proc = startProcess(actualExe, actualArgs, cwd, env, timeout, (chunk, channel) => {
+                const ch = channel === 'stderr' ? 'stderr' : 'stdout'
+                onChunk?.(chunk, ch)
+                shellBuf += chunk
+                flushShellBuf(false)
+              })
               proc.child.stdin.end()
-              return proc.done
+              const done = await proc.done
+              flushShellBuf(true)
+              return done
             },
           })
           runAttestation = loopResult.attestation
@@ -3507,23 +3534,31 @@ export class Supervisor {
         verifyDiff(snapshot,workspace,artifact.commit)
         return {...artifact,workspace}
       })
-      const main = candidates.find(row=>row.repoId===command.repoId)
-      if (!main) throw new Error('联调命令关联工程缺失')
-      const env = { ...environment('',directory), HARNESS_CANDIDATES_JSON:JSON.stringify(candidates),
-        HARNESS_TEST_DATA_DIR:directory,HARNESS_TEST_PORT:'0' }
-      const execution = startProcess(command.executable,command.args,scoped(main.workspace,command.directory),env,command.timeout,()=>{})
-      this.#running.set(key,execution)
-      execution.child.stdin.end()
-      const outcome = await execution.done
-      if (outcome.code!==0 || (execution.child.pid && processExists(execution.child.pid))) {
-        throw new Error(`联调失败或退出未确认\n${outcome.output}`)
+      try {
+        const main = candidates.find(row=>row.repoId===command.repoId)
+        if (!main) throw new Error('联调命令关联工程缺失')
+        const env = { ...environment('',directory), HARNESS_CANDIDATES_JSON:JSON.stringify(candidates),
+          HARNESS_TEST_DATA_DIR:directory,HARNESS_TEST_PORT:'0' }
+        const execution = startProcess(command.executable,command.args,scoped(main.workspace,command.directory),env,command.timeout,()=>{})
+        this.#running.set(key,execution)
+        execution.child.stdin.end()
+        const outcome = await execution.done
+        if (outcome.code!==0 || (execution.child.pid && processExists(execution.child.pid))) {
+          throw new Error(`联调失败或退出未确认\n${outcome.output}`)
+        }
+        for (const candidate of candidates) {
+          if (readGit(candidate.workspace,'rev-parse','HEAD') !== candidate.commit ||
+            readGit(candidate.workspace,'status','--porcelain=v1','--untracked-files=no')) throw new Error('联调期间候选发生变化')
+        }
+        verify()
+        this.#store.finishIntegration(key,true,outcome.output || '登记命令正常退出')
+      } finally {
+        for (const candidate of candidates) {
+          const repoRow = this.#store.listRepositories(project).find(r => r.repoId === candidate.repoId)
+          cleanupWorkspaceWorktree(repoRow?.directory, candidate.workspace)
+        }
+        try { rmSync(directory, { recursive: true, force: true }) } catch { /* ignore */ }
       }
-      for (const candidate of candidates) {
-        if (readGit(candidate.workspace,'rev-parse','HEAD') !== candidate.commit ||
-          readGit(candidate.workspace,'status','--porcelain=v1','--untracked-files=no')) throw new Error('联调期间候选发生变化')
-      }
-      verify()
-      this.#store.finishIntegration(key,true,outcome.output || '登记命令正常退出')
     } catch (error) {
       this.#store.finishIntegration(key,false,error instanceof Error ? error.message : String(error))
     } finally {

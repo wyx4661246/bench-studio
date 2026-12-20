@@ -44,6 +44,14 @@ function json(response: ServerResponse, status: number, value: unknown) {
   response.end(JSON.stringify(value))
 }
 
+function resolveScopedRun(store: TeamStore, projectId: string, runId: string) {
+  try {
+    return store.run(projectId, id(runId))
+  } catch {
+    return null
+  }
+}
+
 async function readBody(request: IncomingMessage) {
   if (request.headers['content-type'] !== 'application/json') throw new Error('请求格式不支持')
   const chunks: Buffer[] = []
@@ -221,9 +229,9 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
             targetDir = matchedWt.workspace
             activeWorktreeRunId = matchedWt.runId
           } else {
-            const detail = store.runDetail(pid, id(runParam)) as { run?: { workspace?: string | null } }
-            if (detail?.run?.workspace && existsSync(String(detail.run.workspace))) {
-              targetDir = String(detail.run.workspace)
+            const runRow = resolveScopedRun(store, pid, runParam)
+            if (runRow?.workspace && existsSync(String(runRow.workspace))) {
+              targetDir = String(runRow.workspace)
               activeWorktreeRunId = id(runParam)
             }
           }
@@ -266,10 +274,7 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
         let baseRef = (url.searchParams.get('base') ?? '').trim()
         let headRef = (url.searchParams.get('head') ?? '').trim()
         if (runParam) {
-          const detail = store.runDetail(pid, id(runParam)) as {
-            run?: { workspace?: string | null; commit_sha?: string | null; resume_commit?: string | null; snapshot?: string | null }
-          }
-          const runRow = detail?.run
+          const runRow = resolveScopedRun(store, pid, runParam)
           if (!runRow) return json(response, 404, { error: '找不到该运行记录' })
           let snapBase = ''
           try {
@@ -299,8 +304,8 @@ export async function startApp(root: string, port = 0, options: { demo?: boolean
           const cand = store.listCandidateWorktrees(pid).find(c => c.runId === runParam)
           if (cand) wtDir = cand.workspace
           else {
-            const detail = store.runDetail(pid, id(runParam)) as { run?: { workspace?: string | null } }
-            if (detail?.run?.workspace && existsSync(String(detail.run.workspace))) wtDir = String(detail.run.workspace)
+            const runRow = resolveScopedRun(store, pid, runParam)
+            if (runRow?.workspace && existsSync(String(runRow.workspace))) wtDir = String(runRow.workspace)
           }
         }
         const allowedRoots = [...new Set([wtDir, pickedRepo?.directory, proj.rootDirectory].filter((x): x is string => Boolean(x)))]

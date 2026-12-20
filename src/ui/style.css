@@ -2147,6 +2147,7 @@ details.section[open] > summary { margin-bottom: 12px; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);
@@ -2157,6 +2158,8 @@ details.section[open] > summary { margin-bottom: 12px; }
   gap: 6px;
   font-size: 12.5px;
   color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .dsh-files-count {
   padding: 1px 6px;
@@ -2169,10 +2172,12 @@ details.section[open] > summary { margin-bottom: 12px; }
 .dsh-files-head-tools {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
+  flex-wrap: wrap;
 }
 .dsh-repo-select {
   height: 26px;
+  max-width: 118px;
   padding: 0 6px;
   border-radius: 6px;
   border: 1px solid var(--line);

@@ -537,6 +537,12 @@ test('v52: End-to-end HTTP permission mode, live Ask approval waiter, Step Check
     assert.equal((cks.checkpoints as unknown[]).length, 2)
     const rd = await getJson(`/api/run?project=${encodeURIComponent(projectId)}&id=run-v52`)
     assert.equal((rd.checkpoints as unknown[]).length, 2)
+    const runFiles = await getJson(`/api/files?project=${encodeURIComponent(projectId)}&run=run-v52`)
+    assert.ok(Array.isArray(runFiles.entries) && (runFiles.entries as { path: string }[]).some(f => f.path === 'module.txt'))
+    const runDiff = await getJson(`/api/git-diff?project=${encodeURIComponent(projectId)}&run=run-v52`)
+    assert.ok(runDiff.ok !== false && Array.isArray(runDiff.files), '/api/git-diff?run= must return 200 with diff report')
+    const runContent = await getJson(`/api/file-content?project=${encodeURIComponent(projectId)}&run=run-v52&path=module.txt`)
+    assert.match(String(runContent.content ?? ''), /v3-broken/)
 
     // Decide tool approval via HTTP
     const decided = await post('decideToolApproval', { id: appId, decision: 'approved_session', reason: 'Looks safe' }, projectId)

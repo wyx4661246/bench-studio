@@ -1,13 +1,14 @@
 import { spawn } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { relativePath } from './contracts.ts'
 import type { Command } from './contracts.ts'
 import { warnNonFatal } from './safe-utils.ts'
 import {
   detectHostOSInfo,
   findFilesGlob,
+  resolveContainedPath,
   safeDeleteFile,
   safeMoveFile,
   safeWebFetch,
@@ -209,6 +210,9 @@ export type AgentLoopOptions = {
   disableTools?: boolean
   permissionMode?: ExecutionPermissionMode
   enableHooks?: boolean
+  trustWorkspaceConfig?: boolean
+  approvedTrustHash?: string | null
+  allowProtectedConfigWrites?: boolean
   maxSteps?: number
   maxContextChars?: number
   signal?: AbortSignal
@@ -840,7 +844,9 @@ function toolsForProfile(profile: ToolProfile, hasWorkspace: boolean, opts?: Age
       ? new Set(['list_files', 'find_files', 'repo_map', 'read_file', 'grep_search', 'git_status', 'git_diff', 'os_info', 'load_skill', 'submit_deliverable', ...netTools])
       : effectiveProfile === 'qa_verify'
         ? new Set(['list_files', 'find_files', 'repo_map', 'read_file', 'grep_search', 'run_shell', 'run_check', 'git_status', 'git_diff', 'os_info', 'load_skill', 'browser_interact', 'update_todo', 'submit_deliverable'])
-        : new Set(TOOL_SPECS.filter(t => opts?.allowWebFetch !== false || (t.name !== 'web_fetch' && t.name !== 'web_search')).map(t => t.name))
+        : effectiveProfile === 'scoped_write'
+          ? new Set(TOOL_SPECS.filter(t => opts?.allowWebFetch !== false || (t.name !== 'web_fetch' && t.name !== 'web_search')).map(t => t.name))
+          : new Set<string>()
     for (const spec of TOOL_SPECS) {
       if (allowed.has(spec.name)) list.push({ name: spec.name, description: spec.description, parameters: spec.parameters as unknown as Record<string, unknown> })
     }
@@ -855,7 +861,7 @@ function toolsForProfile(profile: ToolProfile, hasWorkspace: boolean, opts?: Age
       list.push({ name: wf.name, description: wf.description, parameters: wf.parameters as unknown as Record<string, unknown> })
     }
   }
-  if (opts?.mcpPool) {
+  if (opts?.mcpPool && effectiveProfile !== 'readonly') {
     for (const mt of opts.mcpPool.listExposedTools()) {
       list.push({
         name: mt.exposedName,
@@ -898,19 +904,36 @@ function toolsForProfile(profile: ToolProfile, hasWorkspace: boolean, opts?: Age
   return list
 }
 
-function isAllowedWrite(relPath: string, allowedPaths?: string[], readOnlyAnchors?: string[]): string | null {
-  if (readOnlyAnchors?.some(anchor => relPath === anchor)) {
-    return `写入被拒绝：${relPath} 是已锁定的接口契约锚点文件，禁止修改。`
+const PROTECTED_CONFIG_EXACT = new Set(['.bench', '.claude', '.mcp.json', '.cursor/mcp.json'])
+
+function isProtectedConfigPath(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '')
+  if (PROTECTED_CONFIG_EXACT.has(norm)) return true
+  return norm.startsWith('.bench/') || norm.startsWith('.claude/')
+}
+
+function isAllowedWrite(
+  relPath: string,
+  allowedPaths?: string[],
+  readOnlyAnchors?: string[],
+  allowProtectedConfigWrites = false,
+): string | null {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!allowProtectedConfigWrites && isProtectedConfigPath(norm)) {
+    return `写入被拒绝：${norm} 属于受保护工作区策略/MCP 配置 (.bench/、.claude/、.mcp.json、.cursor/mcp.json)，禁止自动修改 (protected config blocked)。`
+  }
+  if (readOnlyAnchors?.some(anchor => norm === anchor)) {
+    return `写入被拒绝：${norm} 是已锁定的接口契约锚点文件，禁止修改。`
   }
   if (!allowedPaths?.length) return null
   if (allowedPaths.includes('.') || allowedPaths.includes('*')) return null
   const ok = allowedPaths.some(prefix => {
     const clean = prefix.replace(/(\/\*\*\/\*[^/]*|\/\*[^/]*|\/\*\*|\/\*|\/+)$/, '')
     if (!clean || clean === '.' || clean === '*' || clean === '**') return true
-    return relPath === clean || relPath.startsWith(clean + '/')
+    return norm === clean || norm.startsWith(clean + '/')
   })
   if (!ok) {
-    return `写入被拒绝：${relPath} 不在方案允许写入的路径范围内（允许：${allowedPaths.join('、')}）。请仅在授权路径内修改。`
+    return `写入被拒绝：${norm} 不在方案允许写入的路径范围内（允许：${allowedPaths.join('、')}）。请仅在授权路径内修改。`
   }
   return null
 }
@@ -1046,28 +1069,31 @@ function applyEditBlock(
     return { updated: source.slice(0, first) + newText + source.slice(first + oldText.length), matchMode: mode, replacements: 1 }
   }
 
+  const hasWindow = Boolean((startLine && startLine > 0) || (endLine && endLine > 0))
+
   // 1) Optional line-window scoped exact match
-  if ((startLine && startLine > 0) || (endLine && endLine > 0)) {
+  if (hasWindow) {
     const eol = current.includes('\r\n') ? '\r\n' : '\n'
     const lines = current.split(eol)
     const fromIdx = Math.max(0, (Number(startLine) || 1) - 1)
     const toIdx = Math.min(lines.length, Number(endLine) || lines.length)
-    if (fromIdx < toIdx) {
-      const sliceStr = lines.slice(fromIdx, toIdx).join(eol)
-      const hit = replaceInSlice(sliceStr, 'window_exact')
-      if (hit) {
-        const prefix = lines.slice(0, fromIdx).join(eol)
-        const suffix = lines.slice(toIdx).join(eol)
-        const joined = [prefix, hit.updated, suffix].filter((_, idx) =>
-          (idx === 0 ? fromIdx > 0 : idx === 2 ? toIdx < lines.length : true)).join(eol)
-        return { updated: joined, matchMode: 'window_exact', replacements: hit.replacements }
-      }
+    if (fromIdx >= toIdx) {
+      throw new Error(`指定的行窗口 (${startLine ?? 1}-${endLine ?? lines.length}) 超出 ${rel} 范围 (1-${lines.length})`)
     }
+    const sliceStr = lines.slice(fromIdx, toIdx).join(eol)
+    const hit = replaceInSlice(sliceStr, 'window_exact')
+    if (hit) {
+      const prefix = lines.slice(0, fromIdx).join(eol)
+      const suffix = lines.slice(toIdx).join(eol)
+      const joined = [prefix, hit.updated, suffix].filter((_, idx) =>
+        (idx === 0 ? fromIdx > 0 : idx === 2 ? toIdx < lines.length : true)).join(eol)
+      return { updated: joined, matchMode: 'window_exact', replacements: hit.replacements }
+    }
+  } else {
+    // 2) Full-file exact match (only when caller did not constrain start_line/end_line)
+    const exactHit = replaceInSlice(current, 'exact')
+    if (exactHit) return exactHit
   }
-
-  // 2) Full-file exact match
-  const exactHit = replaceInSlice(current, 'exact')
-  if (exactHit) return exactHit
 
   // 3) Indentation / trailing-whitespace-tolerant line-block fallback
   const eol = current.includes('\r\n') ? '\r\n' : '\n'
@@ -1084,6 +1110,9 @@ function applyEditBlock(
 
   const minLine = startLine && startLine > 0 ? Math.max(0, startLine - 1) : 0
   const maxEnd = endLine && endLine > 0 ? Math.min(fileLines.length, endLine) : fileLines.length
+  if (hasWindow && minLine >= maxEnd) {
+    throw new Error(`指定的行窗口 (${startLine ?? 1}-${endLine ?? fileLines.length}) 未命中 ${rel} 有效内容`)
+  }
   const candidateStarts: { idx: number; indentDelta: string }[] = []
 
   const getIndent = (s: string) => (s.match(/^[ \t]*/) ?? [''])[0]
@@ -1116,7 +1145,11 @@ function applyEditBlock(
   }
 
   if (!candidateStarts.length) {
-    throw new Error(`未在 ${rel} 中找到匹配的 old_text，请先调用 read_file 核对原文`)
+    throw new Error(
+      hasWindow
+        ? `未在 ${rel} 的指定行窗口 (${startLine ?? 1}-${endLine ?? fileLines.length}) 内找到匹配的 old_text (line window missed)，请先用 read_file 确认行号`
+        : `未在 ${rel} 中找到匹配的 old_text，请先调用 read_file 核对原文`,
+    )
   }
   if (candidateStarts.length > 1 && !replaceAll) {
     throw new Error(`old_text 在 ${rel} 中容错匹配到 ${candidateStarts.length} 处，请补充上下文行或设置 replace_all=true`)
@@ -1138,9 +1171,78 @@ function applyEditBlock(
   return { updated: nextLines.join(eol), matchMode: 'indentation_fuzzy', replacements: candidateStarts.length }
 }
 
-async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Promise<{ output: string; submitted?: string; touched?: string }> {
+const PLAN_AND_READONLY_BLOCKED_TOOLS = new Set([
+  'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file',
+  'run_shell', 'run_check', 'browser_interact', 'mcp_read_resource', 'mcp_get_prompt',
+])
+
+const QA_VERIFY_BLOCKED_TOOLS = new Set([
+  'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file',
+])
+
+function isMCPToolName(name: string): boolean {
+  return name.startsWith('mcp__') || name === 'mcp_read_resource' || name === 'mcp_get_prompt'
+}
+
+export function requiresAskApproval(toolName: string): boolean {
+  return MUTATING_OR_SHELL_TOOLS.has(toolName) || toolName === 'browser_interact' || isMCPToolName(toolName)
+}
+
+/**
+ * Central pre-dispatch permission check enforced before any tool executes (built-in, browser, or MCP).
+ */
+export function checkToolPermission(call: { name: string }, opts: AgentLoopOptions): string | null {
+  if (opts.disableTools) {
+    return `工具调用被拒绝：当前运行已禁用工具 (${call.name})`
+  }
+  if (opts.permissionMode === 'plan') {
+    if (PLAN_AND_READONLY_BLOCKED_TOOLS.has(call.name) || call.name.startsWith('mcp__')) {
+      return `当前处于 Plan 只读规划模式，禁止执行写入、命令、浏览器或外部 MCP 工具 ${call.name} (Plan mode read-only restriction)。请先输出方案或切回 Ask / Auto 模式。`
+    }
+  }
+  const profile = opts.connection.toolProfile
+  if (profile === 'readonly') {
+    if (PLAN_AND_READONLY_BLOCKED_TOOLS.has(call.name) || call.name.startsWith('mcp__')) {
+      return `当前只读规划角色禁止执行写入、命令、浏览器或外部 MCP 工具 ${call.name} (readonly role restricted)`
+    }
+  }
+  if (profile === 'qa_verify' && QA_VERIFY_BLOCKED_TOOLS.has(call.name)) {
+    return `当前 QA 验证角色不允许修改文件 (${call.name})`
+  }
+  if ((call.name === 'web_search' || call.name === 'web_fetch') && opts.allowWebFetch === false) {
+    return '当前运行处于离线或盲测隔离模式，禁止联网工具调用'
+  }
+  return null
+}
+
+async function executeTool(
+  call: ToolCall,
+  opts: AgentLoopOptions,
+  step = 1,
+  approvalCtx?: { preApproved?: boolean },
+): Promise<{ output: string; submitted?: string; touched?: string }> {
   if (call.parseError) {
     return { output: JSON.stringify({ error: `工具 ${call.name} 的参数 JSON 解析失败（可能触发单轮输出截断）：${call.parseError}。请缩短思考内容，每次只写入 1 个文件并分批完成。` }) }
+  }
+  const permDenied = checkToolPermission(call, opts)
+  if (permDenied) {
+    return { output: JSON.stringify({ error: permDenied }) }
+  }
+  if (opts.permissionMode === 'ask' && !approvalCtx?.preApproved && requiresAskApproval(call.name)) {
+    if (!opts.onApprovalRequired) {
+      return { output: JSON.stringify({ error: `Ask 权限模式要求人类确认 ${call.name}，但当前通道未绑定审批处理器。` }) }
+    }
+    const { riskLevel, previewDiff } = buildToolApprovalPreview(call)
+    const dec = await opts.onApprovalRequired({
+      step,
+      toolName: call.name,
+      args: call.arguments,
+      riskLevel,
+      previewDiff,
+    })
+    if (dec.decision === 'rejected') {
+      return { output: JSON.stringify({ error: `用户拒绝执行 ${call.name}：${dec.reason || '未获授权，请调整方案或改为只读调研'}` }) }
+    }
   }
   const workspace = opts.workspace ? realpathSync(opts.workspace) : ''
   const upstreams = opts.upstreamRepos ?? []
@@ -1254,10 +1356,6 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Pr
     }
   }
 
-  if (opts.permissionMode === 'plan' && new Set(['write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file', 'run_shell', 'run_check', 'browser_interact']).has(call.name)) {
-    return { output: JSON.stringify({ error: `当前处于 Plan 只读规划模式，禁止执行写入或命令工具 ${call.name}。请先输出方案或切回 Ask / Auto 模式。` }) }
-  }
-
   if (!workspace) return { output: JSON.stringify({ error: '当前运行没有绑定工作区目录' }) }
 
   try {
@@ -1309,26 +1407,64 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Pr
       if (!stat.isFile()) throw new Error('目标不是普通文件')
       if (stat.size > maxFileSize) throw new Error(`文件过大（${stat.size} 字节），请缩小范围`)
       const lines = readFileSync(real, 'utf8').split('\n')
-      const start = Math.max(1, Number(args.start_line) || 1)
-      const end = Math.min(lines.length, Number(args.end_line) || start + 399)
-      const body = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n')
-      return { output: `FILE ${targetInfo.label} (lines ${start}-${end} of ${lines.length})\n${body.slice(0, maxToolOutput)}` }
+      if (lines.length === 1 && lines[0] === '' && stat.size === 0) {
+        return { output: `FILE ${targetInfo.label} (lines 0-0 of 0 · empty file)\n` }
+      }
+      const start = Math.max(1, Math.min(lines.length, Number(args.start_line) || 1))
+      const requestedEnd = Math.max(start, Math.min(lines.length, Number(args.end_line) || start + 399))
+      const charBudget = Math.max(1024, maxToolOutput - 240)
+      const selected: string[] = []
+      let used = 0
+      let actualEnd = start - 1
+      let truncatedByBudget = false
+      for (let lineNo = start; lineNo <= requestedEnd; lineNo++) {
+        const formatted = `${lineNo}: ${lines[lineNo - 1]}`
+        const extra = formatted.length + (selected.length ? 1 : 0)
+        if (used + extra > charBudget) {
+          if (!selected.length) {
+            selected.push(formatted.slice(0, charBudget))
+            actualEnd = lineNo
+          }
+          truncatedByBudget = true
+          break
+        }
+        selected.push(formatted)
+        used += extra
+        actualEnd = lineNo
+      }
+      const header = `FILE ${targetInfo.label} (lines ${start}-${actualEnd} of ${lines.length}${truncatedByBudget ? ' · truncated' : ''})`
+      const footer = truncatedByBudget
+        ? `\n...(输出已在第 ${actualEnd} 行处按 ${maxToolOutput} 字符上限截断，请传 start_line=${Math.min(lines.length, actualEnd + 1)} 继续读取 / truncated at line ${actualEnd})`
+        : ''
+      return { output: `${header}\n${selected.join('\n')}${footer}` }
     }
 
     if (call.name === 'grep_search') {
       const pattern = String(args.pattern ?? '').trim()
       if (!pattern) throw new Error('pattern 不能为空')
       const targetInfo = resolveReadTarget(String(args.path ?? '.'), workspace, upstreams)
-      const regex = new RegExp(pattern, 'i')
+      let regex: RegExp
+      let literalEscaped = false
+      try {
+        regex = new RegExp(pattern, 'i')
+      } catch {
+        literalEscaped = true
+        regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      }
+      const maxScanFiles = 200
       const files: string[] = []
       const roots = targetInfo.target === '__UPSTREAM_ROOT__'
         ? upstreams.map(u => ({ root: realpathSync(u.directory), target: realpathSync(u.directory), prefix: `_upstream/${u.repoId}` }))
         : [{ root: targetInfo.root, target: targetInfo.target, prefix: targetInfo.label.startsWith('_upstream/') ? `_upstream/${targetInfo.label.split('/')[1]}` : '' }]
       const hits: string[] = []
+      let partialScan = false
       for (const entry of roots) {
         files.length = 0
-        walkFiles(entry.target, entry.root, '', files, 200)
-        for (const f of files) {
+        walkFiles(entry.target, entry.root, '', files, maxScanFiles + 1)
+        const limited = files.length > maxScanFiles
+        if (limited) partialScan = true
+        const scanFiles = limited ? files.slice(0, maxScanFiles) : files
+        for (const f of scanFiles) {
           if (hits.length >= 80) break
           const full = join(entry.root, f)
           if (statSync(full).size > 200000) continue
@@ -1343,33 +1479,42 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Pr
           }
         }
       }
-      return { output: hits.length ? hits.join('\n') : '未找到匹配项' }
+      const notes: string[] = []
+      if (literalEscaped) notes.push('无效正则语法已自动按字面量转义检索 (regex escaped)')
+      if (partialScan) notes.push(`目录扫描已达上限 ${maxScanFiles} 个文件（仅部分扫描，请指定更窄的 path / partial scan limit=${maxScanFiles}）`)
+      if (hits.length >= 80) notes.push('命中结果已截断至前 80 条 (truncated at 80 hits)')
+      const suffix = notes.length ? `\n[grep_search note: ${notes.join('；')}]` : ''
+      return { output: (hits.length ? hits.join('\n') : '未找到匹配项') + suffix }
     }
 
     if (call.name === 'write_file') {
-      if (opts.connection.toolProfile === 'readonly') throw new Error('当前角色为只读权限，禁止写入文件')
       const rel = relativePath(String(args.path ?? ''))
-      const denied = isAllowedWrite(rel, opts.allowedPaths, opts.readOnlyAnchors)
+      const denied = isAllowedWrite(rel, opts.allowedPaths, opts.readOnlyAnchors, opts.allowProtectedConfigWrites)
       if (denied) return { output: JSON.stringify({ error: denied }) }
       const content = String(args.content ?? '')
       if (Buffer.byteLength(content) > maxFileSize) throw new Error('写入文件超过 512 KB 上限')
-      const target = resolve(workspace, rel)
-      const checkRel = relative(workspace, target)
-      if (checkRel === '..' || checkRel.startsWith('../')) throw new Error('路径超出工作区')
-      mkdirSync(dirname(target), { recursive: true })
-      writeFileSync(target, content, 'utf8')
+      const contained = resolveContainedPath(workspace, rel)
+      mkdirSync(dirname(contained.target), { recursive: true })
+      const parentReal = realpathSync(dirname(contained.target))
+      if (parentReal !== contained.wsReal && !parentReal.startsWith(contained.wsReal + sep)) {
+        throw new Error('安全策略拦截：符号链接超出工作区范围 (symlink escape blocked)')
+      }
+      writeFileSync(contained.target, content, 'utf8')
       const diagnostics = runPostEditDiagnostics(workspace, rel)
       return { output: JSON.stringify({ ok: true, path: rel, bytes: Buffer.byteLength(content), diagnostics }), touched: rel }
     }
 
     if (call.name === 'edit_file') {
-      if (opts.connection.toolProfile === 'readonly') throw new Error('当前角色为只读权限，禁止修改文件')
       const rel = relativePath(String(args.path ?? ''))
-      const denied = isAllowedWrite(rel, opts.allowedPaths, opts.readOnlyAnchors)
+      const denied = isAllowedWrite(rel, opts.allowedPaths, opts.readOnlyAnchors, opts.allowProtectedConfigWrites)
       if (denied) return { output: JSON.stringify({ error: denied }) }
-      const target = realpathSync(resolve(workspace, rel))
-      const checkRel = relative(workspace, target)
-      if (checkRel === '..' || checkRel.startsWith('../')) throw new Error('路径超出工作区')
+      const contained = resolveContainedPath(workspace, rel)
+      if (!contained.exists) throw new Error(`文件不存在：${rel}`)
+      const target = realpathSync(contained.target)
+      const checkRel = relative(contained.wsReal, target).split('\\').join('/')
+      if (checkRel === '..' || checkRel.startsWith('../') || checkRel === '.git' || checkRel.startsWith('.git/')) {
+        throw new Error('路径超出工作区或指向受保护 .git 目录')
+      }
       const current = readFileSync(target, 'utf8')
       const applied = applyEditBlock(current, {
         rel,
@@ -1395,13 +1540,16 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Pr
     }
 
     if (call.name === 'apply_patch') {
-      if (opts.connection.toolProfile === 'readonly') throw new Error('当前角色为只读权限，禁止修改文件')
       const rel = relativePath(String(args.path ?? ''))
-      const denied = isAllowedWrite(rel, opts.allowedPaths, opts.readOnlyAnchors)
+      const denied = isAllowedWrite(rel, opts.allowedPaths, opts.readOnlyAnchors, opts.allowProtectedConfigWrites)
       if (denied) return { output: JSON.stringify({ error: denied }) }
-      const target = realpathSync(resolve(workspace, rel))
-      const checkRel = relative(workspace, target)
-      if (checkRel === '..' || checkRel.startsWith('../')) throw new Error('路径超出工作区')
+      const contained = resolveContainedPath(workspace, rel)
+      if (!contained.exists) throw new Error(`文件不存在：${rel}`)
+      const target = realpathSync(contained.target)
+      const checkRel = relative(contained.wsReal, target).split('\\').join('/')
+      if (checkRel === '..' || checkRel.startsWith('../') || checkRel === '.git' || checkRel.startsWith('.git/')) {
+        throw new Error('路径超出工作区或指向受保护 .git 目录')
+      }
       const rawHunks = Array.isArray(args.hunks) ? args.hunks as { old_text?: unknown; new_text?: unknown; replace_all?: unknown }[] : []
       if (!rawHunks.length) throw new Error('hunks 不能为空')
       let nextContent = readFileSync(target, 'utf8')
@@ -1441,21 +1589,19 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Pr
     }
 
     if (call.name === 'delete_file') {
-      if (opts.connection.toolProfile === 'readonly' || opts.connection.toolProfile === 'qa_verify') throw new Error('当前角色不允许删除文件')
       const rel = relativePath(String(args.path ?? ''))
-      const denied = isAllowedWrite(rel, opts.allowedPaths, opts.readOnlyAnchors)
+      const denied = isAllowedWrite(rel, opts.allowedPaths, opts.readOnlyAnchors, opts.allowProtectedConfigWrites)
       if (denied) return { output: JSON.stringify({ error: denied }) }
       const deleted = safeDeleteFile(workspace, rel)
       return { output: JSON.stringify({ ok: true, ...deleted }), touched: rel }
     }
 
     if (call.name === 'move_file') {
-      if (opts.connection.toolProfile === 'readonly' || opts.connection.toolProfile === 'qa_verify') throw new Error('当前角色不允许移动或重命名文件')
       const fromRel = relativePath(String(args.from ?? ''))
       const toRel = relativePath(String(args.to ?? ''))
-      const deniedFrom = isAllowedWrite(fromRel, opts.allowedPaths, opts.readOnlyAnchors)
+      const deniedFrom = isAllowedWrite(fromRel, opts.allowedPaths, opts.readOnlyAnchors, opts.allowProtectedConfigWrites)
       if (deniedFrom) return { output: JSON.stringify({ error: deniedFrom }) }
-      const deniedTo = isAllowedWrite(toRel, opts.allowedPaths, opts.readOnlyAnchors)
+      const deniedTo = isAllowedWrite(toRel, opts.allowedPaths, opts.readOnlyAnchors, opts.allowProtectedConfigWrites)
       if (deniedTo) return { output: JSON.stringify({ error: deniedTo }) }
       const moved = safeMoveFile(workspace, fromRel, toRel)
       return { output: JSON.stringify({ ok: true, ...moved }), touched: toRel }
@@ -1527,15 +1673,69 @@ async function executeTool(call: ToolCall, opts: AgentLoopOptions, step = 1): Pr
   }
 }
 
+async function forEachSSEDataPayload(
+  res: Response,
+  emptyErr: string,
+  onPayload: (payload: string) => void,
+): Promise<void> {
+  const reader = res.body?.getReader()
+  if (!reader) throw new Error(emptyErr)
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const drainLines = (flushRemainder: boolean) => {
+    while (true) {
+      const nl = buffer.indexOf('\n')
+      if (nl < 0) break
+      const line = buffer.slice(0, nl).trim()
+      buffer = buffer.slice(nl + 1)
+      if (!line.startsWith('data:')) continue
+      const payload = line.slice(5).trim()
+      if (!payload || payload === '[DONE]') continue
+      onPayload(payload)
+    }
+    if (flushRemainder && buffer.trim()) {
+      for (const rawLine of buffer.split('\n')) {
+        const line = rawLine.trim()
+        if (!line.startsWith('data:')) continue
+        const payload = line.slice(5).trim()
+        if (!payload || payload === '[DONE]') continue
+        onPayload(payload)
+      }
+      buffer = ''
+    }
+  }
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    drainLines(false)
+  }
+  const tail = decoder.decode()
+  if (tail) buffer += tail
+  drainLines(true)
+}
+
+function isContextOverflowErrorText(text: string): boolean {
+  return /context[_ ]?length|maximum context|too many tokens|prompt is too long|exceeds(?: the)? context|token limit|input length.*exceeds|reduce the length/i.test(text)
+}
+
+function throwProviderHttpError(prefix: string, status: number, rawBody: string, secret: string): never {
+  const err = new Error(`${prefix} HTTP ${status}: ${redact(rawBody.slice(0, 400), secret)}`) as Error & {
+    status?: number
+    isContextOverflow?: boolean
+  }
+  err.status = status
+  if (status === 400 && isContextOverflowErrorText(rawBody)) {
+    err.isContextOverflow = true
+  }
+  throw err
+}
+
 async function parseOpenAISSE(
   res: Response,
   step: number,
   onDelta?: (delta: StreamDelta) => void,
 ): Promise<ProviderResponse> {
-  const reader = res.body?.getReader()
-  if (!reader) throw new Error('模型网关未返回可读流')
-  const decoder = new TextDecoder()
-  let buffer = ''
   let text = ''
   let reasoning = ''
   let model: string | undefined
@@ -1547,58 +1747,47 @@ async function parseOpenAISSE(
   let finishReason: string | undefined
   const calls = new Map<number, { id: string; name: string; args: string }>()
 
-  while (true) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let nl: number
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl).trim()
-      buffer = buffer.slice(nl + 1)
-      if (!line.startsWith('data:')) continue
-      const payload = line.slice(5).trim()
-      if (!payload || payload === '[DONE]') continue
-      let chunk: Record<string, unknown>
-      try { chunk = JSON.parse(payload) } catch { continue }
-      if (!requestId && typeof chunk.id === 'string' && chunk.id) requestId = chunk.id
-      if (typeof chunk.model === 'string') model = chunk.model
-      const usage = chunk.usage as {
-        total_tokens?: number
-        prompt_tokens?: number
-        completion_tokens?: number
-        prompt_cache_hit_tokens?: number
-        prompt_tokens_details?: { cached_tokens?: number }
-      } | undefined
-      if (usage?.total_tokens) tokens = usage.total_tokens
-      if (usage?.prompt_tokens) promptTokens = usage.prompt_tokens
-      if (usage?.completion_tokens) completionTokens = usage.completion_tokens
-      const chunkCached = usage?.prompt_cache_hit_tokens ?? usage?.prompt_tokens_details?.cached_tokens
-      if (typeof chunkCached === 'number' && chunkCached > 0) cachedInputTokens = chunkCached
-      const choice0 = (chunk.choices as { delta?: Record<string, unknown>; finish_reason?: string | null }[] | undefined)?.[0]
-      if (choice0?.finish_reason) finishReason = choice0.finish_reason
-      const delta = choice0?.delta
-      if (!delta) continue
-      if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-        reasoning += delta.reasoning_content
-        onDelta?.({ kind: 'reasoning', chunk: delta.reasoning_content, step })
-      }
-      if (typeof delta.content === 'string' && delta.content) {
-        text += delta.content
-        onDelta?.({ kind: 'text', chunk: delta.content, step })
-      }
-      const tcDeltas = delta.tool_calls as { index?: number; id?: string; function?: { name?: string; arguments?: string } }[] | undefined
-      if (Array.isArray(tcDeltas)) {
-        for (const td of tcDeltas) {
-          const idx = td.index ?? 0
-          const cur = calls.get(idx) ?? { id: `call_${idx}`, name: '', args: '' }
-          if (td.id) cur.id = td.id
-          if (td.function?.name) cur.name += td.function.name
-          if (td.function?.arguments) cur.args += td.function.arguments
-          calls.set(idx, cur)
-        }
+  await forEachSSEDataPayload(res, '模型网关未返回可读流', payload => {
+    let chunk: Record<string, unknown>
+    try { chunk = JSON.parse(payload) } catch { return }
+    if (!requestId && typeof chunk.id === 'string' && chunk.id) requestId = chunk.id
+    if (typeof chunk.model === 'string') model = chunk.model
+    const usage = chunk.usage as {
+      total_tokens?: number
+      prompt_tokens?: number
+      completion_tokens?: number
+      prompt_cache_hit_tokens?: number
+      prompt_tokens_details?: { cached_tokens?: number }
+    } | undefined
+    if (usage?.total_tokens) tokens = usage.total_tokens
+    if (usage?.prompt_tokens) promptTokens = usage.prompt_tokens
+    if (usage?.completion_tokens) completionTokens = usage.completion_tokens
+    const chunkCached = usage?.prompt_cache_hit_tokens ?? usage?.prompt_tokens_details?.cached_tokens
+    if (typeof chunkCached === 'number' && chunkCached > 0) cachedInputTokens = chunkCached
+    const choice0 = (chunk.choices as { delta?: Record<string, unknown>; finish_reason?: string | null }[] | undefined)?.[0]
+    if (choice0?.finish_reason) finishReason = choice0.finish_reason
+    const delta = choice0?.delta
+    if (!delta) return
+    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+      reasoning += delta.reasoning_content
+      onDelta?.({ kind: 'reasoning', chunk: delta.reasoning_content, step })
+    }
+    if (typeof delta.content === 'string' && delta.content) {
+      text += delta.content
+      onDelta?.({ kind: 'text', chunk: delta.content, step })
+    }
+    const tcDeltas = delta.tool_calls as { index?: number; id?: string; function?: { name?: string; arguments?: string } }[] | undefined
+    if (Array.isArray(tcDeltas)) {
+      for (const td of tcDeltas) {
+        const idx = td.index ?? 0
+        const cur = calls.get(idx) ?? { id: `call_${idx}`, name: '', args: '' }
+        if (td.id) cur.id = td.id
+        if (td.function?.name) cur.name += td.function.name
+        if (td.function?.arguments) cur.args += td.function.arguments
+        calls.set(idx, cur)
       }
     }
-  }
+  })
 
   const toolCalls: ToolCall[] = [...calls.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -1678,10 +1867,10 @@ async function callOpenAICompatible(
   let res = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(buildPayload(true, wantStream, preferredMaxTokens)), signal })
   if (res.status === 400) {
     const errText = await res.text()
-    if (/thinking|stream_options|max_tokens/i.test(errText)) {
+    if (!isContextOverflowErrorText(errText) && /thinking|stream_options|max_tokens/i.test(errText)) {
       res = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(buildPayload(false, false, 6144)), signal })
     } else {
-      throw new Error(`模型网关 HTTP 400: ${redact(errText.slice(0, 400), secret)}`)
+      throwProviderHttpError('模型网关', 400, errText, secret)
     }
   }
   if ((res.status === 403 || res.status === 402) && preferredMaxTokens > 768) {
@@ -1694,16 +1883,12 @@ async function callOpenAICompatible(
         if (res.status !== 403 && res.status !== 402) break
       }
     } else {
-      const err = new Error(`模型网关 HTTP ${res.status}: ${redact(quotaText.slice(0, 400), secret)}`) as Error & { status?: number }
-      err.status = res.status
-      throw err
+      throwProviderHttpError('模型网关', res.status, quotaText, secret)
     }
   }
   if (!res.ok) {
     const raw = await res.text()
-    const err = new Error(`模型网关 HTTP ${res.status}: ${redact(raw.slice(0, 400), secret)}`) as Error & { status?: number }
-    err.status = res.status
-    throw err
+    throwProviderHttpError('模型网关', res.status, raw, secret)
   }
 
   const contentType = res.headers.get('content-type') ?? ''
@@ -1761,10 +1946,6 @@ async function parseAnthropicSSE(
   step: number,
   onDelta?: (delta: StreamDelta) => void,
 ): Promise<ProviderResponse> {
-  const reader = res.body?.getReader()
-  if (!reader) throw new Error('Anthropic 网关未返回可读流')
-  const decoder = new TextDecoder()
-  let buffer = ''
   let text = ''
   let reasoning = ''
   let model: string | undefined
@@ -1776,68 +1957,57 @@ async function parseAnthropicSSE(
   let finishReason: string | undefined
   const blocks = new Map<number, { type: string; text: string; thinking: string; signature?: string; id?: string; name?: string; inputJson: string; rawInput?: Record<string, unknown> }>()
 
-  while (true) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let nl: number
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl).trim()
-      buffer = buffer.slice(nl + 1)
-      if (!line.startsWith('data:')) continue
-      const payload = line.slice(5).trim()
-      if (!payload || payload === '[DONE]') continue
-      let evt: Record<string, unknown>
-      try { evt = JSON.parse(payload) } catch { continue }
-      const kind = String(evt.type ?? '')
-      if (kind === 'message_start') {
-        const msg = evt.message as Record<string, unknown> | undefined
-        if (typeof msg?.id === 'string' && !requestId) requestId = msg.id
-        if (typeof msg?.model === 'string') model = msg.model
-        const u = msg?.usage as Record<string, number> | undefined
-        if (typeof u?.input_tokens === 'number') promptTokens = u.input_tokens
-        if (typeof u?.cache_read_input_tokens === 'number') cachedInputTokens = u.cache_read_input_tokens
-        if (typeof u?.cache_creation_input_tokens === 'number') cacheCreationTokens = u.cache_creation_input_tokens
-      } else if (kind === 'content_block_start') {
-        const idx = Number(evt.index ?? blocks.size)
-        const cb = (evt.content_block ?? {}) as Record<string, unknown>
-        blocks.set(idx, {
-          type: String(cb.type ?? 'text'),
-          text: typeof cb.text === 'string' ? cb.text : '',
-          thinking: typeof cb.thinking === 'string' ? cb.thinking : '',
-          signature: typeof cb.signature === 'string' ? cb.signature : undefined,
-          id: typeof cb.id === 'string' ? cb.id : undefined,
-          name: typeof cb.name === 'string' ? cb.name : undefined,
-          inputJson: '',
-          rawInput: cb.input && typeof cb.input === 'object' ? cb.input as Record<string, unknown> : undefined,
-        })
-      } else if (kind === 'content_block_delta') {
-        const idx = Number(evt.index ?? 0)
-        const cur = blocks.get(idx) ?? { type: 'text', text: '', thinking: '', inputJson: '' }
-        const d = (evt.delta ?? {}) as Record<string, unknown>
-        const dt = String(d.type ?? '')
-        if (dt === 'text_delta' && typeof d.text === 'string') {
-          cur.text += d.text
-          text += d.text
-          onDelta?.({ kind: 'text', chunk: d.text, step })
-        } else if (dt === 'thinking_delta' && typeof d.thinking === 'string') {
-          cur.thinking += d.thinking
-          reasoning += d.thinking
-          onDelta?.({ kind: 'reasoning', chunk: d.thinking, step })
-        } else if (dt === 'signature_delta' && typeof d.signature === 'string') {
-          cur.signature = (cur.signature ?? '') + d.signature
-        } else if (dt === 'input_json_delta' && typeof d.partial_json === 'string') {
-          cur.inputJson += d.partial_json
-        }
-        blocks.set(idx, cur)
-      } else if (kind === 'message_delta') {
-        const d = evt.delta as Record<string, unknown> | undefined
-        if (typeof d?.stop_reason === 'string') finishReason = d.stop_reason
-        const u = evt.usage as Record<string, number> | undefined
-        if (typeof u?.output_tokens === 'number') completionTokens = u.output_tokens
+  await forEachSSEDataPayload(res, 'Anthropic 网关未返回可读流', payload => {
+    let evt: Record<string, unknown>
+    try { evt = JSON.parse(payload) } catch { return }
+    const kind = String(evt.type ?? '')
+    if (kind === 'message_start') {
+      const msg = evt.message as Record<string, unknown> | undefined
+      if (typeof msg?.id === 'string' && !requestId) requestId = msg.id
+      if (typeof msg?.model === 'string') model = msg.model
+      const u = msg?.usage as Record<string, number> | undefined
+      if (typeof u?.input_tokens === 'number') promptTokens = u.input_tokens
+      if (typeof u?.cache_read_input_tokens === 'number') cachedInputTokens = u.cache_read_input_tokens
+      if (typeof u?.cache_creation_input_tokens === 'number') cacheCreationTokens = u.cache_creation_input_tokens
+    } else if (kind === 'content_block_start') {
+      const idx = Number(evt.index ?? blocks.size)
+      const cb = (evt.content_block ?? {}) as Record<string, unknown>
+      blocks.set(idx, {
+        type: String(cb.type ?? 'text'),
+        text: typeof cb.text === 'string' ? cb.text : '',
+        thinking: typeof cb.thinking === 'string' ? cb.thinking : '',
+        signature: typeof cb.signature === 'string' ? cb.signature : undefined,
+        id: typeof cb.id === 'string' ? cb.id : undefined,
+        name: typeof cb.name === 'string' ? cb.name : undefined,
+        inputJson: '',
+        rawInput: cb.input && typeof cb.input === 'object' ? cb.input as Record<string, unknown> : undefined,
+      })
+    } else if (kind === 'content_block_delta') {
+      const idx = Number(evt.index ?? 0)
+      const cur = blocks.get(idx) ?? { type: 'text', text: '', thinking: '', inputJson: '' }
+      const d = (evt.delta ?? {}) as Record<string, unknown>
+      const dt = String(d.type ?? '')
+      if (dt === 'text_delta' && typeof d.text === 'string') {
+        cur.text += d.text
+        text += d.text
+        onDelta?.({ kind: 'text', chunk: d.text, step })
+      } else if (dt === 'thinking_delta' && typeof d.thinking === 'string') {
+        cur.thinking += d.thinking
+        reasoning += d.thinking
+        onDelta?.({ kind: 'reasoning', chunk: d.thinking, step })
+      } else if (dt === 'signature_delta' && typeof d.signature === 'string') {
+        cur.signature = (cur.signature ?? '') + d.signature
+      } else if (dt === 'input_json_delta' && typeof d.partial_json === 'string') {
+        cur.inputJson += d.partial_json
       }
+      blocks.set(idx, cur)
+    } else if (kind === 'message_delta') {
+      const d = evt.delta as Record<string, unknown> | undefined
+      if (typeof d?.stop_reason === 'string') finishReason = d.stop_reason
+      const u = evt.usage as Record<string, number> | undefined
+      if (typeof u?.output_tokens === 'number') completionTokens = u.output_tokens
     }
-  }
+  })
 
   const thinkingBlocks: AnthropicThinkingBlock[] = []
   const toolCalls: ToolCall[] = []
@@ -1928,10 +2098,10 @@ async function callAnthropic(
   let res = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(buildPayload(true, wantStream, preferredMax)), signal })
   if (res.status === 400) {
     const errText = await res.text()
-    if (/thinking|cache_control|system|stream|max_tokens/i.test(errText)) {
+    if (!isContextOverflowErrorText(errText) && /thinking|cache_control|system|stream|max_tokens/i.test(errText)) {
       res = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(buildPayload(false, false, 8192)), signal })
     } else {
-      throw new Error(`Anthropic HTTP 400: ${redact(errText.slice(0, 400), secret)}`)
+      throwProviderHttpError('Anthropic', 400, errText, secret)
     }
   }
   if ((res.status === 403 || res.status === 402) && preferredMax > 1024) {
@@ -1943,16 +2113,12 @@ async function callAnthropic(
         if (res.status !== 403 && res.status !== 402) break
       }
     } else {
-      const err = new Error(`Anthropic HTTP ${res.status}: ${redact(quotaText.slice(0, 400), secret)}`) as Error & { status?: number }
-      err.status = res.status
-      throw err
+      throwProviderHttpError('Anthropic', res.status, quotaText, secret)
     }
   }
   if (!res.ok) {
     const raw = await res.text()
-    const err = new Error(`Anthropic HTTP ${res.status}: ${redact(raw.slice(0, 400), secret)}`) as Error & { status?: number }
-    err.status = res.status
-    throw err
+    throwProviderHttpError('Anthropic', res.status, raw, secret)
   }
 
   const contentType = res.headers.get('content-type') ?? ''
@@ -2067,6 +2233,25 @@ function buildToolApprovalPreview(call: ToolCall): { riskLevel: 'low' | 'medium'
       : `$ ${String(a.command ?? '')}${a.cwd ? ` (cwd=${String(a.cwd)})` : ''}`
     return { riskLevel: 'high', previewDiff: body.slice(0, 1800) }
   }
+  if (call.name === 'browser_interact') {
+    const steps = Array.isArray(a.steps) ? a.steps : []
+    return {
+      riskLevel: 'medium',
+      previewDiff: `BROWSER ${String(a.url ?? '')} (${steps.length} steps)\n${JSON.stringify(steps).slice(0, 800)}`,
+    }
+  }
+  if (call.name.startsWith('mcp__')) {
+    return {
+      riskLevel: 'high',
+      previewDiff: `MCP TOOL ${call.name} ${JSON.stringify(a).slice(0, 800)}`,
+    }
+  }
+  if (call.name === 'mcp_read_resource' || call.name === 'mcp_get_prompt') {
+    return {
+      riskLevel: 'medium',
+      previewDiff: `${call.name} ${JSON.stringify(a).slice(0, 800)}`,
+    }
+  }
   if (call.name === 'edit_file') {
     return {
       riskLevel: 'medium',
@@ -2091,37 +2276,120 @@ function buildToolApprovalPreview(call: ToolCall): { riskLevel: 'low' | 'medium'
   return { riskLevel: 'medium', previewDiff: `${call.name} ${JSON.stringify(a).slice(0, 800)}` }
 }
 
+/**
+ * Token-aware character estimator weighting dense CJK/Unicode runes higher (~2.2 chars/token equivalent vs ASCII).
+ * Pure ASCII inputs match exact `.length` for backwards-compatible budget accounting.
+ */
+export function estimateWeightedChars(text: string): number {
+  let score = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80) {
+      score += 1
+    } else if ((code >= 0x2e80 && code <= 0x9fff) || (code >= 0xf900 && code <= 0xfaff) || (code >= 0xff00 && code <= 0xffef)) {
+      score += 2.2
+    } else {
+      score += 1.5
+    }
+  }
+  return Math.ceil(score)
+}
+
+function appendContentIntoUserMessage(msg: Record<string, unknown>, extraText: string): void {
+  if (Array.isArray(msg.content)) {
+    msg.content = [...(msg.content as Record<string, unknown>[]), { type: 'text', text: extraText }]
+    return
+  }
+  const prev = typeof msg.content === 'string' ? msg.content : String(msg.content ?? '')
+  msg.content = prev ? `${prev}\n\n${extraText}` : extraText
+}
+
+function pushUserMessageSafe(messages: Record<string, unknown>[], text: string): void {
+  const last = messages[messages.length - 1]
+  if (last && last.role === 'user') {
+    appendContentIntoUserMessage(last, text)
+    return
+  }
+  messages.push({ role: 'user', content: text })
+}
+
+function mergeAdjacentUserMessages(messages: Record<string, unknown>[]): void {
+  for (let i = messages.length - 1; i >= 1; i--) {
+    const cur = messages[i]
+    const prev = messages[i - 1]
+    if (cur?.role === 'user' && prev?.role === 'user') {
+      if (Array.isArray(prev.content) && Array.isArray(cur.content)) {
+        prev.content = [...(prev.content as unknown[]), ...(cur.content as unknown[])]
+      } else if (Array.isArray(prev.content)) {
+        appendContentIntoUserMessage(prev, typeof cur.content === 'string' ? cur.content : JSON.stringify(cur.content ?? ''))
+      } else if (Array.isArray(cur.content)) {
+        const prefixText = typeof prev.content === 'string' ? prev.content : String(prev.content ?? '')
+        prev.content = prefixText ? [{ type: 'text', text: prefixText }, ...(cur.content as unknown[])] : [...(cur.content as unknown[])]
+      } else {
+        appendContentIntoUserMessage(prev, typeof cur.content === 'string' ? cur.content : String(cur.content ?? ''))
+      }
+      messages.splice(i, 1)
+    }
+  }
+}
+
+function trimToolOutputsInRange(
+  messages: Record<string, unknown>[],
+  fromIdx: number,
+  toIdxExclusive: number,
+  isAnthropic: boolean,
+  triggerLen: number,
+  keepLen: number,
+  label: string,
+): void {
+  for (let i = fromIdx; i < toIdxExclusive; i++) {
+    const m = messages[i]
+    if (!m) continue
+    if (!isAnthropic && m.role === 'tool' && typeof m.content === 'string' && m.content.length > triggerLen) {
+      m.content = `[${label}，原长 ${m.content.length} 字符]\n${m.content.slice(0, keepLen)}…`
+    } else if (isAnthropic && m.role === 'user' && Array.isArray(m.content)) {
+      for (const blk of m.content as Record<string, unknown>[]) {
+        if (blk.type === 'tool_result' && typeof blk.content === 'string' && blk.content.length > triggerLen) {
+          blk.content = `[${label}，原长 ${blk.content.length} 字符]\n${blk.content.slice(0, keepLen)}…`
+        }
+      }
+    }
+  }
+}
+
 export function compactMessagesIfNeeded(
   messages: Record<string, unknown>[],
   maxChars: number,
   touchedFiles: Set<string> = new Set(),
   isAnthropic = false,
   semanticSummary?: string,
+  budgetOpts?: { systemPrompt?: string; tools?: readonly AgentToolSpec[] },
 ): { compacted: boolean; beforeChars: number; afterChars: number } {
-  const measure = () => JSON.stringify(messages).length
+  const overhead = (budgetOpts?.systemPrompt ? estimateWeightedChars(budgetOpts.systemPrompt) : 0)
+    + (budgetOpts?.tools?.length ? estimateWeightedChars(JSON.stringify(budgetOpts.tools)) : 0)
+  const measure = () => estimateWeightedChars(JSON.stringify(messages)) + overhead
   const beforeChars = measure()
   if (beforeChars <= maxChars) {
     return { compacted: false, beforeChars, afterChars: beforeChars }
   }
 
-  // Phase 1: shrink older tool outputs beyond the latest 12 messages so active working set never thrashes
+  // Phase 1a: shrink older tool outputs beyond the latest 12 messages so active working set stays crisp
   const keepTail = Math.min(12, Math.max(4, messages.length - 1))
   const cutoff = Math.max(1, messages.length - keepTail)
-  for (let i = 1; i < cutoff; i++) {
-    const m = messages[i]
-    if (!isAnthropic && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 500) {
-      m.content = `[已压缩早期工具输出，原长 ${m.content.length} 字符]\n${m.content.slice(0, 360)}…`
-    } else if (isAnthropic && m.role === 'user' && Array.isArray(m.content)) {
-      for (const blk of m.content as Record<string, unknown>[]) {
-        if (blk.type === 'tool_result' && typeof blk.content === 'string' && blk.content.length > 500) {
-          blk.content = `[已压缩早期工具输出，原长 ${blk.content.length} 字符]\n${blk.content.slice(0, 360)}…`
-        }
-      }
-    }
+  trimToolOutputsInRange(messages, 1, cutoff, isAnthropic, 500, 360, '已压缩早期工具输出')
+
+  // Phase 1b: trim oversized recent tool outputs BEFORE touching messages[0]
+  let afterChars = measure()
+  if (afterChars > maxChars) {
+    trimToolOutputsInRange(messages, cutoff, messages.length, isAnthropic, 2000, 900, '已压缩超大近期工具输出')
+    afterChars = measure()
+  }
+  if (afterChars > maxChars) {
+    trimToolOutputsInRange(messages, cutoff, messages.length, isAnthropic, 600, 360, '已压缩近期工具输出')
+    afterChars = measure()
   }
 
-  // Phase 2: fold middle turns into a semantic handoff block while preserving messages[0] + valid tool_call boundaries
-  let afterChars = measure()
+  // Phase 2: fold middle turns into an alternating assistant+user handoff block (zero adjacent same-role user turns)
   if (afterChars > maxChars && messages.length > keepTail + 2) {
     let tailStart = messages.length - keepTail
     while (tailStart > 1 && (!isAnthropic ? messages[tailStart].role === 'tool' : messages[tailStart].role === 'user' && Array.isArray(messages[tailStart].content))) {
@@ -2133,37 +2401,70 @@ export function compactMessagesIfNeeded(
       const summary = semanticSummary?.trim()
         ? `[上下文语义交接摘要（已折叠 ${removed} 条早期消息；修改文件：${[...touchedFiles].join('、') || '无'}）]\n${semanticSummary.trim()}`
         : fallbackText
-      messages.splice(1, removed, { role: 'user', content: summary })
+      const nextTailRole = messages[tailStart]?.role
+      const handoffMessages: Record<string, unknown>[] = nextTailRole === 'user'
+        ? [{ role: 'assistant', content: summary }]
+        : [
+            { role: 'assistant', content: summary },
+            { role: 'user', content: '已收到上下文压缩摘要，请继续推进当前工程任务。' },
+          ]
+      messages.splice(1, removed, ...handoffMessages)
+      mergeAdjacentUserMessages(messages)
       afterChars = measure()
     }
   }
 
-  // Phase 3: guard against massive initial user prompt overflowing small context windows
+  // Phase 3: last-resort guard against massive initial user prompt overflowing small context windows
   if (afterChars > maxChars && typeof messages[0]?.content === 'string') {
-    const budget0 = Math.max(4000, Math.floor(maxChars * 0.55))
-    if (messages[0].content.length > budget0) {
+    const remainingBudget = Math.max(2000, maxChars - overhead)
+    const minBudget = overhead > 0 ? 1200 : 4000
+    const budget0 = Math.max(minBudget, Math.floor(remainingBudget * 0.55))
+    if (estimateWeightedChars(messages[0].content) > budget0 || messages[0].content.length > budget0) {
+      const sliceLimit = estimateWeightedChars(messages[0].content) > messages[0].content.length
+        ? Math.max(400, Math.floor(budget0 / 2))
+        : budget0
       messages[0] = {
         ...messages[0],
-        content: `${messages[0].content.slice(0, budget0)}\n\n...(早期参考附录已按模型窗口上限自动截断，核心目标与契约见上下文及工作区文件)`,
+        content: `${messages[0].content.slice(0, sliceLimit)}\n\n...(早期参考附录已按模型窗口上限自动截断，核心目标与契约见上下文及工作区文件)`,
       }
       afterChars = measure()
     }
   }
+  mergeAdjacentUserMessages(messages)
+  afterChars = measure()
   return { compacted: afterChars < beforeChars, beforeChars, afterChars }
+}
+
+type SemanticSummaryResult = {
+  summary?: string
+  httpCalls: number
+  tokens: number
+  promptTokens: number
+  completionTokens: number
+  cachedInputTokens: number
+  cacheCreationTokens: number
 }
 
 async function generateSemanticCompactionSummary(
   opts: AgentLoopOptions,
   messages: Record<string, unknown>[],
   touchedFiles: Set<string>,
-): Promise<string | undefined> {
-  if (messages.length < 8) return undefined
+): Promise<SemanticSummaryResult> {
+  const empty: SemanticSummaryResult = {
+    httpCalls: 0,
+    tokens: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedInputTokens: 0,
+    cacheCreationTokens: 0,
+  }
+  if (messages.length < 8) return empty
   const digest = messages.slice(1, -6).map((m, idx) => {
     const role = String(m.role ?? 'msg')
     const raw = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')
     return `${idx + 1}. [${role}] ${raw.slice(0, 260).replace(/\s+/g, ' ')}`
   }).join('\n').slice(0, 8000)
-  if (!digest.trim()) return undefined
+  if (!digest.trim()) return empty
   try {
     const conn: NativeConnection = { ...opts.connection, thinking: false }
     const res = await callProvider(
@@ -2174,9 +2475,151 @@ async function generateSemanticCompactionSummary(
       opts.signal,
     )
     const clean = res.text.trim()
-    return clean.length >= 20 ? clean.slice(0, 1400) : undefined
+    return {
+      summary: clean.length >= 20 ? clean.slice(0, 1400) : undefined,
+      httpCalls: 1,
+      tokens: res.tokens ?? 0,
+      promptTokens: res.promptTokens ?? 0,
+      completionTokens: res.completionTokens ?? 0,
+      cachedInputTokens: res.cachedInputTokens ?? 0,
+      cacheCreationTokens: res.cacheCreationTokens ?? 0,
+    }
   } catch {
-    return undefined
+    return empty
+  }
+}
+
+function canonicalStableJson(val: unknown): string {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val)
+  if (Array.isArray(val)) return `[${val.map(canonicalStableJson).join(',')}]`
+  const rec = val as Record<string, unknown>
+  const keys = Object.keys(rec).sort()
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalStableJson(rec[k])}`).join(',')}}`
+}
+
+function extractToolErrorSignature(toolName: string, output: string): string | null {
+  const trimmed = output.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        return `${toolName}:err:${parsed.error.trim().replace(/\d+/g, '#').slice(0, 120)}`
+      }
+      if (parsed.passed === false && parsed.exit_code !== undefined && parsed.exit_code !== 0) {
+        return `${toolName}:exit:${String(parsed.exit_code)}:${String(parsed.output ?? '').trim().slice(0, 100)}`
+      }
+    } catch { /* not JSON */ }
+  }
+  return null
+}
+
+/**
+ * Sliding-window Doom-Loop / StuckDetector catching consecutive repeats, A-B-A-B cycles,
+ * high-frequency repetitions across noisy turns, and identical repeated error outcomes.
+ */
+export class StuckDetector {
+  readonly windowSize: number
+  #calls: { sig: string; name: string }[] = []
+  #errors: string[] = []
+
+  constructor(windowSize = 12) {
+    this.windowSize = Math.max(6, windowSize)
+  }
+
+  recordCalls(toolCalls: readonly { name: string; arguments?: Record<string, unknown> }[]): {
+    warnMessage?: string
+    interventionNote?: string
+    abortReason?: string
+  } {
+    let warnMessage: string | undefined
+    let interventionNote: string | undefined
+
+    for (const tc of toolCalls) {
+      const sig = `${tc.name}:${canonicalStableJson(tc.arguments ?? {})}`
+      this.#calls.push({ sig, name: tc.name })
+      if (this.#calls.length > this.windowSize) this.#calls.shift()
+
+      // 1) Consecutive identical tool calls
+      let sameTail = 0
+      for (let i = this.#calls.length - 1; i >= 0; i--) {
+        if (this.#calls[i].sig === sig) sameTail++
+        else break
+      }
+      if (sameTail >= 4) {
+        return {
+          abortReason: `Doom-Loop 熔断：连续 ${sameTail} 次重复调用 ${tc.name}(${JSON.stringify(tc.arguments ?? {}).slice(0, 120)}) 无进展，已强制终止循环。`,
+        }
+      }
+      if (sameTail === 3) {
+        warnMessage = `连续 3 次相同调用 ${tc.name}，注入策略切换纠偏指令`
+        interventionNote = `\n[DOOM_LOOP_INTERVENTION] 注意：你已连续 3 次调用完全相同的工具参数 (${tc.name})，第 4 次重复将被强制熔断终止！请先用 read_file / grep_search 检查真实上下文，或切换完全不同的方案。`
+      }
+
+      // 2) Repeating multi-step cycles (period 2 = A,B,A,B and period 3 = A,B,C,A,B,C) within sliding window=12
+      const n = this.#calls.length
+      for (const period of [2, 3]) {
+        if (n >= period * 3) {
+          const tail3 = this.#calls.slice(n - period * 3)
+          const matches3 = tail3.every((entry, idx) => entry.sig === tail3[idx % period].sig)
+          const distinct3 = new Set(tail3.slice(0, period).map(e => e.sig)).size
+          if (matches3 && distinct3 > 1) {
+            const cycleLabel = tail3.slice(0, period).map(e => e.name).join(' → ')
+            return {
+              abortReason: `Doom-Loop 熔断：滑动窗口(${this.windowSize})内检测到周期循环 [${cycleLabel}] 重复 3 轮无进展，已强制终止循环。`,
+            }
+          }
+        }
+        if (n >= period * 2) {
+          const tail2 = this.#calls.slice(n - period * 2)
+          const matches2 = tail2.every((entry, idx) => entry.sig === tail2[idx % period].sig)
+          const distinct2 = new Set(tail2.slice(0, period).map(e => e.sig)).size
+          if (matches2 && distinct2 > 1) {
+            const cycleLabel = tail2.slice(0, period).map(e => e.name).join(' → ')
+            warnMessage = `检测到循环振荡模式 [${cycleLabel}] 已重复 2 轮，第 3 轮将熔断终止`
+            interventionNote = `\n[DOOM_LOOP_INTERVENTION] 注意：检测到周期循环调用 [${cycleLabel}] 已往复 2 轮，若继续重复将在第 3 轮被强制熔断！请停下来换用新工具或直接验证问题根因。`
+          }
+        }
+      }
+
+      // 3) Non-consecutive high-frequency calls inside sliding window=12
+      const freq = this.#calls.filter(c => c.sig === sig).length
+      if (freq >= 5) {
+        return {
+          abortReason: `Doom-Loop 熔断：最近 ${this.windowSize} 次调用内累计 ${freq} 次重复调用 ${tc.name} 无进展，已强制终止循环。`,
+        }
+      }
+      if (freq === 4 && !warnMessage) {
+        warnMessage = `最近 ${this.windowSize} 次调用内已累计 ${freq} 次相同调用 ${tc.name}`
+        interventionNote = `\n[DOOM_LOOP_INTERVENTION] 注意：最近 ${this.windowSize} 次调用中已有 ${freq} 次调用完全相同的 ${tc.name}，请勿反复试探同一操作，第 5 次将触发熔断。`
+      }
+    }
+
+    return { warnMessage, interventionNote }
+  }
+
+  recordOutcome(toolName: string, output: string): {
+    warnMessage?: string
+    interventionNote?: string
+    abortReason?: string
+  } {
+    const errSig = extractToolErrorSignature(toolName, output)
+    if (!errSig) return {}
+    this.#errors.push(errSig)
+    if (this.#errors.length > this.windowSize) this.#errors.shift()
+    const count = this.#errors.filter(e => e === errSig).length
+    if (count >= 4) {
+      return {
+        abortReason: `Doom-Loop 熔断：滑动窗口(${this.windowSize})内连续或多次触发相同工具错误 (${errSig.slice(0, 100)}) 达 ${count} 次，已强制终止循环。`,
+      }
+    }
+    if (count === 3) {
+      return {
+        warnMessage: `最近 ${this.windowSize} 次工具结果中已连续/累计 3 次出现相同错误 (${toolName})`,
+        interventionNote: `\n[DOOM_LOOP_INTERVENTION] 注意：工具 ${toolName} 已 3 次返回相同错误 (${errSig.slice(0, 90)})，第 4 次相同失败将强制熔断。请检查前置条件或改用其他路径。`,
+      }
+    }
+    return {}
   }
 }
 
@@ -2194,7 +2637,7 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
   const isAnthropic = opts.connection.protocol === 'anthropic'
   const messages: Record<string, unknown>[] = [{ role: 'user', content: opts.userPrompt }]
   const touchedFiles = new Set<string>()
-  const recentToolSignatures: string[] = []
+  const stuckDetector = new StuckDetector(12)
   let sessionAutoApproved = opts.permissionMode !== 'ask'
   let totalTokens = 0
   let promptTokens = 0
@@ -2209,6 +2652,7 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
   let returnedModel = opts.connection.model
   let lastText = ''
   let truncationNudges = 0
+  let stopBlockCount = 0
 
   const buildAttestation = (): LLMAttestation => {
     const prov = classifyConnectionProvenance({
@@ -2250,12 +2694,53 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
     }
   }
 
+  const contextBudgetOpts = { systemPrompt: opts.systemPrompt, tools }
+
+  const forceEmergencyCompact = (curWeight: number, targetTools: readonly AgentToolSpec[]) => {
+    const aggressiveLimit = Math.max(3000, Math.floor(curWeight * 0.5))
+    const comp = compactMessagesIfNeeded(messages, aggressiveLimit, touchedFiles, isAnthropic, undefined, {
+      systemPrompt: opts.systemPrompt,
+      tools: targetTools,
+    })
+    if (!comp.compacted && messages.length > 3) {
+      let tailStart = Math.max(1, messages.length - 4)
+      while (tailStart > 1 && (!isAnthropic ? messages[tailStart].role === 'tool' : messages[tailStart].role === 'user' && Array.isArray(messages[tailStart].content))) {
+        tailStart--
+      }
+      if (tailStart > 1) {
+        const nextRole = messages[tailStart]?.role
+        const filler = nextRole === 'user'
+          ? [{ role: 'assistant', content: `[紧急上下文压缩：触发长度超限 HTTP 400，已折叠 ${tailStart - 1} 条早期历史。]` }]
+          : [
+              { role: 'assistant', content: `[紧急上下文压缩：触发长度超限 HTTP 400，已折叠 ${tailStart - 1} 条早期历史。]` },
+              { role: 'user', content: '已收到紧急上下文压缩提示，请仅保留关键操作并继续推进。' },
+            ]
+        messages.splice(1, tailStart - 1, ...filler)
+        mergeAdjacentUserMessages(messages)
+      }
+    }
+    return estimateWeightedChars(JSON.stringify(messages))
+  }
+
   for (let step = 1; step <= maxSteps; step++) {
     if (opts.signal?.aborted) throw new Error('运行已被中止')
 
-    if (step > 2 && JSON.stringify(messages).length > maxContextChars) {
-      const semantic = messages.length > 10 ? await generateSemanticCompactionSummary(opts, messages, touchedFiles) : undefined
-      const comp = compactMessagesIfNeeded(messages, maxContextChars, touchedFiles, isAnthropic, semantic)
+    const estimatedNow = estimateWeightedChars(JSON.stringify(messages))
+      + estimateWeightedChars(opts.systemPrompt || '')
+      + (tools.length ? estimateWeightedChars(JSON.stringify(tools)) : 0)
+    if (step > 2 && estimatedNow > maxContextChars) {
+      let semantic: string | undefined
+      if (messages.length > 10) {
+        const semRes = await generateSemanticCompactionSummary(opts, messages, touchedFiles)
+        httpCalls += semRes.httpCalls
+        totalTokens += semRes.tokens
+        promptTokens += semRes.promptTokens
+        completionTokens += semRes.completionTokens
+        cachedInputTokens += semRes.cachedInputTokens
+        cacheCreationTokens += semRes.cacheCreationTokens
+        semantic = semRes.summary
+      }
+      const comp = compactMessagesIfNeeded(messages, maxContextChars, touchedFiles, isAnthropic, semantic, contextBudgetOpts)
       if (comp.compacted) {
         opts.onEvent?.('compaction', `[第 ${step} 步] 上下文自动压缩（${semantic ? 'LLM 语义摘要' : '窗口折叠'}）：${comp.beforeChars} → ${comp.afterChars} 字符`)
       }
@@ -2263,14 +2748,26 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
 
     const stripReadonlyTools = step === maxSteps && maxSteps > 1 && (opts.connection.toolProfile === 'readonly' || opts.permissionMode === 'plan') && tools.length > 0
     if (stripReadonlyTools) {
-      messages.push({
-        role: 'user',
-        content: '研究步数已达上限，本轮不再提供工具调用。请停止调用任何工具，直接依据已掌握信息输出最终完整交付结果。',
-      })
+      pushUserMessageSafe(messages, '研究步数已达上限，本轮不再提供工具调用。请停止调用任何工具，直接依据已掌握信息输出最终完整交付结果。')
     }
     const stepTools = stripReadonlyTools ? [] : tools
-    const reply = await callProvider(opts.connection, opts.systemPrompt, messages, stepTools, opts.signal, opts.onDelta, step)
-    httpCalls++
+
+    let reply!: ProviderResponse
+    for (let overflowRetry = 0; overflowRetry < 3; overflowRetry++) {
+      httpCalls++
+      try {
+        reply = await callProvider(opts.connection, opts.systemPrompt, messages, stepTools, opts.signal, opts.onDelta, step)
+        break
+      } catch (err) {
+        const e = err as { status?: number; isContextOverflow?: boolean }
+        const msg = err instanceof Error ? err.message : String(err)
+        const isOverflow = e?.status === 400 && (e.isContextOverflow || isContextOverflowErrorText(msg))
+        if (!isOverflow || overflowRetry >= 2) throw err
+        const beforeW = estimateWeightedChars(JSON.stringify(messages)) + estimateWeightedChars(opts.systemPrompt || '')
+        const afterW = forceEmergencyCompact(beforeW, stepTools)
+        opts.onEvent?.('compaction', `[第 ${step} 步] ⚡ 触发 HTTP 400 紧急上下文压缩重试 (${beforeW} → ${afterW} 字符)`)
+      }
+    }
     if (reply.tokens) totalTokens += reply.tokens
     if (reply.promptTokens) promptTokens += reply.promptTokens
     if (reply.completionTokens) completionTokens += reply.completionTokens
@@ -2286,50 +2783,68 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
       if (truncatedWithoutOutput && truncationNudges < 3 && step < maxSteps) {
         truncationNudges++
         opts.onEvent?.('output', `[第 ${step} 步] 输出达到长度上限或思考未输出工具调用，已自动续写引导（第 ${truncationNudges} 次）`)
-        messages.push({
-          role: 'user',
-          content: '上一轮思考过长导致未输出工具调用。请保持思考非常简短，立即分批调用 edit_file / apply_patch / write_file 落盘，完成后运行验收并 submit_deliverable。',
-        })
+        if (messages[messages.length - 1]?.role !== 'assistant') {
+          messages.push({ role: 'assistant', content: reply.text.trim() || '(输出达到长度上限，尚未发出工具调用)' })
+        }
+        pushUserMessageSafe(
+          messages,
+          '上一轮思考过长导致未输出工具调用。请保持思考非常简短，立即分批调用 edit_file / apply_patch / write_file 落盘，完成后运行验收并 submit_deliverable。',
+        )
         continue
       }
       if (opts.workspace && opts.enableHooks !== false) {
-        await executeWorkspaceHooks(opts.workspace, 'Stop', { toolOutput: lastText, signal: opts.signal })
+        const stopHook = await executeWorkspaceHooks(opts.workspace, 'Stop', {
+          toolOutput: lastText,
+          signal: opts.signal,
+          trustWorkspaceConfig: opts.trustWorkspaceConfig,
+          approvedTrustHash: opts.approvedTrustHash,
+        })
+        if (stopHook.blocked && step < maxSteps && stopBlockCount < 4) {
+          stopBlockCount++
+          opts.onEvent?.('hook', `[第 ${step} 步] 🛑 Stop Hook 拦截结束: ${stopHook.reason || ''}`)
+          if (messages[messages.length - 1]?.role !== 'assistant') {
+            messages.push({ role: 'assistant', content: lastText || '(准备结束任务)' })
+          }
+          pushUserMessageSafe(
+            messages,
+            `[Stop Hook 拦截继续执行]: ${stopHook.reason || '收尾检查尚未通过，请继续修复问题后再完成。'}`,
+          )
+          continue
+        }
       }
       opts.onEvent?.('output', `[第 ${step} 步] ${lastText.slice(0, 600)}`)
       return { answer: lastText, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
     }
 
-    // Doom-loop circuit breaker: catch identical consecutive tool retries before burning full step budget
+    // Doom-loop circuit breaker (StuckDetector window=12: consecutive, A-B-A-B cycle, window freq, repeated errors)
+    const callCheck = stuckDetector.recordCalls(reply.toolCalls)
+    if (callCheck.abortReason) {
+      opts.onEvent?.('doom_loop', `[第 ${step} 步] 🔴 ${callCheck.abortReason}`)
+      throw new Error(callCheck.abortReason)
+    }
     let doomInterventionNote = ''
-    for (const tc of reply.toolCalls) {
-      const sig = `${tc.name}:${JSON.stringify(tc.arguments ?? {})}`
-      recentToolSignatures.push(sig)
-      if (recentToolSignatures.length > 10) recentToolSignatures.shift()
-      let sameCount = 0
-      for (let idx = recentToolSignatures.length - 1; idx >= 0; idx--) {
-        if (recentToolSignatures[idx] === sig) sameCount++
-        else break
-      }
-      if (sameCount >= 4) {
-        opts.onEvent?.('doom_loop', `[第 ${step} 步] 🔴 Doom-Loop 熔断中止：连续 ${sameCount} 次重复相同调用 ${tc.name}`)
-        throw new Error(`Doom-Loop 熔断：连续 ${sameCount} 次重复调用 ${tc.name}(${JSON.stringify(tc.arguments).slice(0, 120)}) 无进展，已强制终止循环。`)
-      }
-      if (sameCount === 3) {
-        opts.onEvent?.('doom_loop', `[第 ${step} 步] ⚠️ Doom-Loop 预警：连续 3 次相同调用 ${tc.name}，注入策略切换纠偏指令`)
-        doomInterventionNote = `\n[DOOM_LOOP_INTERVENTION] 注意：你已连续 3 次调用完全相同的工具参数 (${tc.name})，第 4 次重复将被强制熔断终止！请先用 read_file / grep_search 检查真实上下文，或切换完全不同的方案。`
-      }
+    if (callCheck.warnMessage) {
+      opts.onEvent?.('doom_loop', `[第 ${step} 步] ⚠️ Doom-Loop 预警：${callCheck.warnMessage}`)
+      doomInterventionNote = callCheck.interventionNote ?? ''
     }
 
+    let pendingErrorAbort: string | undefined
     const runStepTools = async () => {
       const batchRun = await executeToolCallsBatch(
         reply.toolCalls,
         async tc => {
           opts.onEvent?.('tool', `[第 ${step} 步] 调用 ${tc.name}(${JSON.stringify(tc.arguments).slice(0, 220)})`)
+          const preDenied = checkToolPermission(tc, opts)
+          if (preDenied) {
+            return { output: JSON.stringify({ error: preDenied }) }
+          }
           if (opts.workspace && opts.enableHooks !== false) {
             const preHook = await executeWorkspaceHooks(opts.workspace, 'PreToolUse', {
               toolName: tc.name,
               toolInput: tc.arguments,
               signal: opts.signal,
+              trustWorkspaceConfig: opts.trustWorkspaceConfig,
+              approvedTrustHash: opts.approvedTrustHash,
             })
             if (preHook.blocked) {
               const blockedOut = JSON.stringify({ error: `PreToolUse Hook 拦截：${preHook.reason || '策略阻止执行'}` })
@@ -2337,7 +2852,7 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
               return { output: blockedOut }
             }
           }
-          if (opts.permissionMode === 'ask' && !sessionAutoApproved && MUTATING_OR_SHELL_TOOLS.has(tc.name)) {
+          if (opts.permissionMode === 'ask' && !sessionAutoApproved && requiresAskApproval(tc.name)) {
             if (!opts.onApprovalRequired) {
               return { output: JSON.stringify({ error: `Ask 权限模式要求人类确认 ${tc.name}，但当前通道未绑定审批处理器。` }) }
             }
@@ -2362,7 +2877,7 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
             }
           }
 
-          const res = await executeTool(tc, opts, step)
+          const res = await executeTool(tc, opts, step, { preApproved: true })
           if (res.touched) touchedFiles.add(res.touched)
           if (opts.workspace && opts.enableHooks !== false) {
             const postHook = await executeWorkspaceHooks(opts.workspace, 'PostToolUse', {
@@ -2370,13 +2885,48 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
               toolInput: tc.arguments,
               toolOutput: res.output,
               signal: opts.signal,
+              trustWorkspaceConfig: opts.trustWorkspaceConfig,
+              approvedTrustHash: opts.approvedTrustHash,
             })
-            if (postHook.systemMessages.length) {
+            if (postHook.blocked) {
+              res.submitted = undefined
+              opts.onEvent?.('hook', `[第 ${step} 步] 🛑 PostToolUse 拦截 ${tc.name}: ${postHook.reason || ''}`)
+              res.output = JSON.stringify({
+                blockedByHook: 'PostToolUse',
+                error: postHook.reason || 'PostToolUse hook blocked output',
+                output: res.output.slice(0, Math.max(1000, maxToolOutput - 500)),
+              })
+            } else if (postHook.systemMessages.length) {
               res.output = `${res.output}\n[PostToolUse Hook]: ${postHook.systemMessages.join(' | ')}`.slice(0, maxToolOutput)
+            }
+          }
+          if (res.submitted && opts.workspace && opts.enableHooks !== false) {
+            const stopHook = await executeWorkspaceHooks(opts.workspace, 'Stop', {
+              toolOutput: res.submitted,
+              signal: opts.signal,
+              trustWorkspaceConfig: opts.trustWorkspaceConfig,
+              approvedTrustHash: opts.approvedTrustHash,
+            })
+            if (stopHook.blocked && step < maxSteps && stopBlockCount < 4) {
+              stopBlockCount++
+              opts.onEvent?.('hook', `[第 ${step} 步] 🛑 Stop Hook 拦截结束: ${stopHook.reason || ''}`)
+              res.submitted = undefined
+              res.output = JSON.stringify({
+                ok: false,
+                blockedByHook: 'Stop',
+                error: stopHook.reason || 'Stop hook blocked completion',
+              })
             }
           }
           if (WORKSPACE_MUTATING_TOOLS.has(tc.name) && (res.touched || tc.name === 'run_shell') && opts.onStepCheckpoint) {
             try { await opts.onStepCheckpoint({ step, toolName: tc.name, touchedPath: res.touched }) } catch { /* non-fatal */ }
+          }
+          const outcomeCheck = stuckDetector.recordOutcome(tc.name, res.output)
+          if (outcomeCheck.abortReason && !pendingErrorAbort) {
+            pendingErrorAbort = outcomeCheck.abortReason
+          } else if (outcomeCheck.warnMessage) {
+            opts.onEvent?.('doom_loop', `[第 ${step} 步] ⚠️ Doom-Loop 预警：${outcomeCheck.warnMessage}`)
+            res.output = `${res.output}${outcomeCheck.interventionNote ?? ''}`.slice(0, maxToolOutput)
           }
           if (doomInterventionNote) {
             res.output = `${res.output}${doomInterventionNote}`.slice(0, maxToolOutput)
@@ -2394,6 +2944,10 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
       )
       parallelToolBatches += batchRun.parallelBatches
       parallelToolCalls += batchRun.parallelCalls
+      if (pendingErrorAbort) {
+        opts.onEvent?.('doom_loop', `[第 ${step} 步] 🔴 ${pendingErrorAbort}`)
+        throw new Error(pendingErrorAbort)
+      }
       return batchRun.results
     }
 
@@ -2411,9 +2965,6 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
       const toolResults: Record<string, unknown>[] = []
       for (const { call: tc, result: res } of executed) {
         if (res.submitted) {
-          if (opts.workspace && opts.enableHooks !== false) {
-            await executeWorkspaceHooks(opts.workspace, 'Stop', { toolOutput: res.submitted, signal: opts.signal })
-          }
           return { answer: res.submitted, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
         }
         toolResults.push({ type: 'tool_result', tool_use_id: tc.id, content: res.output })
@@ -2433,9 +2984,6 @@ export async function runNativeAgentLoop(opts: AgentLoopOptions): Promise<{
       const executed = await runStepTools()
       for (const { call: tc, result: res } of executed) {
         if (res.submitted) {
-          if (opts.workspace && opts.enableHooks !== false) {
-            await executeWorkspaceHooks(opts.workspace, 'Stop', { toolOutput: res.submitted, signal: opts.signal })
-          }
           return { answer: res.submitted, steps: step, tokens: totalTokens, model: returnedModel, attestation: buildAttestation() }
         }
         messages.push({ role: 'tool', tool_call_id: tc.id, content: res.output })

@@ -1,10 +1,10 @@
 import { warnNonFatal } from './safe-utils.ts'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { lookup } from 'node:dns/promises'
-import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { arch, cpus, freemem, platform, release, totalmem } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 export type HostOSInfo = {
   platform: string
@@ -43,8 +43,14 @@ export function validateShellCommand(command: string, readOnly: boolean): void {
     if (pattern.test(trimmed)) throw new Error(`安全策略拦截：${message}`)
   }
   if (readOnly) {
-    if (/(?:^|[;&|]\s*)(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|tee|dd|git\s+(?:add|commit|reset|checkout|clean|merge|rebase|stash))\b/i.test(trimmed)) {
-      throw new Error('当前岗位为只读/验证权限，不允许执行写操作命令')
+    if (/(?:^|(?:[;&|\n\r`]|\$\()\s*)(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|install|truncate|tee|dd|patch|git\s+(?:add|commit|reset|checkout|clean|merge|rebase|stash|cherry-pick|revert))\b/i.test(trimmed)) {
+      throw new Error('当前岗位为只读/验证权限，不允许执行写操作命令 (read-only command blocked)')
+    }
+    if (/\bsed\s+(?:-[a-z]*i\b|--in-place)/i.test(trimmed) || /\bperl\s+-[a-z]*i\b/i.test(trimmed)) {
+      throw new Error('当前岗位为只读/验证权限，不允许原地修改文件命令 (in-place edit blocked)')
+    }
+    if (/(?:writeFileSync|appendFileSync|writeFile|rmSync|unlinkSync|renameSync|open\([^)]*['"][wa+]['"])/i.test(trimmed)) {
+      throw new Error('当前岗位为只读/验证权限，不允许脚本写文件 (script file write blocked)')
     }
     if (/(?:^|[^0-9])>>?\s*[^\s&]/.test(trimmed) && !/>\s*\/dev\/null/.test(trimmed)) {
       throw new Error('当前岗位为只读/验证权限，不允许文件重定向写入')
@@ -137,11 +143,67 @@ export function findFilesGlob(root: string, pattern: string, maxResults = 150): 
   return matches.sort()
 }
 
+/**
+ * Resolves a workspace-relative path and enforces canonical realpath containment
+ * using nearest-existing-ancestor verification (plus dangling-symlink rejection).
+ */
+export function resolveContainedPath(
+  workspace: string,
+  relPath: string,
+  options?: { blockGit?: boolean },
+): { wsReal: string; target: string; rel: string; exists: boolean } {
+  const wsReal = realpathSync(resolve(workspace))
+  const target = resolve(wsReal, relPath)
+  const rawRel = relative(wsReal, target)
+  const normRel = rawRel.split('\\').join('/')
+  const blockGit = options?.blockGit !== false
+  if (normRel === '..' || normRel.startsWith('../') || isAbsolute(rawRel)) {
+    throw new Error('路径超出工作区范围 (path outside workspace)')
+  }
+  if (blockGit && (normRel === '.git' || normRel.startsWith('.git/'))) {
+    throw new Error('拒绝访问工作区 .git 内部路径 (.git path blocked)')
+  }
+
+  let cur = target
+  let targetExists = false
+  while (true) {
+    let lst: ReturnType<typeof lstatSync> | null = null
+    try {
+      lst = lstatSync(cur)
+    } catch {
+      lst = null
+    }
+    if (lst) {
+      if (cur === target) targetExists = true
+      let realCur: string
+      try {
+        realCur = realpathSync(cur)
+      } catch {
+        throw new Error('安全策略拦截：拒绝通过悬空符号链接逃逸工作区 (dangling symlink blocked)')
+      }
+      if (realCur !== wsReal && !realCur.startsWith(wsReal + sep)) {
+        throw new Error('安全策略拦截：符号链接超出工作区允许范围 (symlink escape blocked)')
+      }
+      const realRel = relative(wsReal, realCur).split('\\').join('/')
+      if (blockGit && (realRel === '.git' || realRel.startsWith('.git/'))) {
+        throw new Error('安全策略拦截：符号链接指向 .git 内部路径 (.git symlink blocked)')
+      }
+      break
+    }
+    if (cur === wsReal) break
+    const parent = dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+
+  return { wsReal, target, rel: normRel, exists: targetExists }
+}
+
 export function safeDeleteFile(workspace: string, relPath: string): { deleted: string } {
-  const full = resolve(workspace, relPath)
-  if (!existsSync(full)) throw new Error(`文件不存在：${relPath}`)
-  const real = realpathSync(full)
-  const local = relative(realpathSync(workspace), real)
+  const contained = resolveContainedPath(workspace, relPath)
+  if (!contained.exists || !existsSync(contained.target)) throw new Error(`文件不存在：${relPath}`)
+  const real = realpathSync(contained.target)
+  const local = relative(contained.wsReal, real).split('\\').join('/')
   if (local === '..' || local.startsWith('../') || local === '.git' || local.startsWith('.git/')) {
     throw new Error('拒绝删除工作区外或 .git 内的路径')
   }
@@ -151,22 +213,23 @@ export function safeDeleteFile(workspace: string, relPath: string): { deleted: s
 }
 
 export function safeMoveFile(workspace: string, fromRel: string, toRel: string): { from: string; to: string } {
-  const wsReal = realpathSync(workspace)
-  const src = resolve(wsReal, fromRel)
-  if (!existsSync(src)) throw new Error(`源文件不存在：${fromRel}`)
-  const srcReal = realpathSync(src)
-  const srcLocal = relative(wsReal, srcReal)
+  const srcInfo = resolveContainedPath(workspace, fromRel)
+  if (!srcInfo.exists || !existsSync(srcInfo.target)) throw new Error(`源文件不存在：${fromRel}`)
+  const srcReal = realpathSync(srcInfo.target)
+  const srcLocal = relative(srcInfo.wsReal, srcReal).split('\\').join('/')
   if (srcLocal === '..' || srcLocal.startsWith('../') || srcLocal === '.git' || srcLocal.startsWith('.git/')) {
     throw new Error('拒绝移动工作区外或 .git 内的文件')
   }
   if (!statSync(srcReal).isFile()) throw new Error('仅允许移动普通文件')
-  const dst = resolve(wsReal, toRel)
-  const dstLocal = relative(wsReal, dst)
-  if (dstLocal === '..' || dstLocal.startsWith('../') || dstLocal === '.git' || dstLocal.startsWith('.git/')) {
-    throw new Error('目标路径超出工作区范围')
+  const dstInfo = resolveContainedPath(workspace, toRel)
+  const dstDir = dirname(dstInfo.target)
+  mkdirSync(dstDir, { recursive: true })
+  // Re-verify canonical destination parent after mkdirSync
+  const dstParentReal = realpathSync(dstDir)
+  if (dstParentReal !== srcInfo.wsReal && !dstParentReal.startsWith(srcInfo.wsReal + sep)) {
+    throw new Error('目标路径超出工作区范围 (symlink escape blocked)')
   }
-  mkdirSync(dirname(dst), { recursive: true })
-  renameSync(srcReal, dst)
+  renameSync(srcReal, dstInfo.target)
   return { from: fromRel, to: toRel }
 }
 
@@ -187,7 +250,21 @@ export function workspaceGitDiff(workspace: string, pathSpec?: string, maxChars 
   return { stat: stat || '(no unstaged diff)', diff: truncated || '(empty diff)' }
 }
 
-function isPrivateOrLocalIP(ip: string): boolean {
+export function isLoopbackIP(ip: string): boolean {
+  const v = isIP(ip)
+  if (v === 4) {
+    return ip.split('.')[0] === '127'
+  }
+  if (v === 6) {
+    const lower = ip.toLowerCase()
+    if (lower === '::1') return true
+    if (lower.startsWith('::ffff:')) return isLoopbackIP(lower.slice(7))
+    return false
+  }
+  return false
+}
+
+export function isPrivateOrLocalIP(ip: string): boolean {
   const v = isIP(ip)
   if (v === 4) {
     const parts = ip.split('.').map(Number)
@@ -209,23 +286,66 @@ function isPrivateOrLocalIP(ip: string): boolean {
   return true
 }
 
-export async function safeWebFetch(rawUrl: string, maxChars = 16000): Promise<{ url: string; status: number; contentType: string; text: string }> {
+/**
+ * Validates URL syntax synchronously against SSRF rules (credentials, scheme, .local/.internal, literal IPs).
+ * Pair with `validateRemoteUrlSSRF` before actual network connection for DNS rebinding protection.
+ */
+export function validateRemoteUrlSync(
+  rawUrl: string,
+  opts?: { allowHttp?: boolean; allowLoopback?: boolean },
+): URL {
   let parsed: URL
   try { parsed = new URL(rawUrl.trim()) } catch { throw new Error('无效的 URL') }
-  if (parsed.protocol !== 'https:') throw new Error('web_fetch 仅允许 HTTPS 公开地址')
+  const allowHttp = opts?.allowHttp === true
+  if (allowHttp) {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('URL 仅支持 http/https')
+  } else if (parsed.protocol !== 'https:') {
+    throw new Error('web_fetch 仅允许 HTTPS 公开地址')
+  }
   if (parsed.username || parsed.password) throw new Error('URL 不能包含内嵌凭据')
-  const host = parsed.hostname.toLowerCase()
-  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+  const rawHost = parsed.hostname.toLowerCase()
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost
+  const allowLoopback = opts?.allowLoopback === true
+  const explicitLoopbackHost = host === 'localhost' || (isIP(host) > 0 && isLoopbackIP(host))
+  if (host === 'localhost') {
+    if (!allowLoopback) throw new Error('安全策略拦截：禁止访问本机或内网域名')
+    return parsed
+  }
+  if (host.endsWith('.local') || host.endsWith('.internal')) {
     throw new Error('安全策略拦截：禁止访问本机或内网域名')
   }
   if (isIP(host)) {
+    if (isLoopbackIP(host) && allowLoopback) return parsed
     if (isPrivateOrLocalIP(host)) throw new Error('安全策略拦截：禁止访问私有或回环 IP')
-  } else {
-    const records = await lookup(host, { all: true })
-    if (!records.length || records.some(r => isPrivateOrLocalIP(r.address))) {
-      throw new Error('安全策略拦截：目标域名解析到私有或回环地址')
-    }
+  } else if (explicitLoopbackHost && !allowLoopback) {
+    throw new Error('安全策略拦截：禁止访问本机或内网域名')
   }
+  return parsed
+}
+
+export async function validateRemoteUrlSSRF(
+  rawUrl: string,
+  opts?: { allowHttp?: boolean; allowLoopback?: boolean },
+): Promise<URL> {
+  const parsed = validateRemoteUrlSync(rawUrl, opts)
+  const rawHost = parsed.hostname.toLowerCase()
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost
+  if (host === 'localhost' || isIP(host)) return parsed
+  const records = await lookup(host, { all: true })
+  if (!records.length || records.some(r => isPrivateOrLocalIP(r.address))) {
+    throw new Error('安全策略拦截：目标域名解析到私有或回环地址')
+  }
+  return parsed
+}
+
+const MAX_WEB_FETCH_REDIRECTS = 5
+
+async function fetchWebWithRedirectLimit(
+  rawUrl: string,
+  maxChars: number,
+  redirectsLeft: number,
+): Promise<{ url: string; status: number; contentType: string; text: string }> {
+  const parsed = await validateRemoteUrlSSRF(rawUrl, { allowHttp: false, allowLoopback: false })
   const res = await fetch(parsed.href, {
     method: 'GET',
     redirect: 'manual',
@@ -233,8 +353,11 @@ export async function safeWebFetch(rawUrl: string, maxChars = 16000): Promise<{ 
     signal: AbortSignal.timeout(10000),
   })
   if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+    if (redirectsLeft <= 0) {
+      throw new Error(`web_fetch 重定向次数超过上限 (too many redirects, max ${MAX_WEB_FETCH_REDIRECTS})`)
+    }
     const nextUrl = new URL(res.headers.get('location')!, parsed.href).href
-    return safeWebFetch(nextUrl, maxChars)
+    return fetchWebWithRedirectLimit(nextUrl, maxChars, redirectsLeft - 1)
   }
   const contentType = res.headers.get('content-type') ?? ''
   const body = await res.text()
@@ -253,6 +376,10 @@ export async function safeWebFetch(rawUrl: string, maxChars = 16000): Promise<{ 
   }
   if (text.length > maxChars) text = `${text.slice(0, maxChars)}\n…(已截断，原长 ${text.length} 字符)`
   return { url: parsed.href, status: res.status, contentType, text }
+}
+
+export async function safeWebFetch(rawUrl: string, maxChars = 16000): Promise<{ url: string; status: number; contentType: string; text: string }> {
+  return fetchWebWithRedirectLimit(rawUrl, maxChars, MAX_WEB_FETCH_REDIRECTS)
 }
 
 export type WebSearchItem = {

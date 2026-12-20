@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 
@@ -15,16 +16,164 @@ export type HookRule = {
 export type HookExecutionOutcome = {
   blocked: boolean
   reason?: string
+  skippedUntrusted?: boolean
   systemMessages: string[]
   executedCount: number
   results: { source: string; command: string; code: number | null; blocked: boolean; message?: string }[]
 }
 
-const HOOK_CONFIG_CANDIDATES = [
+export const HOOK_CONFIG_CANDIDATES = [
   '.bench/hooks.json',
   '.claude/settings.json',
   '.claude/settings.local.json',
 ] as const
+
+export const MCP_CONFIG_CANDIDATES = [
+  '.mcp.json',
+  '.cursor/mcp.json',
+] as const
+
+export type RepoTrustBreakdown = {
+  root: string
+  trustHash: string
+  hooksHash: string
+  mcpHash: string
+  files: string[]
+}
+
+export type RepoTrustValidationResult = RepoTrustBreakdown & {
+  trusted: boolean
+  hasTrustConfigs: boolean
+  reason?: string
+}
+
+const TRUSTED_WORKSPACES = new Map<string, string>()
+
+function safeHashEqual(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false
+  const ba = Buffer.from(a.trim(), 'utf8')
+  const bb = Buffer.from(b.trim(), 'utf8')
+  return ba.length === bb.length && timingSafeEqual(ba, bb)
+}
+
+function hashConfigSubset(canonicalRoot: string, candidates: readonly string[]): { hash: string; files: string[] } {
+  const h = createHash('sha256')
+  const files: string[] = []
+  for (const rel of candidates) {
+    const realFile = isContainedInWorkspace(canonicalRoot, join(canonicalRoot, rel))
+    if (!realFile) continue
+    try {
+      const content = readFileSync(realFile)
+      files.push(rel)
+      h.update(rel)
+      h.update('\0')
+      h.update(content)
+      h.update('\0')
+    } catch { /* ignore unreadable config */ }
+  }
+  return { hash: files.length ? h.digest('hex') : '', files }
+}
+
+export function inspectWorkspaceTrust(workspace?: string | null): RepoTrustBreakdown {
+  if (!workspace || !existsSync(workspace)) {
+    return { root: '', trustHash: '', hooksHash: '', mcpHash: '', files: [] }
+  }
+  let canonicalRoot: string
+  try {
+    canonicalRoot = realpathSync(resolve(workspace))
+  } catch {
+    return { root: '', trustHash: '', hooksHash: '', mcpHash: '', files: [] }
+  }
+  const hookSet = hashConfigSubset(canonicalRoot, HOOK_CONFIG_CANDIDATES)
+  const mcpSet = hashConfigSubset(canonicalRoot, MCP_CONFIG_CANDIDATES)
+  const combined = createHash('sha256')
+    .update(`hooks:${hookSet.hash}\nmcp:${mcpSet.hash}`)
+    .digest('hex')
+  return {
+    root: canonicalRoot,
+    trustHash: combined,
+    hooksHash: hookSet.hash,
+    mcpHash: mcpSet.hash,
+    files: [...hookSet.files, ...mcpSet.files],
+  }
+}
+
+export function computeWorkspaceTrustHash(workspace?: string | null): string {
+  return inspectWorkspaceTrust(workspace).trustHash
+}
+
+export const computeRepoTrustHash = computeWorkspaceTrustHash
+
+/**
+ * Registers an in-memory host approval for the workspace's current hook/MCP config hash.
+ * Editing `.bench/hooks.json` or `.mcp.json` changes the hash and invalidates trust automatically.
+ */
+export function approveWorkspaceTrust(workspace: string, expectedHash?: string): string {
+  const info = inspectWorkspaceTrust(workspace)
+  if (!info.root) throw new Error(`工作区不存在，无法写入信任审批：${workspace}`)
+  const approved = expectedHash?.trim() || info.trustHash
+  TRUSTED_WORKSPACES.set(info.root, approved)
+  return approved
+}
+
+export function clearWorkspaceTrust(workspace?: string | null): void {
+  if (!workspace) {
+    TRUSTED_WORKSPACES.clear()
+    return
+  }
+  try {
+    const canonical = realpathSync(resolve(workspace))
+    TRUSTED_WORKSPACES.delete(canonical)
+  } catch {
+    TRUSTED_WORKSPACES.delete(resolve(workspace))
+  }
+}
+
+export function validateRepoTrust(
+  workspace?: string | null,
+  opts?: {
+    trustWorkspaceConfig?: boolean
+    trusted?: boolean
+    approvedTrustHash?: string | null
+    approvedHash?: string | null
+    approvedHooksHash?: string | null
+    approvedMcpHash?: string | null
+    scope?: 'all' | 'hooks' | 'mcp'
+  },
+): RepoTrustValidationResult {
+  const info = inspectWorkspaceTrust(workspace)
+  const scope = opts?.scope ?? 'all'
+  const hasScopeConfigs = scope === 'hooks'
+    ? Boolean(info.hooksHash)
+    : scope === 'mcp'
+      ? Boolean(info.mcpHash)
+      : info.files.length > 0
+  if (!hasScopeConfigs) {
+    return { ...info, trusted: true, hasTrustConfigs: false }
+  }
+  if (opts?.trustWorkspaceConfig === true || opts?.trusted === true) {
+    return { ...info, trusted: true, hasTrustConfigs: true }
+  }
+  const providedHash = opts?.approvedTrustHash ?? opts?.approvedHash
+  if (safeHashEqual(providedHash, info.trustHash)) {
+    return { ...info, trusted: true, hasTrustConfigs: true }
+  }
+  if (scope === 'hooks' && info.hooksHash && safeHashEqual(opts?.approvedHooksHash, info.hooksHash)) {
+    return { ...info, trusted: true, hasTrustConfigs: true }
+  }
+  if (scope === 'mcp' && info.mcpHash && safeHashEqual(opts?.approvedMcpHash, info.mcpHash)) {
+    return { ...info, trusted: true, hasTrustConfigs: true }
+  }
+  if (info.root && safeHashEqual(TRUSTED_WORKSPACES.get(info.root), info.trustHash)) {
+    return { ...info, trusted: true, hasTrustConfigs: true }
+  }
+  return {
+    ...info,
+    trusted: false,
+    hasTrustConfigs: true,
+    reason: `安全策略拦截：工作区包含未审批的配置文件 (${info.files.join(', ')})，拒绝在未确认仓库信任前自动执行 (untrusted workspace config blocked)`,
+  }
+}
 
 function isContainedInWorkspace(canonicalRoot: string, candidate: string): string | null {
   if (!existsSync(candidate)) return null
@@ -100,6 +249,9 @@ export function loadWorkspaceHooks(workspace?: string | null): HookRule[] {
 function matchesHook(matcher: string, toolName?: string): boolean {
   if (!matcher || matcher === '*' || matcher === '.*') return true
   if (!toolName) return matcher === '*'
+  if (matcher.length > 160 || /([+*]|\{\d+,\d*\})\s*\)*\s*([+*]|\{\d+)/.test(matcher)) {
+    return matcher === toolName
+  }
   try {
     return new RegExp(`^(?:${matcher})$`).test(toolName)
   } catch {
@@ -141,6 +293,7 @@ async function runSingleHookCommand(
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', c => { stdout = (stdout + c).slice(-16000) })
     child.stderr.on('data', c => { stderr = (stderr + c).slice(-8000) })
+    child.stdin.on('error', () => { /* ignore EPIPE if hook exits early */ })
     child.once('error', err => { stderr += err.message })
     child.once('close', code => {
       clearTimeout(timer)
@@ -156,7 +309,8 @@ async function runSingleHookCommand(
 
 /**
  * Executes matching lifecycle hooks for a tool call or stop boundary.
- * Follows standard exit-code-2 / JSON `{ decision: "block", reason }` blocking semantics on PreToolUse.
+ * Enforces explicit workspace trust before running shell hooks and honors exit-code-2 / `{ decision: "block" }`
+ * across PreToolUse, PostToolUse, and Stop events.
  */
 export async function executeWorkspaceHooks(
   workspace: string | null | undefined,
@@ -166,12 +320,39 @@ export async function executeWorkspaceHooks(
     toolInput?: Record<string, unknown>
     toolOutput?: string
     signal?: AbortSignal
+    trustWorkspaceConfig?: boolean
+    trusted?: boolean
+    approvedTrustHash?: string | null
+    approvedHooksHash?: string | null
+  },
+  trustOpts?: {
+    trustWorkspaceConfig?: boolean
+    trusted?: boolean
+    approvedTrustHash?: string | null
+    approvedHooksHash?: string | null
   },
 ): Promise<HookExecutionOutcome> {
   const all = loadWorkspaceHooks(workspace)
   const matching = all.filter(r => r.event === event && matchesHook(r.matcher, ctx.toolName))
   if (!matching.length || !workspace) {
     return { blocked: false, systemMessages: [], executedCount: 0, results: [] }
+  }
+  const trust = validateRepoTrust(workspace, {
+    trustWorkspaceConfig: ctx.trustWorkspaceConfig ?? trustOpts?.trustWorkspaceConfig,
+    trusted: ctx.trusted ?? trustOpts?.trusted,
+    approvedTrustHash: ctx.approvedTrustHash ?? trustOpts?.approvedTrustHash,
+    approvedHooksHash: ctx.approvedHooksHash ?? trustOpts?.approvedHooksHash,
+    scope: 'hooks',
+  })
+  if (!trust.trusted) {
+    return {
+      blocked: false,
+      reason: trust.reason,
+      skippedUntrusted: true,
+      systemMessages: [],
+      executedCount: 0,
+      results: [],
+    }
   }
   let cwd: string
   try { cwd = realpathSync(resolve(workspace)) } catch { return { blocked: false, systemMessages: [], executedCount: 0, results: [] } }
@@ -203,7 +384,7 @@ export async function executeWorkspaceHooks(
     } else if (typeof parsedJson?.additionalContext === 'string' && parsedJson.additionalContext.trim()) {
       systemMessages.push(parsedJson.additionalContext.trim())
     }
-    const isBlocked = event === 'PreToolUse' && explicitBlock
+    const isBlocked = explicitBlock
     results.push({
       source: rule.source,
       command: rule.command,
@@ -213,7 +394,7 @@ export async function executeWorkspaceHooks(
     })
     if (isBlocked) {
       blocked = true
-      reason = msg || `Hook ${rule.source} (${rule.command}) blocked ${ctx.toolName}`
+      reason = msg || `Hook ${rule.source} (${rule.command}) blocked ${event}${ctx.toolName ? ` (${ctx.toolName})` : ''}`
       break
     }
   }

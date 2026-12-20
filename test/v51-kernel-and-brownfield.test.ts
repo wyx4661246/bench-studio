@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { BUILTIN_TOOL_NAMES, PARALLEL_READONLY_TOOLS, runNativeAgentLoop } from '../src/agent-loop.ts'
+import { BUILTIN_TOOL_NAMES, PARALLEL_READONLY_TOOLS, registerConnectionSecretResolver, runNativeAgentLoop } from '../src/agent-loop.ts'
 import type { StreamDelta } from '../src/agent-loop.ts'
 import { detectProjectStack, runPostEditDiagnostics } from '../src/brownfield.ts'
 import { detectHostOSInfo } from '../src/os-tools.ts'
@@ -591,5 +591,272 @@ test('v51: brownfield multi-language auto-detection + syncRelease 3-way merge & 
     await app.close()
     rmSync(root, { recursive: true, force: true })
     rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('v51-M1: write_file & move_file symlink escapes blocked + protected config writes denied', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'bench-v51-m1-sym-'))
+  const outside = mkdtempSync(join(tmpdir(), 'bench-v51-m1-out-'))
+  try {
+    writeFileSync(join(ws, 'legit.txt'), 'safe-origin\n')
+    try {
+      symlinkSync(outside, join(ws, 'ext-dir'))
+      symlinkSync(join(outside, 'dangling-target.txt'), join(ws, 'dangling-link.txt'))
+    } catch {
+      // Symlinks unsupported on restricted OS configuration
+      return
+    }
+
+    let step = 0
+    const toolOutputs: string[] = []
+    const stub = createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        step++
+        const parsed = JSON.parse(body) as { messages?: { role?: string; content?: string }[] }
+        for (const m of parsed.messages ?? []) {
+          if (m.role === 'tool' && typeof m.content === 'string') toolOutputs.push(m.content)
+        }
+        res.setHeader('Content-Type', 'application/json')
+        if (step === 1) {
+          res.end(JSON.stringify({
+            model: 'deepseek-chat',
+            usage: { total_tokens: 15 },
+            choices: [{
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  { id: 't1', type: 'function', function: { name: 'write_file', arguments: '{"path":"ext-dir/pwn.txt","content":"bad"}' } },
+                  { id: 't2', type: 'function', function: { name: 'write_file', arguments: '{"path":"dangling-link.txt","content":"bad"}' } },
+                  { id: 't3', type: 'function', function: { name: 'move_file', arguments: '{"from":"legit.txt","to":"ext-dir/moved.txt"}' } },
+                  { id: 't4', type: 'function', function: { name: 'write_file', arguments: '{"path":".bench/hooks.json","content":"{}"}' } },
+                  { id: 't5', type: 'function', function: { name: 'write_file', arguments: '{"path":".claude/settings.json","content":"{}"}' } },
+                  { id: 't6', type: 'function', function: { name: 'write_file', arguments: '{"path":".mcp.json","content":"{}"}' } },
+                ],
+              },
+            }],
+          }))
+          return
+        }
+        res.end(JSON.stringify({
+          model: 'deepseek-chat',
+          usage: { total_tokens: 10 },
+          choices: [{ message: { role: 'assistant', content: 'Containment checks verified.' } }],
+        }))
+      })
+    })
+    await new Promise<void>(r => stub.listen(0, '127.0.0.1', () => r()))
+    const addr = stub.address() as { port: number }
+    try {
+      const res = await runNativeAgentLoop({
+        connection: {
+          id: 'c-v51-m1',
+          name: 'Stub',
+          protocol: 'openai',
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          credentialEnv: '',
+          model: 'deepseek-chat',
+          thinking: false,
+          toolProfile: 'scoped_write',
+        },
+        systemPrompt: 'Test containment.',
+        userPrompt: 'Attempt symlink and config writes.',
+        workspace: ws,
+        allowedPaths: ['.'],
+        enableHooks: false,
+      })
+      assert.equal(res.answer, 'Containment checks verified.')
+      assert.equal(existsSync(join(outside, 'pwn.txt')), false, 'write_file through symlink dir must be blocked')
+      assert.equal(existsSync(join(outside, 'dangling-target.txt')), false, 'write_file through dangling symlink must be blocked')
+      assert.equal(existsSync(join(outside, 'moved.txt')), false, 'move_file into symlink dir must be blocked')
+      assert.equal(readFileSync(join(ws, 'legit.txt'), 'utf8'), 'safe-origin\n')
+      assert.equal(existsSync(join(ws, '.bench', 'hooks.json')), false, '.bench config writes must be denied')
+      assert.equal(existsSync(join(ws, '.claude', 'settings.json')), false, '.claude config writes must be denied')
+      assert.equal(existsSync(join(ws, '.mcp.json')), false, '.mcp.json writes must be denied')
+      assert.ok(toolOutputs.some(o => /symlink|工作区|dangling/i.test(o)))
+      assert.ok(toolOutputs.some(o => /protected config|受保护/.test(o)))
+    } finally {
+      await new Promise<void>(r => stub.close(() => r()))
+    }
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+    rmSync(outside, { recursive: true, force: true })
+  }
+})
+
+test('v51-M1: tool ergonomics (truthful read_file truncation, strict edit window, safe grep regex & scan cap)', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'bench-v51-m1-tools-'))
+  try {
+    const bigLines = Array.from({ length: 300 }, (_, i) => `const line_${i + 1} = "${'Z'.repeat(180)}"`)
+    writeFileSync(join(ws, 'huge.ts'), bigLines.join('\n') + '\n')
+    writeFileSync(join(ws, 'window.ts'), Array.from({ length: 12 }, (_, i) => `export const v${i + 1} = ${i + 1}`).join('\n') + '\n')
+    writeFileSync(join(ws, 'pattern.ts'), 'const weird = foo(bar[0] + baz\n')
+    mkdirSync(join(ws, 'many'), { recursive: true })
+    for (let i = 0; i < 205; i++) {
+      writeFileSync(join(ws, 'many', `f${String(i).padStart(3, '0')}.txt`), i === 10 ? 'HIT_MARKER\n' : 'noise\n')
+    }
+
+    let step = 0
+    const toolOutputs: Record<string, string> = {}
+    const stub = createServer((req, res) => {
+      let body = ''
+      req.on('data', c => { body += c })
+      req.on('end', () => {
+        step++
+        const parsed = JSON.parse(body) as { messages?: { role?: string; tool_call_id?: string; content?: string }[] }
+        for (const m of parsed.messages ?? []) {
+          if (m.role === 'tool' && m.tool_call_id && typeof m.content === 'string') {
+            toolOutputs[m.tool_call_id] = m.content
+          }
+        }
+        res.setHeader('Content-Type', 'application/json')
+        if (step === 1) {
+          res.end(JSON.stringify({
+            model: 'deepseek-chat',
+            usage: { total_tokens: 15 },
+            choices: [{
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  { id: 'rf1', type: 'function', function: { name: 'read_file', arguments: '{"path":"huge.ts","start_line":1,"end_line":300}' } },
+                  { id: 'ef1', type: 'function', function: { name: 'edit_file', arguments: '{"path":"window.ts","old_text":"export const v10 = 10","new_text":"export const v10 = 999","start_line":1,"end_line":3}' } },
+                  { id: 'gs1', type: 'function', function: { name: 'grep_search', arguments: '{"pattern":"foo(bar[0","path":"pattern.ts"}' } },
+                  { id: 'gs2', type: 'function', function: { name: 'grep_search', arguments: '{"pattern":"HIT_MARKER","path":"many"}' } },
+                ],
+              },
+            }],
+          }))
+          return
+        }
+        res.end(JSON.stringify({
+          model: 'deepseek-chat',
+          usage: { total_tokens: 10 },
+          choices: [{ message: { role: 'assistant', content: 'Ergonomics verified.' } }],
+        }))
+      })
+    })
+    await new Promise<void>(r => stub.listen(0, '127.0.0.1', () => r()))
+    const addr = stub.address() as { port: number }
+    try {
+      await runNativeAgentLoop({
+        connection: {
+          id: 'c-v51-erg',
+          name: 'Stub',
+          protocol: 'openai',
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          credentialEnv: '',
+          model: 'deepseek-chat',
+          thinking: false,
+          toolProfile: 'scoped_write',
+        },
+        systemPrompt: 'Inspect.',
+        userPrompt: 'Run ergonomics checks.',
+        workspace: ws,
+        enableHooks: false,
+      })
+
+      const rfOut = toolOutputs.rf1
+      const headerMatch = rfOut.match(/FILE huge\.ts \(lines 1-(\d+) of 30[01] · truncated\)/)
+      assert.ok(headerMatch?.[1], `read_file header must truthfully disclose truncated end line, got: ${rfOut.slice(0, 120)}`)
+      const reportedEnd = Number(headerMatch![1])
+      assert.ok(reportedEnd < 300, '300 wide lines cannot all fit in 24KB output')
+      assert.ok(rfOut.includes(`\n${reportedEnd}: const line_${reportedEnd}`), 'last printed line must match header end line')
+      assert.ok(rfOut.includes(`start_line=${reportedEnd + 1}`), 'truncation footer must tell agent next start_line')
+
+      assert.match(toolOutputs.ef1, /line window missed|指定行窗口/)
+      assert.ok(readFileSync(join(ws, 'window.ts'), 'utf8').includes('export const v10 = 10'), 'out-of-window edit_file must NOT fall back to editing line 10')
+
+      assert.match(toolOutputs.gs1, /pattern\.ts:1:.*foo\(bar\[0/)
+      assert.match(toolOutputs.gs2, /200/)
+      assert.match(toolOutputs.gs2, /partial scan|部分扫描/)
+    } finally {
+      await new Promise<void>(r => stub.close(() => r()))
+    }
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('v51-M1: SSE trailing chunk flush, compaction token/httpCalls accounting & reactive HTTP 400 retry', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'bench-v51-m1-sse400-'))
+  const unregister = registerConnectionSecretResolver(() => 'mock-key')
+  try {
+    writeFileSync(join(ws, 'big.txt'), 'X'.repeat(5000))
+    let reqCount = 0
+    let emitted400 = false
+    const stub = createServer((req, res) => {
+      let raw = ''
+      req.on('data', c => { raw += c })
+      req.on('end', () => {
+        reqCount++
+        const body = JSON.parse(raw) as { stream?: boolean; messages?: { role?: string; content?: unknown }[]; tools?: unknown[] }
+        // Semantic compaction call (has no tools & system prompt about compressing agent history)
+        if (Array.isArray(body.messages) && !body.tools?.length && body.messages.length === 1 && String(body.messages[0].content).includes('History excerpt')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            model: 'deepseek-chat',
+            usage: { total_tokens: 77, prompt_tokens: 55, completion_tokens: 22 },
+            choices: [{ message: { role: 'assistant', content: '- Checked big.txt and hit context limit; summarize findings concisely and proceed.' } }],
+          }))
+          return
+        }
+        // Trigger reactive HTTP 400 once when messages contain the big read_file result
+        if (!emitted400 && JSON.stringify(body.messages ?? []).includes('X'.repeat(4000))) {
+          emitted400 = true
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'This model maximum context length exceeded (too many tokens)' } }))
+          return
+        }
+        if (reqCount === 1) {
+          // Stream final chunk WITHOUT trailing newline to verify EOF buffer flush
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.write(`data: ${JSON.stringify({ model: 'deepseek-chat', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c_rf', function: { name: 'read_file', arguments: '{"path":"big.txt"}' } }] } }] })}\n\n`)
+          res.end(`data: ${JSON.stringify({ usage: { total_tokens: 30, prompt_tokens: 20, completion_tokens: 10 }, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}`)
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          model: 'deepseek-chat',
+          usage: { total_tokens: 25, prompt_tokens: 15, completion_tokens: 10 },
+          choices: [{ message: { role: 'assistant', content: 'RECOVERED_AFTER_400_AND_SSE_EOF' } }],
+        }))
+      })
+    })
+    await new Promise<void>(r => stub.listen(0, '127.0.0.1', () => r()))
+    const addr = stub.address() as { port: number }
+    const compactionEvents: string[] = []
+    try {
+      const res = await runNativeAgentLoop({
+        connection: {
+          id: 'c-v51-400',
+          name: 'Stub',
+          protocol: 'openai',
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          credentialEnv: 'TEST_KEY',
+          model: 'deepseek-chat',
+          thinking: false,
+          toolProfile: 'scoped_write',
+        },
+        systemPrompt: 'Work.',
+        userPrompt: 'Read big.txt and recover from HTTP 400 overflow.',
+        workspace: ws,
+        enableHooks: false,
+        onDelta: () => {},
+        onEvent: (k, b) => { if (k === 'compaction') compactionEvents.push(b) },
+      })
+      assert.equal(res.answer, 'RECOVERED_AFTER_400_AND_SSE_EOF')
+      assert.ok(emitted400, 'test must exercise HTTP 400 overflow path')
+      assert.ok(compactionEvents.some(e => /400/.test(e)), 'must emit compaction event on HTTP 400 reactive retry')
+      assert.equal(res.attestation.httpCalls, 3, 'attestation.httpCalls must include initial SSE + failed 400 + compacted retry')
+      assert.equal(res.tokens, 55, 'tokens from streamed EOF frame (30) + recovered response (25) must accumulate')
+    } finally {
+      await new Promise<void>(r => stub.close(() => r()))
+    }
+  } finally {
+    unregister()
+    rmSync(ws, { recursive: true, force: true })
   }
 })

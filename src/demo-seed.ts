@@ -4,7 +4,18 @@ import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Input } from './contracts.ts'
-import type { TeamStore } from './team-store.ts'
+
+export interface DemoSeedStore {
+  getProject(id: string): { rootDirectory?: string | null } | undefined
+  companyOverview(): { employees: unknown[]; roles: unknown[] }
+  companyCommand(kind: string, commandId: string, args: Input): unknown
+  saveOwnerPreference(args: { category?: string; title: string; body: string; source?: string; pinned?: boolean }): unknown
+  saveEmployeeMemory(memberId: string, args: { kind?: string; title: string; body: string; pinned?: boolean }): unknown
+  saveEmployeeKnowledge(memberId: string, args: { kind?: string; title: string; content: string }): unknown
+  issueProject(commandId: string, args: Input): { issueId?: string | number }
+  bindRepository(args: Input): unknown
+  saveUIPrototype(args: { projectId: string; themeId?: string; title: string; summary?: string; html: string }): { id: string }
+}
 
 export const DEMO_PROJECT_ID = 'demo-support-copilot'
 export const DEMO_ISSUE_ID = 'issue-demo-copilot-v1'
@@ -207,7 +218,7 @@ function createDemoRepoOnDisk(repoDir: string): { canonicalDir: string; commit1:
 }
 
 export function ensureDemoProjectSeeded(
-  store: TeamStore,
+  store: DemoSeedStore,
   db: DatabaseSync,
   demoRootParent: string,
 ): { projectId: string; alreadyExisted: boolean; repoDir: string } {
@@ -312,7 +323,7 @@ export function ensureDemoProjectSeeded(
     autoInitRepo: false,
     autoPipeline: false,
   })
-  const issueId = String(issueRes.issueId)
+  const issueId = String(issueRes.issueId ?? DEMO_ISSUE_ID)
 
   store.bindRepository({
     commandId: 'demo-seed-repo-v1',
@@ -386,13 +397,15 @@ export function ensureDemoProjectSeeded(
     DEMO_PROJECT_ID,
     'Zero-dep Node 22 modular monolith with explicit Anti-Mock ledger and SHA-256 QA contract anchors.',
     JSON.stringify({
-      backend_lang: 'ts_nestjs',
+      backend_lang: 'node22_zero_dep',
       deploy_mode: 'docker_single',
-      data_layer: 'pg_pgvector',
-      realtime_protocol: 'sse_stream',
-      llm_gateway: 'tiered_fallback',
-      failure_guard: 'circuit_breaker',
-      observability: 'structured_trace',
+      data_storage: 'sqlite_fts5',
+      data_vector: 'sqlite_fts5',
+      realtime_channel: 'sse_stream',
+      realtime_proto: 'sse_plus_ws',
+      ai_provider: 'cloud_multi_fallback',
+      llm_strategy: 'cloud_multi_fallback',
+      anti_mock_policy: 'explicit_sandbox_ledger',
     }),
   )
 
@@ -479,6 +492,7 @@ export function ensureDemoProjectSeeded(
     JSON.stringify({
       backend_lang: 'node22_zero_dep',
       deploy_mode: 'docker_single',
+      data_storage: 'sqlite_fts5',
       data_layer: 'sqlite_fts5',
       anti_mock_policy: 'explicit_sandbox_ledger',
     }),
@@ -524,11 +538,24 @@ export function ensureDemoProjectSeeded(
     JSON.stringify(propSpec),
   )
 
+  const architectureSummaryHtml = [
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>',
+    'body{font-family:system-ui,sans-serif;margin:24px;background:#f8fafc;color:#0f172a}h2{margin:0 0 12px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.box{background:#fff;border:1px solid #dbe2ea;border-radius:8px;padding:12px}.lane{font-size:11px;font-weight:700;text-transform:uppercase;color:#1d4ed8;margin-bottom:4px}',
+    '</style></head><body>',
+    '<h2>4-View Architecture Blueprint · Support Copilot (Node 22 + SQLite FTS5)</h2>',
+    '<div class="grid">',
+    '<div class="box"><div class="lane">L1 · Channels</div><strong>Customer Widget + Operator Handoff Desk</strong><p>GET /api/tickets, GET /api/health (P15 Provenance)</p></div>',
+    '<div class="box"><div class="lane">L3 · Domain & Guards</div><strong>RAG Guard & SLA Handoff Router</strong><p>src/server.mjs routes refund/fraud intents to SLA &lt;5m escalation</p></div>',
+    '<div class="box"><div class="lane">L4 · Storage & Ledger</div><strong>SQLite WAL + FTS5 + Explicit Sandbox Ledger</strong><p>src/anti-mock.mjs reports executionMode=sandbox_stub unless STRIPE_API_KEY is hot-bound</p></div>',
+    '<div class="box"><div class="lane">Governance · Quality Gates</div><strong>SHA-256 QA Lock + Fail-Fast</strong><p>NODE_ENV=production fail-fast guard verified on M2 locked tests</p></div>',
+    '</div></body></html>',
+  ].join('')
+
   const artifacts: [string, string, string, string, string][] = [
     ['01-prd', 'PRD v1.0 · Support Copilot', 'docs/01-prd.md', 'prd', prdMarkdown],
     ['01-prototype', 'Interactive Support Desk Prototype', 'docs/01-prototype.html', 'design', `<!-- prototype-id: ${proto.id} -->\n${protoHtml}`],
-    ['02-adr', 'SDD & Architecture Decision Record', 'docs/02-design.md', 'design', '# Technical Architecture ADR\n\n- Stack: Zero-Dep Node 22 ESM\n- Governance: SHA-256 QA Lock + Anti-Mock Ledger\n- Latency SLA: P95 <= 350ms\n'],
-    ['02-architecture', '4-View Interactive Architecture Blueprint', 'docs/02-architecture.html', 'design', `<!-- prototype-id: ${proto.id} -->\n${protoHtml}`],
+    ['02-adr', 'SDD & Architecture Decision Record', 'docs/02-design.md', 'design', '# Technical Architecture ADR\n\n- Stack: Zero-Dep Node 22 ESM + SQLite FTS5\n- Governance: SHA-256 QA Lock + Anti-Mock Ledger\n- Latency SLA: P95 <= 350ms\n'],
+    ['02-architecture', '4-View Interactive Architecture Blueprint', 'docs/02-architecture.html', 'design', `<!-- architecture-blueprint: ${DEMO_PROJECT_ID} -->\n${architectureSummaryHtml}`],
     ['03-tasks', 'Vertical Story Slicing Plan', 'docs/03-tasks.md', 'doc', '# Vertical Story Slicing\n\n- M1 -> M2 (SHA-256 QA Lock) -> US1 -> US2\n'],
   ]
   for (const [stageId, title, path, kind, content] of artifacts) {

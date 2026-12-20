@@ -27,17 +27,74 @@ export type ArchitectureChoiceOption = {
   latencyHint: string
 }
 
+export type CanonicalArchDecisionKey =
+  | 'backend_lang'
+  | 'deploy_mode'
+  | 'data_storage'
+  | 'realtime_channel'
+  | 'ai_provider'
+  | 'p13_safety'
+
+export type LegacyArchDecisionKey = 'data_vector' | 'realtime_proto' | 'llm_strategy'
+
+export type DomainProfileFlags = {
+  ecosystem?: 'typescript' | 'node' | 'python' | 'go' | 'rust' | 'cli' | 'polyglot' | 'unknown'
+  hasFrontend?: boolean
+  hasStatefulTx?: boolean
+  hasAi?: boolean
+  hasSearchIndex?: boolean
+}
+
 export type ArchitectureDecisionDef = {
   key: 'backend_lang' | 'deploy_mode' | 'data_vector' | 'realtime_proto' | 'llm_strategy' | 'p13_safety'
+  canonicalKey: CanonicalArchDecisionKey
+  aliases?: string[]
   title: string
   category: string
   whyItMatters: string
   options: ArchitectureChoiceOption[]
 }
 
+export const ARCH_DECISION_KEY_ALIASES: Record<string, CanonicalArchDecisionKey> = {
+  backend_lang: 'backend_lang',
+  deploy_mode: 'deploy_mode',
+  data_storage: 'data_storage',
+  data_vector: 'data_storage',
+  data_layer: 'data_storage',
+  storage: 'data_storage',
+  database: 'data_storage',
+  realtime_channel: 'realtime_channel',
+  realtime_proto: 'realtime_channel',
+  realtime_protocol: 'realtime_channel',
+  cache: 'realtime_channel',
+  queue: 'realtime_channel',
+  ai_provider: 'ai_provider',
+  llm_strategy: 'ai_provider',
+  llm_gateway: 'ai_provider',
+  rag_retrieval: 'ai_provider',
+  ai_gateway: 'ai_provider',
+  llm: 'ai_provider',
+  p13_safety: 'p13_safety',
+}
+
+export function canonicalizeArchChoices(raw?: Record<string, string> | null): Record<string, string> {
+  const input = raw && typeof raw === 'object' ? raw : {}
+  const out: Record<string, string> = { ...input }
+  for (const [k, v] of Object.entries(input)) {
+    if (!v) continue
+    const canonical = ARCH_DECISION_KEY_ALIASES[k]
+    if (canonical && !out[canonical]) {
+      out[canonical] = v
+    }
+  }
+  return out
+}
+
 export const ARCH_DECISION_CATALOG: ArchitectureDecisionDef[] = [
   {
     key: 'backend_lang',
+    canonicalKey: 'backend_lang',
+    aliases: ['backend_lang'],
     title: '1. 后端主语言与工程框架',
     category: '实现语言',
     whyItMatters: '决定研发招聘/团队复用、代码目录结构、并发模型与 AI/SDK 生态接入速度。',
@@ -77,6 +134,8 @@ export const ARCH_DECISION_CATALOG: ArchitectureDecisionDef[] = [
   },
   {
     key: 'deploy_mode',
+    canonicalKey: 'deploy_mode',
+    aliases: ['deploy_mode'],
     title: '2. 部署形态与运维基础设施',
     category: '部署方式',
     whyItMatters: '直接决定容器编排、数据隔离边界、故障恢复速度与初期服务器月成本。',
@@ -116,6 +175,8 @@ export const ARCH_DECISION_CATALOG: ArchitectureDecisionDef[] = [
   },
   {
     key: 'data_vector',
+    canonicalKey: 'data_storage',
+    aliases: ['data_storage', 'data_layer', 'storage', 'database'],
     title: '3. 关系数据与向量检索存储方案',
     category: '数据存储',
     whyItMatters: '影响混合检索延迟、多租户硬隔离（防串数据）以及知识库事务原子切版。',
@@ -155,6 +216,8 @@ export const ARCH_DECISION_CATALOG: ArchitectureDecisionDef[] = [
   },
   {
     key: 'realtime_proto',
+    canonicalKey: 'realtime_channel',
+    aliases: ['realtime_channel', 'realtime_protocol', 'cache', 'queue'],
     title: '4. 实时流式问答与双工通信协议',
     category: '实时通信',
     whyItMatters: '影响流式打字机手感、弱网断线续传、坐席排队实时推送与网关连接扩展性。',
@@ -184,6 +247,8 @@ export const ARCH_DECISION_CATALOG: ArchitectureDecisionDef[] = [
   },
   {
     key: 'llm_strategy',
+    canonicalKey: 'ai_provider',
+    aliases: ['ai_provider', 'llm_gateway', 'rag_retrieval', 'ai_gateway', 'llm'],
     title: '5. 大模型路由与容灾降级策略',
     category: 'AI 与模型',
     whyItMatters: '决定 TTFT 首字延迟能否守住 <800ms、单会话成本红线（≤¥0.15）与厂商断服容灾。',
@@ -223,6 +288,8 @@ export const ARCH_DECISION_CATALOG: ArchitectureDecisionDef[] = [
   },
   {
     key: 'p13_safety',
+    canonicalKey: 'p13_safety',
+    aliases: ['p13_safety'],
     title: '6. 对话内事务弹窗与资金安全级别（P13）',
     category: '交易与安全',
     whyItMatters: '决定确认支付、确认退款、实名核身、代客退款等写操作的安全边界与研发工作量。',
@@ -252,7 +319,7 @@ export const ARCH_DECISION_CATALOG: ArchitectureDecisionDef[] = [
   },
 ]
 
-export type ArchitectureChoicesMap = Partial<Record<ArchitectureDecisionDef['key'], string>>
+export type ArchitectureChoicesMap = Partial<Record<ArchitectureDecisionDef['key'] | CanonicalArchDecisionKey, string>>
 
 export function defaultArchitectureChoices(): Record<ArchitectureDecisionDef['key'], string> {
   const out = {} as Record<ArchitectureDecisionDef['key'], string>
@@ -262,12 +329,23 @@ export function defaultArchitectureChoices(): Record<ArchitectureDecisionDef['ke
   return out
 }
 
-export function formatArchitectureChoicesPrompt(choices?: ArchitectureChoicesMap | null): string {
-  const merged = { ...defaultArchitectureChoices(), ...(choices ?? {}) }
+function resolveChoiceValue(def: ArchitectureDecisionDef, choices?: Record<string, string | undefined> | null): string | undefined {
+  if (!choices) return undefined
+  if (choices[def.canonicalKey]) return choices[def.canonicalKey]
+  if (choices[def.key]) return choices[def.key]
+  for (const alias of def.aliases ?? []) {
+    if (choices[alias]) return choices[alias]
+  }
+  return undefined
+}
+
+export function formatArchitectureChoicesPrompt(choices?: ArchitectureChoicesMap | Record<string, string> | null): string {
+  const defaults = defaultArchitectureChoices()
   const lines: string[] = ['【负责人已拍板锁定的 6 项核心架构选型（必须 100% 严格遵循，严禁私自更换语言/部署/存储/协议！）】']
   for (const def of ARCH_DECISION_CATALOG) {
-    const picked = def.options.find(o => o.value === merged[def.key]) ?? def.options[0]
-    lines.push(`- **${def.title}**：已选【${picked.label}】`)
+    const val = resolveChoiceValue(def, choices as Record<string, string | undefined> | null) ?? defaults[def.key]
+    const picked = def.options.find(o => o.value === val) ?? def.options[0]
+    lines.push(`- **${def.title} (${def.canonicalKey})**：已选【${picked.label}】`)
     lines.push(`  · 实现约束：${picked.implImpact}（延迟：${picked.latencyHint} · 成本/代价：${picked.costHint}；注意规避：${picked.tradeoff}）`)
   }
   return lines.join('\n')
@@ -456,17 +534,22 @@ export function computeArchitectureQualityScore(opts: {
   projectName?: string
   v1Capabilities?: { code: string; title: string; risk_level: string; dimension: string }[]
   boundedContextIds?: string[]
+  profile?: DomainProfileFlags
 }): ArchitectureQualityReport {
   const txt = String(opts.adrContent ?? '')
   const pano = String(opts.panoramaHtml ?? '')
+  const profile = opts.profile ?? {}
+  const hasFrontend = profile.hasFrontend !== false
+  const hasStatefulTx = profile.hasStatefulTx !== false
+  const hasAi = profile.hasAi !== false
   const deductions: string[] = []
   const dims: ArchitectureQualityReport['dimensions'] = []
 
   // 1. 技术栈统一性与无串台污染 (15)
   let s1 = 0
-  const hasStackTable = /技术栈|技术选型|语言|数据库|PostgreSQL|Postgres|SQLite|TypeScript|Node\.js|Go|Python/i.test(txt)
+  const hasStackTable = /技术栈|技术选型|语言|数据库|PostgreSQL|Postgres|SQLite|MySQL|Redis|TypeScript|Node\.js|Go|Rust|Cargo|Python|FastAPI|Gin|CLI|gRPC/i.test(txt)
   if (hasStackTable) s1 += 10
-  else deductions.push('缺少明确的技术栈定标表（前后端/DB/向量/缓存/网关）')
+  else deductions.push('缺少明确的技术栈定标表（运行语言/存储/网关或命令行运行时）')
   const polluted = /bench-vault\/|Bench Vault\s*·\s*多租户/i.test(txt + '\n' + pano) && !/bench-vault/i.test(opts.projectName ?? '')
   if (!polluted) s1 += 5
   else deductions.push('架构文档或全景图存在「Bench Vault」名称串台污染，请清除并替换为真实项目名')
@@ -478,15 +561,16 @@ export function computeArchitectureQualityScore(opts: {
   if (adrCount >= 5) s2 += 12
   else if (adrCount >= 2) s2 += 7
   else deductions.push('ADR 决策记录不足（建议 ≥5 条，明确放弃的重方案与升档阈值）')
-  if (/升档|触发阈值/.test(txt) && /采纳|延后/.test(txt)) s2 += 8
+  if (/升档|触发阈值|scale|threshold|tradeoff/i.test(txt) && /采纳|延后|adopt|reject|defer/i.test(txt)) s2 += 8
   else deductions.push('缺少红队逐条回应表或量化升档触发阈值')
   dims.push({ key: 'adr', label: '红队闭环与规模 ADR', score: s2, max: 20, note: `${adrCount} 条 ADR 引用` })
 
-  // 3. DDD 1:1 映射与完整 SQL DDL 数据模型 (20)
+  // 3. DDD 1:1 映射与数据/结构模型契约 (20)
   let s3 = 0
   const hasDdl = /CREATE TABLE/i.test(txt)
-  if (hasDdl) s3 += 10
-  else deductions.push('缺少核心表 SQL DDL（CREATE TABLE / 主外键 / 复合唯一索引 / tenant_id）')
+  const hasTypedModel = !hasStatefulTx && /\b(?:type|struct|interface|Schema|CREATE TABLE|migration|JSON Schema|Protobuf|CLI flags)\b/i.test(txt)
+  if (hasDdl || hasTypedModel) s3 += 10
+  else deductions.push(hasStatefulTx ? '缺少核心表 SQL DDL（CREATE TABLE / 主外键 / 复合唯一索引 / tenant_id）' : '缺少核心数据/类型 Schema 契约（SQL DDL / Struct / Interface / JSON Schema）')
   const bcs = opts.boundedContextIds ?? []
   const bcHits = bcs.filter(id => txt.includes(id)).length
   if (!bcs.length || bcHits >= Math.ceil(bcs.length * 0.8)) s3 += 10
@@ -494,34 +578,39 @@ export function computeArchitectureQualityScore(opts: {
     s3 += Math.round((bcHits / bcs.length) * 10)
     deductions.push(`DDD 限界上下文映射不完整（仅覆盖 ${bcHits}/${bcs.length} 个 BC）`)
   }
-  dims.push({ key: 'ddl', label: 'DDD 映射与 SQL DDL', score: s3, max: 20, note: hasDdl ? `含 DDL · BC ${bcHits}/${bcs.length || '-'}` : '缺少 SQL DDL' })
+  dims.push({ key: 'ddl', label: hasStatefulTx ? 'DDD 映射与 SQL DDL' : 'DDD 映射与数据 Schema', score: s3, max: 20, note: hasDdl ? `含 DDL · BC ${bcHits}/${bcs.length || '-'}` : hasTypedModel ? `含类型契约 · BC ${bcHits}/${bcs.length || '-'}` : '缺少模型契约' })
 
-  // 4. API 契约与 Mermaid 核心链路时序图 (15)
+  // 4. 接口契约与 Mermaid 核心链路图 (15)
   let s4 = 0
-  const apiHits = (txt.match(/\b(?:GET|POST|PUT|PATCH|DELETE)\s+\/api\/|WebSocket|SSE/gi) ?? []).length
+  const apiHits = (txt.match(/\b(?:GET|POST|PUT|PATCH|DELETE)\s+\/api\/|WebSocket|SSE|gRPC|CLI\s+command|\$[a-z0-9_-]+\s+--/gi) ?? []).length
   if (apiHits >= 4) s4 += 8
   else if (apiHits >= 1) s4 += 4
-  else deductions.push('缺少具体 REST API 路径与 SSE/WebSocket 双工事件契约')
-  const seqCount = (txt.match(/```mermaid[\s\S]*?sequenceDiagram/gi) ?? []).length
+  else deductions.push(hasFrontend ? '缺少具体 REST API 路径与 SSE/WebSocket 双工事件契约' : '缺少具体 API / RPC / CLI 命令接口契约')
+  const diagRe = hasFrontend ? /```mermaid[\s\S]*?sequenceDiagram/gi : /```mermaid[\s\S]*?(?:sequenceDiagram|flowchart|stateDiagram|graph\s)/gi
+  const seqCount = (txt.match(diagRe) ?? []).length
   if (seqCount >= 2) s4 += 7
   else if (seqCount === 1) s4 += 4
-  else deductions.push('缺少核心链路 Mermaid 时序图（建议 ≥2 张：快路径问答 / P13 事务弹窗 / 转人工双工）')
-  dims.push({ key: 'api_seq', label: 'API 契约与链路时序图', score: s4, max: 15, note: `${apiHits} 处接口 · ${seqCount} 张时序图` })
+  else deductions.push('缺少核心链路 Mermaid 图（建议 ≥2 张，覆盖主路径与异常分支）')
+  dims.push({ key: 'api_seq', label: '接口契约与链路时序图', score: s4, max: 15, note: `${apiHits} 处接口 · ${seqCount} 张架构图` })
 
-  // 5. P13 事务安全、延迟账本与不擅自砍 V1 范围 (15)
+  // 5. 事务/韧性安全、性能预算与范围纪律 (15)
   let s5 = 0
-  const hasLatency = /ms/.test(txt) && /TTFT|延迟账本|逐跳/.test(txt)
+  const hasLatency = /\b\d+\s*(?:ms|s)\b|p95|p99|throughput/i.test(txt) && /TTFT|延迟|性能|吞吐|budget|latency|timeout/i.test(txt)
   if (hasLatency) s5 += 5
-  else deductions.push('缺少逐跳 ms 延迟预算账本')
-  const hasP13 = /ActionIntent|idempotency_key|completed_locked/i.test(txt)
-  if (hasP13) s5 += 5
-  else deductions.push('缺少 P13 ActionIntent 挂起状态机与幂等防重契约')
-  const cutV1Illegally = /语音\s*ASR.*全部\s*Non-Goal|ADR-0*\d+.*语音.*延后.*Non-Goal/i.test(txt)
+  else deductions.push('缺少量化延迟或吞吐性能预算（ms/P95/timeout）')
+  const hasSafety = hasStatefulTx
+    ? /ActionIntent|idempotency_key|completed_locked/i.test(txt)
+    : /idempoten|retry|backoff|graceful|timeout|exit\s*code|rate[_-]?limit|circuit|fail[_-]?fast/i.test(txt)
+  if (hasSafety) s5 += 5
+  else deductions.push(hasStatefulTx ? '缺少 P13 ActionIntent 挂起状态机与幂等防重契约' : '缺少失败重试、超时熔断、优雅退出或幂等保护策略')
+  const cutV1Illegally = hasAi
+    ? /语音\s*ASR.*全部\s*Non-Goal|ADR-0*\d+.*语音.*延后.*Non-Goal/i.test(txt)
+    : /ADR-0*\d+.*V1核心.*全部\s*Non-Goal/i.test(txt)
   if (!cutV1Illegally) s5 += 5
   else deductions.push('架构文档擅自将 Stage 1 已锁定的 V1 能力砍为 Non-Goal V2，需给出 MVP 轻量实现方案')
-  dims.push({ key: 'safety', label: '延迟账本与 P13 事务安全', score: s5, max: 15, note: hasLatency && hasP13 ? '延迟与幂等完备' : '待补延迟/幂等' })
+  dims.push({ key: 'safety', label: hasStatefulTx ? '延迟账本与 P13 事务安全' : '性能预算与韧性边界', score: s5, max: 15, note: hasLatency && hasSafety ? '预算与安全完备' : '待补预算/安全边界' })
 
-  // 6. 5 层商用交互架构全景图质量 (15)
+  // 6. 可视化交互架构全景图质量 (15；非前端/CLI 项目可使用文本内富 Mermaid 拓扑代替浏览器全景 HTML)
   let s6 = 0
   if (opts.hasPanorama) {
     s6 += 8
@@ -531,10 +620,12 @@ export function computeArchitectureQualityScore(opts: {
       s6 += 3
       deductions.push('5 层架构全景图钻取抽屉信息偏简略，建议补充真实 API 路径、表名与 ADR 映射')
     }
+  } else if (!hasFrontend && /```mermaid[\s\S]*?(?:flowchart|graph|sequenceDiagram)/i.test(txt) && txt.length >= 400) {
+    s6 += 15
   } else {
-    deductions.push('尚未生成 5 层可点击钻取商用架构全景图')
+    deductions.push(hasFrontend ? '尚未生成 5 层可点击钻取商用架构全景图' : '缺少可审计系统拓扑图（Mermaid flowchart/sequenceDiagram）')
   }
-  dims.push({ key: 'pano', label: '5 层商用交互全景图', score: s6, max: 15, note: opts.hasPanorama ? `${Math.round(pano.length / 1024)} KB` : '未生成' })
+  dims.push({ key: 'pano', label: hasFrontend ? '5 层商用交互全景图' : '系统组件拓扑图', score: s6, max: 15, note: opts.hasPanorama ? `${Math.round(pano.length / 1024)} KB` : (!hasFrontend && s6 === 15 ? '内联拓扑图' : '未生成') })
 
   const totalScore = dims.reduce((a, d) => a + d.score, 0)
   const grade: 'A' | 'B' | 'C' = totalScore >= 85 ? 'A' : totalScore >= 70 ? 'B' : 'C'
@@ -1362,6 +1453,118 @@ export function extractPrototypeManifest(
   }
 }
 
+type SupportedSliceEcosystem = 'node' | 'typescript' | 'python' | 'go' | 'rust' | 'cli'
+
+function resolveStackSliceSpec(
+  ecosystem: SupportedSliceEcosystem,
+  hasFrontend: boolean,
+  usNum: number,
+  wPrefix: string,
+) {
+  if (!hasFrontend) {
+    if (ecosystem === 'go') {
+      return {
+        foundationFiles: ['go.mod', 'cmd/server/main.go', 'internal/config/config.go', 'internal/store/store.go'],
+        fullFiles: [`internal/handlers/s${usNum}.go`, `internal/domain/s${usNum}.go`, 'cmd/server/main.go'],
+        domainFiles: [`internal/domain/${wPrefix}s${usNum}.go`, 'internal/store/store.go'],
+        guardFiles: [`internal/guards/${wPrefix}s${usNum}.go`, `internal/handlers/${wPrefix}s${usNum}.go`, 'cmd/server/main.go'],
+        edgeFiles: [`internal/routes/${wPrefix}s${usNum}_io.go`, 'cmd/server/main.go'],
+        verifyHint: 'gofmt -e && go test ./...',
+        testPath: (prefix: string, idx: number, slug: string) =>
+          `test/${prefix}_${String(idx + 1).padStart(2, '0')}_${slug.replace(/-/g, '_')}_test.go`,
+      }
+    }
+    if (ecosystem === 'python') {
+      return {
+        foundationFiles: ['pyproject.toml', 'app/main.py', 'app/config.py', 'app/store.py'],
+        fullFiles: [`app/routers/s${usNum}.py`, `app/services/s${usNum}.py`, 'app/main.py'],
+        domainFiles: [`app/services/${wPrefix}s${usNum}.py`, 'app/store.py'],
+        guardFiles: [`app/guards/${wPrefix}s${usNum}.py`, `app/routers/${wPrefix}s${usNum}.py`, 'app/main.py'],
+        edgeFiles: [`app/schemas/${wPrefix}s${usNum}.py`, 'app/main.py'],
+        verifyHint: 'python3 -m py_compile app/main.py && pytest',
+        testPath: (prefix: string, idx: number, slug: string) =>
+          `test/test_${prefix.replace(/-/g, '_')}_${String(idx + 1).padStart(2, '0')}_${slug.replace(/-/g, '_')}.py`,
+      }
+    }
+    if (ecosystem === 'rust') {
+      return {
+        foundationFiles: ['Cargo.toml', 'src/main.rs', 'src/config.rs', 'src/lib.rs'],
+        fullFiles: [`src/handlers/s${usNum}.rs`, `src/domain/s${usNum}.rs`, 'src/lib.rs'],
+        domainFiles: [`src/domain/${wPrefix}s${usNum}.rs`, 'src/lib.rs'],
+        guardFiles: [`src/guards/${wPrefix}s${usNum}.rs`, `src/handlers/${wPrefix}s${usNum}.rs`, 'src/main.rs'],
+        edgeFiles: [`src/routes/${wPrefix}s${usNum}.rs`, 'src/main.rs'],
+        verifyHint: 'cargo check && cargo test',
+        testPath: (prefix: string, idx: number, slug: string) =>
+          `tests/${prefix.replace(/-/g, '_')}_${String(idx + 1).padStart(2, '0')}_${slug.replace(/-/g, '_')}.rs`,
+      }
+    }
+    if (ecosystem === 'cli') {
+      return {
+        foundationFiles: ['package.json', 'src/cli.mjs', 'src/config.mjs', 'src/core/index.mjs'],
+        fullFiles: [`src/commands/s${usNum}.mjs`, `src/core/s${usNum}.mjs`, 'src/cli.mjs'],
+        domainFiles: [`src/core/${wPrefix}s${usNum}.mjs`, 'src/config.mjs'],
+        guardFiles: [`src/guards/${wPrefix}s${usNum}.mjs`, `src/commands/${wPrefix}s${usNum}.mjs`, 'src/cli.mjs'],
+        edgeFiles: [`src/commands/${wPrefix}s${usNum}-io.mjs`, 'src/cli.mjs'],
+        verifyHint: 'node --check src/cli.mjs',
+        testPath: (prefix: string, idx: number, slug: string) =>
+          `test/${prefix}-${String(idx + 1).padStart(2, '0')}-${slug}.test.mjs`,
+      }
+    }
+    const ext = ecosystem === 'typescript' ? 'ts' : 'mjs'
+    return {
+      foundationFiles: ['package.json', `src/config.${ext}`, `src/store.${ext}`, `src/server.${ext}`],
+      fullFiles: [`src/routes/s${usNum}.${ext}`, `src/services/s${usNum}.${ext}`, `src/server.${ext}`],
+      domainFiles: [`src/domains/${wPrefix}s${usNum}-engine.${ext}`, `src/store.${ext}`],
+      guardFiles: [`src/guards/${wPrefix}s${usNum}-guards.${ext}`, `src/routes/${wPrefix}s${usNum}.${ext}`, `src/server.${ext}`],
+      edgeFiles: [`src/routes/${wPrefix}s${usNum}-io.${ext}`, `src/server.${ext}`],
+      verifyHint: ext === 'ts' ? 'npx tsc --noEmit' : 'node --check src/server.mjs',
+      testPath: (prefix: string, idx: number, slug: string) =>
+        `test/${prefix}-${String(idx + 1).padStart(2, '0')}-${slug}.test.${ext === 'ts' ? 'ts' : 'mjs'}`,
+    }
+  }
+
+  return {
+    foundationFiles: [
+      'package.json',
+      'src/db.mjs',
+      'src/seed.mjs',
+      'src/security/index.mjs',
+      'src/gateway/index.mjs',
+      'src/routes-foundation.mjs',
+      'src/server.mjs',
+      'public/index.html',
+      'public/style.css',
+      'public/app.js',
+    ],
+    fullFiles: [
+      `src/routes-us${usNum}.mjs`,
+      `public/portal-us${usNum}.js`,
+      'src/server.mjs',
+      'public/index.html',
+      'public/style.css',
+    ],
+    domainFiles: [
+      `src/domains/${wPrefix}us${usNum}-engine.mjs`,
+      'src/db.mjs',
+      'src/seed.mjs',
+    ],
+    guardFiles: [
+      `src/guards/${wPrefix}us${usNum}-guards.mjs`,
+      `src/routes-${wPrefix}us${usNum}.mjs`,
+      'src/server.mjs',
+    ],
+    edgeFiles: [
+      `public/cards/${wPrefix}cards-us${usNum}.js`,
+      `public/portal-us${usNum}.js`,
+      'public/index.html',
+      'public/style.css',
+    ],
+    verifyHint: 'node --check src/server.mjs',
+    testPath: (prefix: string, idx: number, slug: string) =>
+      `test/${prefix}-${String(idx + 1).padStart(2, '0')}-${slug}.test.mjs`,
+  }
+}
+
 export function planVerticalStorySlices(
   masterFlow: ArchFlowSpec | null | undefined,
   capabilities: { code: string; title: string; description?: string; portal?: string; risk_level?: string; tier?: string }[],
@@ -1369,6 +1572,10 @@ export function planVerticalStorySlices(
   opts: {
     repoId?: string
     isZeroDep?: boolean
+    ecosystem?: SupportedSliceEcosystem
+    hasFrontend?: boolean
+    hasStatefulTx?: boolean
+    hasAi?: boolean
     prototypeHtml?: string | null
     prototypeTitle?: string | null
     interactionSpec?: string | null
@@ -1386,6 +1593,7 @@ export function planVerticalStorySlices(
   if (nodes.length < 3) return null
 
   const repoId = opts.repoId || 'app'
+  const ecosystem: SupportedSliceEcosystem = opts.ecosystem ?? (opts.isZeroDep === false ? 'typescript' : 'node')
   const isZeroDep = opts.isZeroDep !== false
   const waveNumber = Math.max(1, Number(opts.waveNumber || 1))
   const isIncrementalWave = waveNumber > 1
@@ -1400,6 +1608,20 @@ export function planVerticalStorySlices(
   const l2Nodes = nodes.filter(n => String(n.lane || '').toUpperCase() === 'L2')
   const l3Nodes = nodes.filter(n => String(n.lane || '').toUpperCase() === 'L3')
   const l1Nodes = nodes.filter(n => String(n.lane || '').toUpperCase() === 'L1')
+
+  const hasFrontend = opts.hasFrontend !== undefined
+    ? opts.hasFrontend
+    : !['go', 'python', 'rust', 'cli'].includes(ecosystem) || Boolean(opts.prototypeHtml) || l1Nodes.length > 0
+  const hasStatefulTx = opts.hasStatefulTx !== undefined
+    ? opts.hasStatefulTx
+    : nodes.some(n => n.kind === 'tx' || n.kind === 'risk') ||
+      features.some(f => /支付|退款|订单|库存|事务|action_token|version|409/i.test(`${f.title} ${f.acceptance}`))
+  const hasAi = opts.hasAi !== undefined
+    ? opts.hasAi
+    : capabilities.some(c => /ai|rag|llm|agent|模型|问答|智能|检索/i.test(`${c.title} ${c.description || ''}`)) ||
+      nodes.some(n => /ai|rag|llm|agent|模型|检索/i.test(`${n.title} ${n.subtitle || ''}`))
+  const domainCorpus = `${capabilities.map(c => c.title).join(' ')} ${nodes.map(n => n.title).join(' ')} ${features.map(f => f.title).join(' ')}`
+  const hasSearchIndex = /fts5|bm25|倒排|全文检索|pgvector|qdrant|elasticsearch|知识库/i.test(domainCorpus)
 
   // Topological sort inside L3
   const l3Ids = new Set(l3Nodes.map(n => n.id))
@@ -1490,7 +1712,7 @@ export function planVerticalStorySlices(
     storyDomainNodes[bestIdx].push(dn)
   }
 
-  const allPortalIds = storyPortals.map(sp => sp.portalId)
+  const allPortalIds = hasFrontend ? storyPortals.map(sp => sp.portalId) : []
 
   // Pre-match features across Foundation (index 0) and Story Portals (1..M) BEFORE deciding sub-slice decomposition!
   const foundNodes = [...l4Nodes, ...l2Nodes]
@@ -1550,40 +1772,48 @@ export function planVerticalStorySlices(
   const storyComplexityReport: StoryComplexityItem[] = []
   let anySubSliced = false
 
-  // Wave 1 starts with Slice 1: Foundation + Out-of-the-Box Scale/FTS5 Seed Data + Multi-Portal App Shell
+  // Wave 1 starts with Slice 1: Foundation (+ seed data & portal shell only when applicable)
   // Wave 2+ skips recreating Foundation from scratch (inherits Wave N-1 released baseline + locked regression tests!)
+  const foundLayout = resolveStackSliceSpec(ecosystem, hasFrontend, 1, '')
   if (!isIncrementalWave) {
+    const foundationUiAnchors = hasFrontend
+      ? [
+          `多端桌面顶栏 Tab 导航切换器（必须显式渲染 ${storyPortals.map(p => `[data-portal="${p.portalId}"]「${p.portalTitle}」`).join('、')} 按钮及对应 [data-portal-panel] 容器）`,
+          '当前租户与多角色视角快速切换栏（启动自动选中默认开箱种子租户，支持 renderRoleSwitcher 多角色体验与真实后端 RBAC 鉴权）',
+          ...(hasAi ? ['P15 顶部执行来源透明状态徽章（诚实披露真实网关、缓存命中或已挂牌沙箱降级通道）'] : []),
+          '严禁在主画布渲染“鉴权演示 / 演示 401 与 200 拓扑字段 / 接口自测调试台”等研发脚手架表单',
+        ]
+      : [
+          `[${ecosystem.toUpperCase()} Headless] 纯后端/CLI 运行时入口与健康探针（GET /api/health 或 CLI --help/--version），无前端门户依赖`,
+        ]
+    const foundationSeedReqs = hasFrontend
+      ? [
+          '空库首次启动（且 process.env.HARNESS_DISABLE_SEED !== "1"）自动执行 src/seed.mjs 幂等灌入多品类饱满开箱业务种子',
+          hasStatefulTx
+            ? '预置 1 个默认活跃示范租户 + 多角色演示账号，核心状态表包含 version INTEGER NOT NULL DEFAULT 1 乐观锁列'
+            : '预置示范租户与多角色基础账号，支持开箱即用主流程',
+          ...(hasSearchIndex
+            ? ['预置 ≥8 条多分类真实业务知识文档/主数据记录并同步建立 SQLite FTS5 原生倒排检索索引（打开首屏即可直接 BM25 检索命中）']
+            : []),
+          '预置多状态示范业务记录，首屏打开即饱满可交互',
+        ]
+      : [
+          `配置校验、健康检查与核心数据结构初始化（环境变量缺失时快速显式报错，支持确定性独立测试）`,
+          ...(hasSearchIndex ? ['支持确定性检索索引初始化与可重复测试夹具'] : []),
+        ]
+
     buckets.push({
       slug: 'foundation-shell',
       storyCode: 'FOUNDATION',
       usNum: 0,
       subSliceRole: 'foundation',
-      title: '数据底座、原生倒排索引/开箱业务种子与多端应用导航壳层',
+      title: hasFrontend
+        ? '数据底座、开箱业务种子与多端应用导航壳层'
+        : `${ecosystem.toUpperCase()} 工程底座、配置校验与核心数据通道`,
       nodes: foundNodes.length ? foundNodes : nodes.slice(-1),
-      ownedFiles: [
-        'package.json',
-        'src/db.mjs',
-        'src/seed.mjs',
-        'src/security/index.mjs',
-        'src/gateway/index.mjs',
-        'src/routes-foundation.mjs',
-        'src/server.mjs',
-        'public/index.html',
-        'public/style.css',
-        'public/app.js',
-      ],
-      uiAnchors: [
-        `多端桌面顶栏 Tab 导航切换器（必须显式渲染 ${storyPortals.map(p => `[data-portal="${p.portalId}"]「${p.portalTitle}」`).join('、')} 按钮及对应 [data-portal-panel] 容器）`,
-        '当前租户与多角色视角快速切换栏（启动自动选中默认开箱种子租户，支持 renderRoleSwitcher 多角色体验与真实后端 RBAC 鉴权）',
-        'P15 顶部执行来源透明状态徽章（诚实披露真实网关、缓存命中或已挂牌沙箱降级通道）',
-        '严禁在主画布渲染“鉴权演示 / 演示 401 与 200 拓扑字段 / 接口自测调试台”等研发脚手架表单',
-      ],
-      seedRequirements: [
-        '空库首次启动（且 process.env.HARNESS_DISABLE_SEED !== "1"）自动执行 src/seed.mjs 幂等灌入多品类饱满开箱业务种子',
-        '预置 1 个默认活跃示范租户 + 多角色演示账号（端用户 / 一线坐席或经办 / 运营主管），核心状态表包含 version INTEGER NOT NULL DEFAULT 1 乐观锁列',
-        '预置 ≥8 条多分类真实业务知识文档/主数据记录并同步建立 SQLite FTS5 原生倒排检索索引（或双模全文索引，打开首屏即可直接 BM25 检索命中）',
-        '预置 ≥3 条不同生命周期状态（正常进行中 / 待二次确认 / 已熔断待接管）的示范业务会话或单据，首屏打开即饱满可交互',
-      ],
+      ownedFiles: foundLayout.foundationFiles,
+      uiAnchors: foundationUiAnchors,
+      seedRequirements: foundationSeedReqs,
       requiredPortalIds: allPortalIds,
       featureIds: foundationFeatureIds,
       isFoundation: true,
@@ -1632,9 +1862,10 @@ export function planVerticalStorySlices(
       return
     }
 
-    const cumulativePortals = storyPortals.slice(0, usNum).map(p => p.portalId)
-    const reqPortals = allPortalIds.length ? allPortalIds : cumulativePortals
+    const cumulativePortals = hasFrontend ? storyPortals.slice(0, usNum).map(p => p.portalId) : []
+    const reqPortals = hasFrontend ? (allPortalIds.length ? allPortalIds : cumulativePortals) : []
     const wPrefix = isIncrementalWave ? `w${waveNumber}-` : ''
+    const stackSpec = resolveStackSliceSpec(ecosystem, hasFrontend, usNum, wPrefix)
 
     if (subSliceCount === 1) {
       storyComplexityReport.push({
@@ -1652,21 +1883,17 @@ export function planVerticalStorySlices(
         storyCode: baseStoryCode,
         usNum,
         subSliceRole: 'full_vertical',
-        title: `[${baseStoryCode}] ${sp.portalTitle}全栈垂直闭环（后端 API + 原型级界面还原）`,
-        portalId: sp.portalId,
-        portalTitle: sp.portalTitle,
+        title: hasFrontend
+          ? `[${baseStoryCode}] ${sp.portalTitle}全栈垂直闭环（后端 API + 原型级界面还原）`
+          : `[${baseStoryCode}] ${sp.portalTitle}核心能力垂直交付（${ecosystem.toUpperCase()}）`,
+        portalId: hasFrontend ? sp.portalId : undefined,
+        portalTitle: hasFrontend ? sp.portalTitle : sp.portalTitle,
         nodes: combinedNodes,
-        ownedFiles: [
-          `src/routes-us${usNum}.mjs`,
-          `public/portal-us${usNum}.js`,
-          'src/server.mjs',
-          'public/index.html',
-          'public/style.css',
-        ],
-        uiAnchors: sp.uiAnchors,
-        seedRequirements: [
-          `[${baseStoryCode}] 门户首屏自动拉取并渲染 src/seed.mjs 预置的真实业务种子数据，支持即开即用完整交互闭环`,
-        ],
+        ownedFiles: stackSpec.fullFiles,
+        uiAnchors: hasFrontend ? sp.uiAnchors : [],
+        seedRequirements: hasFrontend
+          ? [`[${baseStoryCode}] 门户首屏自动拉取并渲染 src/seed.mjs 预置的真实业务种子数据，支持即开即用完整交互闭环`]
+          : [`[${baseStoryCode}] 完整实现 ${sp.portalTitle} 的真实逻辑、输入校验与可测边界返回码`],
         requiredPortalIds: reqPortals,
         featureIds: sFeats.map(f => f.id),
       })
@@ -1693,44 +1920,47 @@ export function planVerticalStorySlices(
         storyCode: code1,
         usNum,
         subSliceRole: 'domain_and_guards',
-        title: `[${code1}] ${sp.portalTitle} · 领域内核、前置防幻觉/熔断状态机卫兵与乐观锁 API`,
-        portalId: sp.portalId,
+        title: hasStatefulTx || hasAi
+          ? `[${code1}] ${sp.portalTitle} · 领域内核、前置防幻觉/熔断状态机卫兵与乐观锁 API`
+          : `[${code1}] ${sp.portalTitle} · 领域逻辑内核与边界校验卫兵`,
+        portalId: hasFrontend ? sp.portalId : undefined,
         portalTitle: sp.portalTitle,
         nodes: dNodes.length ? dNodes : combinedNodes,
         ownedFiles: [
-          `src/domains/${wPrefix}us${usNum}-engine.mjs`,
-          `src/guards/${wPrefix}us${usNum}-guards.mjs`,
-          `src/routes-${wPrefix}us${usNum}.mjs`,
-          'src/server.mjs',
+          ...stackSpec.domainFiles.slice(0, 1),
+          ...stackSpec.guardFiles,
         ],
         uiAnchors: [],
         seedRequirements: [
-          `[${code1}] 领域引擎支持前置 DB 实体存在性核验（虚构 ID 零幻觉拒答）、unresolved_streak >= 2 自动升级熔断、version 乐观锁 (409 Conflict) 及结构化 cards 富卡片响应载荷`,
+          hasStatefulTx || hasAi
+            ? `[${code1}] 领域引擎支持前置 DB 实体存在性核验（虚构 ID 零幻觉拒答）、unresolved_streak >= 2 自动升级熔断、version 乐观锁 (409 Conflict) 及结构化 cards 富卡片响应载荷`
+            : `[${code1}] 领域内核与前置参数/权限校验卫兵，覆盖非法输入拒绝与并发边界保护`,
         ],
         requiredPortalIds: reqPortals,
         featureIds: sFeats.slice(0, halfFeat).map(f => f.id),
       })
       buckets.push({
-        slug: `${wPrefix}us${usNum}-2-${sp.portalId}-portal-cards`,
+        slug: `${wPrefix}us${usNum}-2-${sp.portalId}-${hasFrontend ? 'portal-cards' : 'io-contract'}`,
         storyCode: code2,
         usNum,
-        subSliceRole: 'portal_and_rich_cards',
-        title: `[${code2}] ${sp.portalTitle} · 宿主业务场景、生成式富业务卡片 (renderRichCard) 与微交互闭环`,
-        portalId: sp.portalId,
+        subSliceRole: hasFrontend ? 'portal_and_rich_cards' : 'guards_and_routes',
+        title: hasFrontend
+          ? `[${code2}] ${sp.portalTitle} · 宿主业务场景、生成式富业务卡片 (renderRichCard) 与微交互闭环`
+          : `[${code2}] ${sp.portalTitle} · 接口契约/输出序列化与集成闭环`,
+        portalId: hasFrontend ? sp.portalId : undefined,
         portalTitle: sp.portalTitle,
         nodes: sp.archNodes.length ? sp.archNodes : combinedNodes.slice(0, 1),
-        ownedFiles: [
-          `public/cards/${wPrefix}cards-us${usNum}.js`,
-          `public/portal-us${usNum}.js`,
-          'public/index.html',
-          'public/style.css',
-        ],
-        uiAnchors: [
-          ...sp.uiAnchors,
-          '接入 /ui-kit/ui-kit.js 的 renderRichCard(card) 与 renderSafeMarkdown()，将实体核验、actionToken 二次确认、步骤排障与 Trace 耗时条渲染为结构化精工富业务卡片',
-        ],
+        ownedFiles: stackSpec.edgeFiles,
+        uiAnchors: hasFrontend
+          ? [
+              ...sp.uiAnchors,
+              '接入 /ui-kit/ui-kit.js 的 renderRichCard(card) 与 renderSafeMarkdown()，将实体核验、actionToken 二次确认、步骤排障与 Trace 耗时条渲染为结构化精工富业务卡片',
+            ]
+          : [],
         seedRequirements: [
-          `[${code2}] 在 [data-portal-panel="${sp.portalId}"] 首屏即刻呈现开箱业务种子与富业务卡片交互，零裸露 **Markdown** 星号`,
+          hasFrontend
+            ? `[${code2}] 在 [data-portal-panel="${sp.portalId}"] 首屏即刻呈现开箱业务种子与富业务卡片交互，零裸露 **Markdown** 星号`
+            : `[${code2}] 输出确定性结构化响应/exit code 与异常信封，集成验证完整闭环`,
         ],
         requiredPortalIds: reqPortals,
         featureIds: sFeats.slice(halfFeat).map(f => f.id),
@@ -1738,7 +1968,7 @@ export function planVerticalStorySlices(
       return
     }
 
-    // 3-Way Enterprise Deep Sub-Slicing (Domain & FTS5/Scale Core -> Stateful Guards & Optimistic Lock Routes -> Host Portal & Generative Rich Cards)
+    // 3-Way Enterprise Deep Sub-Slicing (Domain Core -> Guards & Routes -> Portal Cards / Integration Surface)
     const code1 = `${baseStoryCode}.1`
     const code2 = `${baseStoryCode}.2`
     const code3 = `${baseStoryCode}.3`
@@ -1759,18 +1989,18 @@ export function planVerticalStorySlices(
       storyCode: code1,
       usNum,
       subSliceRole: 'domain_core',
-      title: `[${code1}] ${sp.portalTitle} · 领域数据内核、原生 FTS5/倒排检索与规模种子引擎`,
-      portalId: sp.portalId,
+      title: hasSearchIndex || hasFrontend
+        ? `[${code1}] ${sp.portalTitle} · 领域数据内核、原生 FTS5/倒排检索与规模种子引擎`
+        : `[${code1}] ${sp.portalTitle} · 领域核心算法与存储引擎`,
+      portalId: hasFrontend ? sp.portalId : undefined,
       portalTitle: sp.portalTitle,
       nodes: dNodes.slice(0, midNodes),
-      ownedFiles: [
-        `src/domains/${wPrefix}us${usNum}-engine.mjs`,
-        'src/db.mjs',
-        'src/seed.mjs',
-      ],
+      ownedFiles: stackSpec.domainFiles,
       uiAnchors: [],
       seedRequirements: [
-        `[${code1}] 建立高内聚领域内核（src/domains/${wPrefix}us${usNum}-engine.mjs），封装原生 SQLite FTS5 BM25 检索/聚合查询与程序化多分类种子数据`,
+        hasSearchIndex || hasFrontend
+          ? `[${code1}] 建立高内聚领域内核（${stackSpec.domainFiles[0]}），封装原生 SQLite FTS5 BM25 检索/聚合查询与程序化多分类种子数据`
+          : `[${code1}] 在 ${stackSpec.domainFiles[0]} 建立高内聚核心领域模块，保持函数边界清晰可单测`,
       ],
       requiredPortalIds: reqPortals,
       featureIds: sFeats.slice(0, third).map(f => f.id),
@@ -1780,43 +2010,44 @@ export function planVerticalStorySlices(
       storyCode: code2,
       usNum,
       subSliceRole: 'guards_and_routes',
-      title: `[${code2}] ${sp.portalTitle} · 前置防幻觉卫兵、连续未决熔断状态机、乐观锁与 HTTP 路由`,
-      portalId: sp.portalId,
+      title: hasStatefulTx || hasAi
+        ? `[${code2}] ${sp.portalTitle} · 前置防幻觉卫兵、连续未决熔断状态机、乐观锁与 HTTP 路由`
+        : `[${code2}] ${sp.portalTitle} · 安全边界卫兵、幂等控制与路由分发`,
+      portalId: hasFrontend ? sp.portalId : undefined,
       portalTitle: sp.portalTitle,
       nodes: dNodes.slice(midNodes).length ? dNodes.slice(midNodes) : dNodes,
-      ownedFiles: [
-        `src/guards/${wPrefix}us${usNum}-guards.mjs`,
-        `src/routes-${wPrefix}us${usNum}.mjs`,
-        'src/server.mjs',
-      ],
+      ownedFiles: stackSpec.guardFiles,
       uiAnchors: [],
       seedRequirements: [
-        `[${code2}] 前置 <2ms 实体查库防幻觉拦截、unresolved_streak >= 2 熔断升级、action_token 两步幂等确认与 version 乐观锁 (409 Conflict)，并在响应输出结构化 cards 富卡片数组`,
+        hasStatefulTx || hasAi
+          ? `[${code2}] 前置 <2ms 实体查库防幻觉拦截、unresolved_streak >= 2 熔断升级、action_token 两步幂等确认与 version 乐观锁 (409 Conflict)，并在响应输出结构化 cards 富卡片数组`
+          : `[${code2}] 严格执行边界参数校验、越权拦截 (403) 与幂等/重试防护`,
       ],
       requiredPortalIds: reqPortals,
       featureIds: sFeats.slice(third, third * 2).map(f => f.id),
     })
     buckets.push({
-      slug: `${wPrefix}us${usNum}-3-${sp.portalId}-portal-cards`,
+      slug: `${wPrefix}us${usNum}-3-${sp.portalId}-${hasFrontend ? 'portal-cards' : 'surface-integration'}`,
       storyCode: code3,
       usNum,
-      subSliceRole: 'portal_and_rich_cards',
-      title: `[${code3}] ${sp.portalTitle} · 宿主业务场景、生成式富业务卡片与端到端微交互`,
-      portalId: sp.portalId,
+      subSliceRole: hasFrontend ? 'portal_and_rich_cards' : 'full_vertical',
+      title: hasFrontend
+        ? `[${code3}] ${sp.portalTitle} · 宿主业务场景、生成式富业务卡片与端到端微交互`
+        : `[${code3}] ${sp.portalTitle} · 外部契约集成与全链路健壮性收口`,
+      portalId: hasFrontend ? sp.portalId : undefined,
       portalTitle: sp.portalTitle,
       nodes: sp.archNodes.length ? sp.archNodes : combinedNodes.slice(0, 1),
-      ownedFiles: [
-        `public/cards/${wPrefix}cards-us${usNum}.js`,
-        `public/portal-us${usNum}.js`,
-        'public/index.html',
-        'public/style.css',
-      ],
-      uiAnchors: [
-        ...sp.uiAnchors,
-        '调用 /ui-kit/ui-kit.js 预置的 renderRichCard(card) 渲染实体核验卡、带 actionToken 的二次确认卡、步骤诊断卡与链路耗时条，调用 renderSafeMarkdown() 消除裸露星号',
-      ],
+      ownedFiles: stackSpec.edgeFiles,
+      uiAnchors: hasFrontend
+        ? [
+            ...sp.uiAnchors,
+            '调用 /ui-kit/ui-kit.js 预置的 renderRichCard(card) 渲染实体核验卡、带 actionToken 的二次确认卡、步骤诊断卡与链路耗时条，调用 renderSafeMarkdown() 消除裸露星号',
+          ]
+        : [],
       seedRequirements: [
-        `[${code3}] 在 [data-portal-panel="${sp.portalId}"] 完整还原宿主业务场景与富卡片实时联动`,
+        hasFrontend
+          ? `[${code3}] 在 [data-portal-panel="${sp.portalId}"] 完整还原宿主业务场景与富卡片实时联动`
+          : `[${code3}] 完成端到端接口/命令行调用闭环与超时/故障注入恢复验证`,
       ],
       requiredPortalIds: reqPortals,
       featureIds: sFeats.slice(third * 2).map(f => f.id),
@@ -1829,7 +2060,7 @@ export function planVerticalStorySlices(
 
   const deepMode = anySubSliced || isIncrementalWave || Boolean(opts.referenceBlueprintSummary)
   const testPrefix = isIncrementalWave ? `wave${waveNumber}-slice` : 'slice'
-  const waveNewTestFiles = buckets.map((b, i) => `test/${testPrefix}-${String(i + 1).padStart(2, '0')}-${b.slug}.test.mjs`)
+  const waveNewTestFiles = buckets.map((b, i) => resolveStackSliceSpec(ecosystem, hasFrontend, 1, '').testPath(testPrefix, i, b.slug))
   const allSliceTestFiles = waveNewTestFiles
 
   const buildMilestones: import('./contracts.ts').MilestoneSpec[] = buckets.map((b, idx) => {
@@ -1846,42 +2077,53 @@ export function planVerticalStorySlices(
       capabilityCodes.some(code => capByCode.get(code)?.risk_level === 'L2')
 
     const qaPolicy: import('./contracts.ts').MilestoneQaPolicy = b.isFinal
-      ? 'full_cdp_and_cold_qa'
+      ? (hasFrontend ? 'full_cdp_and_cold_qa' : 'high_risk_regression')
       : hasHighRiskL2
       ? 'high_risk_regression'
       : 'prefix_regression'
 
     const qaPolicyLabel = b.isFinal
-      ? `🌐 双阶段终局总审：全量 ${allSliceTestFiles.length} 套 API+UI 双轨测试 + Chrome CDP 多端点击冒烟 + 独立 QA 原型还原度终审`
-      : `⚡ 垂直故事双轨回归：累进跑 slice-01..0${order}（同时验后端真接口 + 前端门户脚本 + 反调试页门禁）`
+      ? (hasFrontend
+          ? `🌐 双阶段终局总审：全量 ${allSliceTestFiles.length} 套 API+UI 双轨测试 + Chrome CDP 多端点击冒烟 + 独立 QA 原型还原度终审`
+          : `🔍 无界面终局总审：全量 ${allSliceTestFiles.length} 套后端/CLI 回归契约测试 + 独立 QA 边界校验终审`)
+      : `⚡ 垂直故事回归：累进跑 ${cumulativeTestFiles.slice(0, 2).join('..')}${order > 2 ? `+${order - 2}` : ''}（验证接口契约、权限与状态机边界）`
 
     const nodeSpecLines = b.nodes.map(n =>
       `- [${n.id} · ${n.lane}] ${n.title}：${n.subtitle || ''}｜接口：${(n.apis || []).join(', ') || '按 M1 契约'}｜表：${(n.tables || []).join(', ') || '-'}`
     ).join('\n')
 
-    const designRefBlock = manifest.hasPrototype
-      ? `【上游原型与交互规格事实源（必读）】只读目录 \`_upstream/design-specs/\` 已挂载 \`01-prd.md\`、\`01-interaction-spec.md\`、\`01-prototype.html\`（Sora 高保真原型完整源码）与 \`03-tasks.md\`。前端实现必须直接继承原型的视觉层次、CSS Token（${manifest.cssTokens.slice(0, 5).join('; ') || '#2563EB 工业蓝'}）与微交互细节，严禁另起炉灶写成简陋表单或接口调试页！`
+    const designRefBlock = !hasFrontend
+      ? `【无前端/API/CLI 架构事实源】只读目录 \`_upstream/design-specs/\` 已挂载 \`01-prd.md\` 与 \`03-tasks.md\`，严格按 ${ecosystem.toUpperCase()} 栈惯用法实现，严禁生造多余 HTML 门户或控制台调试表单。`
+      : manifest.hasPrototype
+      ? `【上游原型与交互规格事实源（必读）】只读目录 \`_upstream/design-specs/\` 已挂载 \`01-prd.md\`、\`01-interaction-spec.md\`、\`01-prototype.html\`（高保真原型完整源码）与 \`03-tasks.md\`。前端实现必须直接继承原型的视觉层次、CSS Token（${manifest.cssTokens.slice(0, 5).join('; ') || '#2563EB 工业蓝'}）与微交互细节，严禁另起炉灶写成简陋表单或接口调试页！`
       : `【上游设计事实源】请对齐 \`_upstream/design-specs/\` 中的 PRD、交互规格与 \`03-tasks.md\` 实施计划，采用克制工业蓝 #2563EB 高密度工作台风格，严禁把界面写成接口自测调试台！`
 
-    const roleInstructions = b.isFoundation
+    const roleInstructions = !hasFrontend
       ? [
-          `【S1 底座 + 原生倒排索引种子 + 多端应用壳层硬要求】`,
-          `1) 存储与安全：实现 src/db.mjs（SQLite WAL 全量核心表 + FTS5 全文倒排索引虚拟表 + 核心状态表 version INTEGER DEFAULT 1 乐观锁列）、src/security/index.mjs（scrypt + HMAC + audit）、src/gateway/index.mjs（req.body 解析、X-Trace-Id、滑动限流、Bearer 鉴权提取）与 GET /api/health P15 依赖挂牌；`,
+          `【${b.storyCode} · ${ecosystem.toUpperCase()} 后端/CLI 模块交付硬要求】`,
+          `1) 聚焦本切片文件 ${b.ownedFiles.join('、')}，遵循 ${ecosystem.toUpperCase()} 习惯分层与错误显式返回，保持与前序切片 100% 兼容；`,
+          `2) 核心边界：${b.seedRequirements.join('；')}；`,
+          `3) 运行 ${foundLayout.verifyHint} 及累积契约测试验证全部绿灯。`,
+        ].join('\n')
+      : b.isFoundation
+      ? [
+          `【S1 底座 + ${hasSearchIndex ? '原生倒排索引种子 + ' : ''}多端应用壳层硬要求】`,
+          `1) 存储与安全：实现 src/db.mjs（SQLite WAL 核心表${hasSearchIndex ? ' + FTS5 全文倒排索引虚拟表' : ''}${hasStatefulTx ? ' + version INTEGER DEFAULT 1 乐观锁列' : ''}）、src/security/index.mjs（scrypt + HMAC + audit）、src/gateway/index.mjs（req.body 解析、X-Trace-Id、滑动限流、Bearer 鉴权提取）与 GET /api/health；`,
           `2) 通用静态托管铁律：src/server.mjs 必须通用托管 public/ 目录下所有安全静态文件（含 /ui-kit/*、/cards/*、/portal-us*.js 等一切 public/ 子路径，校验路径不逃逸 public/ 即可，严禁写死仅 3 个文件的白名单！）；`,
           `3) 开箱业务种子铁律（src/seed.mjs）：${b.seedRequirements.join('；')}；并提供 GET /api/v1/tenants 等基础查询接口供前端首屏自动选中默认种子租户；`,
-          `4) 多端导航应用壳层（public/index.html + public/style.css + public/app.js）：渲染品牌顶栏、租户/角色切换器、P15 透明徽章，以及全部业务门户的桌面可见顶栏切换按钮（${storyPortals.map(p => `<button role="tab" data-portal="${p.portalId}">${p.portalTitle}</button>`).join(' ')}）和对应面板容器（${storyPortals.map(p => `<section data-portal-panel="${p.portalId}">`).join(' ')}），严禁渲染“鉴权演示 / 演示 401 与 200”等研发调试框！`,
+          `4) 多端导航应用壳层（public/index.html + public/style.css + public/app.js）：渲染品牌顶栏、租户/角色切换器${hasAi ? '、P15 透明徽章' : ''}，以及全部业务门户的桌面可见顶栏切换按钮（${storyPortals.map(p => `<button role="tab" data-portal="${p.portalId}">${p.portalTitle}</button>`).join(' ')}）和对应面板容器（${storyPortals.map(p => `<section data-portal-panel="${p.portalId}">`).join(' ')}），严禁渲染“鉴权演示 / 演示 401 与 200”等研发调试框！`,
         ].join('\n')
       : b.subSliceRole === 'domain_core'
       ? [
-          `【${b.storyCode} 模块化子切片（1/3 · 领域数据内核与原生倒排/规模种子引擎）硬要求】`,
-          `1) 严禁把领域算法堆进路由文件！必须在 ${b.ownedFiles[0]} 中封装高内聚领域内核（导出清晰的查询、聚合、FTS5 BM25 检索与事务原子函数），并在 src/db.mjs / src/seed.mjs 补齐对应表索引与多品类饱满业务种子；`,
+          `【${b.storyCode} 模块化子切片（1/3 · 领域数据内核${hasSearchIndex ? '与原生倒排/规模种子引擎' : ''}）硬要求】`,
+          `1) 严禁把领域算法堆进路由文件！必须在 ${b.ownedFiles[0]} 中封装高内聚领域内核（导出清晰的查询、聚合${hasSearchIndex ? '、FTS5 BM25 检索' : ''}与事务原子函数），并在 src/db.mjs / src/seed.mjs 补齐对应表索引与多品类饱满业务种子；`,
           `2) 保持前序切片与存量代码 100% 向后兼容，确保本切片只读测试 ${testFile} 全部绿灯通过！`,
         ].join('\n')
       : (b.subSliceRole === 'domain_and_guards' || b.subSliceRole === 'guards_and_routes')
       ? [
-          `【${b.storyCode} 模块化子切片（前置防幻觉卫兵 + 多轮熔断状态机 + 乐观锁 HTTP 路由）硬要求】`,
-          `1) 前置确定性卫兵（src/guards/）：在调用 LLM 或执行业务变更前，先做 <2ms 数据库实体存在性核验（虚构不存在的单号/实体 ID 确定性返回 404/未核验提示，0% 实体幻觉！）；维护会话/单据 unresolved_streak 连续未决计数（>=2 自动熔断升级并生成含已尝试步骤的交接包）；`,
-          `2) 并发与两步幂等保护：写操作支持 action_token 两阶段幂等确认，状态接管/流转统一校验数据库 version 乐观锁（版本冲突确定性返回 409 Conflict，在途异步任务落库前二次比对 version 防覆写）；`,
+          `【${b.storyCode} 模块化子切片（前置防幻觉卫兵 + 状态机${hasStatefulTx ? ' + 乐观锁' : ''} HTTP 路由）硬要求】`,
+          `1) 前置确定性卫兵（src/guards/）：在调用外部依赖或执行变更前做实体存在性核验（虚构不存在的编号/ID 确定性返回 404/未核验提示，0% 幻觉）；${hasAi ? '维护会话 unresolved_streak 连续未决计数（>=2 自动熔断升级并生成交接包）；' : ''}`,
+          `2) 并发与两步幂等保护：写操作支持 ${hasStatefulTx ? 'action_token 两阶段幂等确认，状态流转统一校验数据库 version 乐观锁（409 Conflict）' : '参数合法性与幂等/并发边界保护'}；`,
           `3) 结构化生成式富卡片输出（src/routes-* 并在 src/server.mjs 挂载）：关键业务响应同步输出结构化 cards 数组（type: 'entity' | 'confirm' | 'steps' | 'trace' | 'internal_note'），供下一前端子切片直接用 renderRichCard() 渲染！`,
         ].join('\n')
       : b.subSliceRole === 'portal_and_rich_cards'
@@ -1906,7 +2148,7 @@ export function planVerticalStorySlices(
       designRefBlock,
       nodeSpecLines ? `承接架构节点：\n${nodeSpecLines}` : '',
       roleInstructions,
-      `【双轨回归门禁要求】必须通过只读契约测试：${cumulativeTestFiles.join('、')}（严禁修改 test/ 目录）。利用注入的存量文件导出签名摘要快速定位接口，切勿花 20 步重复通读全仓！用 node --check 校验全部 .mjs/.js 语法零报错后交卷。`,
+      `【双轨回归门禁要求】必须通过只读契约测试：${cumulativeTestFiles.join('、')}（严禁修改 test/ 目录）。利用注入的存量文件导出签名摘要快速定位接口，切勿花 20 步重复通读全仓！校验语法（${foundLayout.verifyHint}）零报错后交卷。`,
     ].filter(Boolean).join('\n\n')
 
     const sId = isIncrementalWave ? `W${waveNumber}-S${order}` : `S${order}`
@@ -1952,51 +2194,73 @@ export function planVerticalStorySlices(
 
   const m1: import('./contracts.ts').MilestoneSpec = {
     id: m1Id,
-    title: `${isIncrementalWave ? `Wave ${waveNumber} 增量` : '全栈'}四维深度实现契约冻结（模块拓扑 + 状态机乐观锁 + 富业务卡片 + FTS5/规模种子）`,
+    title: hasFrontend
+      ? `${isIncrementalWave ? `Wave ${waveNumber} 增量` : '全栈'}四维深度实现契约冻结（模块拓扑 + 状态机乐观锁 + 富业务卡片 + FTS5/规模种子）`
+      : `${isIncrementalWave ? `Wave ${waveNumber} 增量` : `${ecosystem.toUpperCase()} 工程`}契约冻结（模块拓扑 + 数据/边界状态机 + 接口契约）`,
     stageKind: 'design',
     repoId,
     artifactPath: designPath,
     qaPolicy: 'peer_review',
-    qaPolicyLabel: '👥 四维深度契约结构核验 + 跨角色同行评审（同步冻结模块目录、防幻觉熔断状态机、乐观锁与富业务卡片契约）',
+    qaPolicyLabel: '👥 深度契约结构核验 + 跨角色同行评审（冻结模块边界、接口与边界故障处理）',
     waveNumber,
     deepContract: deepMode,
-    goal: [
-      `先查阅只读目录 \`_upstream/design-specs/\` 中的已定盘设计资产（\`01-prd.md\`、\`01-interaction-spec.md\`、\`01-prototype.html\`、\`03-tasks.md\`）${isIncrementalWave ? '及当前仓库已交付的前序波次存量代码与 docs/02-design.md' : ''}，编写 \`${designPath}\`（控制在 220–450 行高密度表格契约内）。`,
-      opts.referenceBlueprintSummary || '',
-      isIncrementalWave
-        ? `【Wave ${waveNumber} 存量增量演进铁律】必须单列「存量代码复用与改动范围」章节（明确复用的既有表/路由/前端门户，严禁破坏前序已锁定的 ${lockedPriorTests.length} 套回归测试：${lockedPriorTests.join('、')}）。`
-        : '',
-      '必须完整包含核心章节与【四维深水区工程契约表】：（1）「模块化领域与卫兵目录拓扑」（含 src/domains/* 领域内核、src/guards/* 前置卫兵、src/routes-* 路由、public/cards/* 与 public/portal-* 模块职责表，以及 src/server.mjs 监听 PORT + HARNESS_TEST_DATA_DIR 与 GET /api/health P15 integrations 挂牌清单）；（2）「数据模型、多轮状态机熔断与乐观版本锁矩阵」（核心 SQLite 表含 version INTEGER DEFAULT 1、前置 <2ms DB 实体存在性核验防幻觉、unresolved_streak >= 2 自动升级熔断规则、action_token 两步幂等确认及 409 Conflict 并发冲突约定）；（3）「接口契约与生成式富业务卡片载荷契约」（按各切片精确冻结 HTTP 路径、请求/响应顶层 JSON 字段名、状态码及 cards: [{ type: "entity"|"confirm"|"steps"|"trace"|"internal_note", title, fields, actionToken, steps, spans }] 富卡片结构，前端直接对接 renderRichCard）；（4）「原生倒排索引（SQLite FTS5）与规模化开箱种子契约」（src/seed.mjs 默认示范租户、多角色账号、≥8 条多品类已建 FTS5 索引的真实业务记录与多状态待处理单据，及 `[data-portal="<portalId>"]` 多端 UI 还原约定）。',
-      `全栈切片映射关系如下：\n${sliceContractSummary}`,
-    ].filter(Boolean).join('\n\n'),
+    goal: hasFrontend
+      ? [
+          `先查阅只读目录 \`_upstream/design-specs/\` 中的已定盘设计资产（\`01-prd.md\`、\`01-interaction-spec.md\`、\`01-prototype.html\`、\`03-tasks.md\`）${isIncrementalWave ? '及当前仓库已交付的前序波次存量代码与 docs/02-design.md' : ''}，编写 \`${designPath}\`（控制在 220–450 行高密度表格契约内）。`,
+          opts.referenceBlueprintSummary || '',
+          isIncrementalWave
+            ? `【Wave ${waveNumber} 存量增量演进铁律】必须单列「存量代码复用与改动范围」章节（明确复用的既有表/路由/前端门户，严禁破坏前序已锁定的 ${lockedPriorTests.length} 套回归测试：${lockedPriorTests.join('、')}）。`
+            : '',
+          '必须完整包含核心章节与【四维深水区工程契约表】：（1）「模块化领域与卫兵目录拓扑」（含 src/domains/* 领域内核、src/guards/* 前置卫兵、src/routes-* 路由、public/cards/* 与 public/portal-* 模块职责表，以及 src/server.mjs 监听 PORT + HARNESS_TEST_DATA_DIR 与 GET /api/health P15 integrations 挂牌清单）；（2）「数据模型、多轮状态机熔断与乐观版本锁矩阵」（核心 SQLite 表含 version INTEGER DEFAULT 1、前置 <2ms DB 实体存在性核验防幻觉、unresolved_streak >= 2 自动升级熔断规则、action_token 两步幂等确认及 409 Conflict 并发冲突约定）；（3）「接口契约与生成式富业务卡片载荷契约」（按各切片精确冻结 HTTP 路径、请求/响应顶层 JSON 字段名、状态码及 cards: [{ type: "entity"|"confirm"|"steps"|"trace"|"internal_note", title, fields, actionToken, steps, spans }] 富卡片结构，前端直接对接 renderRichCard）；（4）「原生倒排索引（SQLite FTS5）与规模化开箱种子契约」（src/seed.mjs 默认示范租户、多角色账号、≥8 条多品类已建 FTS5 索引的真实业务记录与多状态待处理单据，及 `[data-portal="<portalId>"]` 多端 UI 还原约定）。',
+          `全栈切片映射关系如下：\n${sliceContractSummary}`,
+        ].filter(Boolean).join('\n\n')
+      : [
+          `先查阅 \`_upstream/design-specs/\` 中的 \`01-prd.md\` 与 \`03-tasks.md\`${isIncrementalWave ? '及当前仓库前序代码' : ''}，编写 \`${designPath}\`（适配 ${ecosystem.toUpperCase()} 无前端运行栈）。`,
+          opts.referenceBlueprintSummary || '',
+          isIncrementalWave
+            ? `【Wave ${waveNumber} 增量演进】单列「存量代码复用与改动范围」并保护已锁定回归测试：${lockedPriorTests.join('、')}。`
+            : '',
+          '必须明确冻结：（1）模块目录职责表（无前端多余文件）；（2）核心数据结构/数据库 Schema、并发冲突与边界错误码策略；（3）API / RPC / CLI 命令输入输出契约与失败退出规范；（4）配置校验与可重复测试夹具。',
+          `切片映射关系如下：\n${sliceContractSummary}`,
+        ].filter(Boolean).join('\n\n'),
     featureIds: [],
   }
 
   const m2: import('./contracts.ts').MilestoneSpec = {
     id: m2Id,
-    title: `${isIncrementalWave ? `Wave ${waveNumber} ` : ''}独立 QA 双轨与对抗性深度契约测试预埋（${allSliceTestFiles.length} 套 API + 状态机并发 + UI 只读测试卷）`,
+    title: hasFrontend
+      ? `${isIncrementalWave ? `Wave ${waveNumber} ` : ''}独立 QA 双轨与对抗性深度契约测试预埋（${allSliceTestFiles.length} 套 API + 状态机并发 + UI 只读测试卷）`
+      : `${isIncrementalWave ? `Wave ${waveNumber} ` : ''}独立 QA 对抗性契约测试预埋（${allSliceTestFiles.length} 套 ${ecosystem.toUpperCase()} 只读测试卷）`,
     stageKind: 'qa_contract',
     repoId,
     cumulativeTestFiles: allSliceTestFiles,
     qaPolicy: 'sliced_contract_lock',
-    qaPolicyLabel: `🔒 独立 QA 对抗性锁卷：预埋 ${allSliceTestFiles.length} 套「真接口 + 虚构实体防幻觉 + 未决熔断/409乐观锁 + 富卡片门户」只读测试`,
+    qaPolicyLabel: hasFrontend
+      ? `🔒 独立 QA 对抗性锁卷：预埋 ${allSliceTestFiles.length} 套「真接口 + 虚构实体防幻觉 + 未决熔断/409乐观锁 + 富卡片门户」只读测试`
+      : `🔒 独立 QA 对抗性锁卷：预埋 ${allSliceTestFiles.length} 套 ${ecosystem.toUpperCase()}「边界拒答 + 并发/幂等 + 契约断言」只读测试`,
     waveNumber,
     adversarialQaDepth: deepMode,
     ...(lockedPriorTests.length ? { lockedPriorTestFiles: lockedPriorTests } : {}),
-    goal: [
-      `阅读 ${m1Id} 落盘的 ${designPath} 与 _upstream/design-specs/03-tasks.md，严格按切片在 test/ 目录下分别创建以下 ${allSliceTestFiles.length} 个零依赖 node:test 测试文件（切勿合并为单文件${lockedPriorTests.length ? `，且严禁修改前序波次已锁定的测试文件：${lockedPriorTests.join('、')}` : ''}）：`,
-      sliceContractSummary,
-      '【双轨 + 四大对抗性深水区契约测试铁律（根治“玩具级 Happy-Path 浅层代码”）】：',
-      `1) 后端真链路、持久化与规模种子就绪：每个测试通过 child_process.spawn 拉起 node src/server.mjs（随机空闲 PORT + 临时 HARNESS_TEST_DATA_DIR，t.after 中 SIGTERM 清理），严格按 ${designPath} 冻结的路由与顶层字段断言持久化、开箱种子就绪（GET /api/v1/tenants 等默认非空）、动态随机词检索差分与 /api/health integrations 诚实挂牌；`,
-      `2) 对抗性行为深度断言（外环 checkQaContractDepth 必检，至少覆盖）：`,
-      `   - [防幻觉与边界拒答] 传入数据库中不存在的虚构单号/实体 ID 或越权租户请求，断言确定性返回 404/未核验提示或 403（绝不编造虚假实体状态）；`,
-      `   - [多轮状态流转与未决熔断] 断言多步状态迁移或连续未决（unresolved_streak >= 2）自动触发升级/交接状态；`,
-      `   - [并发乐观锁与两步幂等] 断言过期 version 更新返回 409 Conflict，或重复提交相同 idempotency / action_token 保持幂等不重复执行；`,
-      `3) 前端门户还原、富业务卡片与反调试页断言：`,
-      `   - 在底座/首片测试中断言 GET / 返回 200 HTML，包含全部规划的门户标签（${allPortalIds.map(id => `data-portal="${id}"`).join('、')}）及面板容器（${allPortalIds.map(id => `data-portal-panel="${id}"`).join('、')}），且不含“演示 401 / 接口调试台”字样；`,
-      '   - 在前端门户子切片测试中请求对应 `/portal-us*.js`，断言返回 200 JS（长度 ≥ 400 字符）且真实引用该故事核心 `/api/v1/...` 接口与 `data-portal-panel` / `renderRichCard` 组件能力。',
-      '严禁在本阶段创建或修改 src/、public/ 文件！注意 .mjs 为 ES Module，严禁裸调 CommonJS require()（请使用 Node 22 原生全局 fetch() 或顶层 import http from "node:http"）。使用 node --check 校验全部测试文件语法零报错后立即调用 submit_deliverable。',
-    ].join('\n\n'),
+    goal: hasFrontend
+      ? [
+          `阅读 ${m1Id} 落盘的 ${designPath} 与 _upstream/design-specs/03-tasks.md，严格按切片在 test/ 目录下分别创建以下 ${allSliceTestFiles.length} 个零依赖 node:test 测试文件（切勿合并为单文件${lockedPriorTests.length ? `，且严禁修改前序波次已锁定的测试文件：${lockedPriorTests.join('、')}` : ''}）：`,
+          sliceContractSummary,
+          '【双轨 + 四大对抗性深水区契约测试铁律（根治“玩具级 Happy-Path 浅层代码”）】：',
+          `1) 后端真链路、持久化与规模种子就绪：每个测试通过 child_process.spawn 拉起 node src/server.mjs（随机空闲 PORT + 临时 HARNESS_TEST_DATA_DIR，t.after 中 SIGTERM 清理），严格按 ${designPath} 冻结的路由与顶层字段断言持久化、开箱种子就绪（GET /api/v1/tenants 等默认非空）、动态随机词检索差分与 /api/health integrations 诚实挂牌；`,
+          `2) 对抗性行为深度断言（外环 checkQaContractDepth 必检，至少覆盖）：`,
+          `   - [防幻觉与边界拒答] 传入数据库中不存在的虚构单号/实体 ID 或越权租户请求，断言确定性返回 404/未核验提示或 403（绝不编造虚假实体状态）；`,
+          `   - [多轮状态流转与未决熔断] 断言多步状态迁移或连续未决（unresolved_streak >= 2）自动触发升级/交接状态；`,
+          `   - [并发乐观锁与两步幂等] 断言过期 version 更新返回 409 Conflict，或重复提交相同 idempotency / action_token 保持幂等不重复执行；`,
+          `3) 前端门户还原、富业务卡片与反调试页断言：`,
+          `   - 在底座/首片测试中断言 GET / 返回 200 HTML，包含全部规划的门户标签（${allPortalIds.map(id => `data-portal="${id}"`).join('、')}）及面板容器（${allPortalIds.map(id => `data-portal-panel="${id}"`).join('、')}），且不含“演示 401 / 接口调试台”字样；`,
+          '   - 在前端门户子切片测试中请求对应 `/portal-us*.js`，断言返回 200 JS（长度 ≥ 400 字符）且真实引用该故事核心 `/api/v1/...` 接口与 `data-portal-panel` / `renderRichCard` 组件能力。',
+          '严禁在本阶段创建或修改 src/、public/ 文件！注意 .mjs 为 ES Module，严禁裸调 CommonJS require()（请使用 Node 22 原生全局 fetch() 或顶层 import http from "node:http"）。使用 node --check 校验全部测试文件语法零报错后立即调用 submit_deliverable。',
+        ].join('\n\n')
+      : [
+          `阅读 ${m1Id} 落盘的 ${designPath} 与 _upstream/design-specs/03-tasks.md，严格按切片创建以下 ${allSliceTestFiles.length} 个 ${ecosystem.toUpperCase()} 独立只读契约测试文件：`,
+          sliceContractSummary,
+          `【${ecosystem.toUpperCase()} 对抗性契约测试铁律】：覆盖不存在 ID/非法输入边界拒答（404/403/400/非0退出）、多步状态或错误恢复、并发/幂等边界、以及接口响应 Schema / CLI stdout 契约，禁止修改被测源码目录。`,
+        ].join('\n\n'),
     featureIds: [],
   }
 

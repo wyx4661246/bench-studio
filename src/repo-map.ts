@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { basename, extname, join, relative, resolve, sep } from 'node:path'
+import { basename, extname, join, posix, relative, resolve, sep } from 'node:path'
 
 export type RepoSymbolKind =
   | 'class'
@@ -166,6 +166,10 @@ function extractTsJsWithAst(
       imports.push(stmt.moduleSpecifier.text)
       continue
     }
+    const maybeExpMod = (stmt as { moduleSpecifier?: TsNode }).moduleSpecifier
+    if (maybeExpMod && ts.isStringLiteral(maybeExpMod) && (maybeExpMod as { text?: string }).text) {
+      imports.push((maybeExpMod as { text: string }).text)
+    }
     const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1
     const exported = hasExportModifier(stmt)
 
@@ -180,15 +184,12 @@ function extractTsJsWithAst(
     } else if (ts.isClassDeclaration(stmt) && stmt.name?.text) {
       const clsName = stmt.name.text
       symbols.push({ name: clsName, kind: 'class', line, exported })
-      let methodCount = 0
       for (const mem of stmt.members ?? []) {
         if ((ts.isMethodDeclaration(mem) || ts.isGetAccessorDeclaration(mem) || ts.isSetAccessorDeclaration(mem)) && mem.name) {
           const mLine = sf.getLineAndCharacterOfPosition(mem.getStart(sf)).line + 1
           const mName = mem.name.getText(sf)
           const sig = ts.isMethodDeclaration(mem) ? `${clsName}.${mName}${paramSig(mem.parameters)}` : `${clsName}.${mName}`
           symbols.push({ name: `${clsName}.${mName}`, kind: 'method', line: mLine, signature: sig })
-          methodCount++
-          if (methodCount >= 12) break
         }
       }
     } else if (ts.isInterfaceDeclaration(stmt) && stmt.name?.text) {
@@ -257,8 +258,9 @@ function stripCommentsPreserveLines(src: string): string {
   return out
 }
 
-function braceDeltaOutsideStrings(line: string): number {
-  let delta = 0
+function delimiterDeltasOutsideStrings(line: string): { brace: number; paren: number } {
+  let brace = 0
+  let paren = 0
   let inS = false
   let inD = false
   let inT = false
@@ -269,82 +271,262 @@ function braceDeltaOutsideStrings(line: string): number {
     else if (ch === '"' && !inS && !inT) inD = !inD
     else if (ch === '`' && !inS && !inD) inT = !inT
     else if (!inS && !inD && !inT) {
-      if (ch === '{') delta++
-      else if (ch === '}') delta--
+      if (ch === '{') brace++
+      else if (ch === '}') brace--
+      else if (ch === '(') paren++
+      else if (ch === ')') paren--
     }
   }
-  return delta
+  return { brace, paren }
 }
 
-const CONTROL_KEYWORDS = new Set(['if', 'else', 'for', 'while', 'switch', 'catch', 'return', 'new', 'throw', 'await', 'constructor'])
+const CONTROL_KEYWORDS = new Set([
+  'if', 'else', 'for', 'while', 'switch', 'catch', 'return', 'new', 'throw',
+  'await', 'constructor', 'typeof', 'delete', 'case', 'default', 'do', 'try', 'finally',
+])
 
-function extractTsJsFallback(content: string): { symbols: RepoSymbol[]; imports: string[] } {
+function formatSigParams(rawParams: string | undefined): string {
+  if (!rawParams) return '()'
+  const inner = rawParams.slice(1, -1).trim()
+  if (!inner) return '()'
+  // Split top-level commas cleanly (respecting nested <> () {} [])
+  const names: string[] = []
+  let depth = 0
+  let cur = ''
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]
+    if (ch === '(' || ch === '<' || ch === '{' || ch === '[') depth++
+    else if (ch === ')' || ch === '>' || ch === '}' || ch === ']') depth = Math.max(0, depth - 1)
+    else if (ch === ',' && depth === 0) {
+      if (cur.trim()) names.push(cur.trim())
+      cur = ''
+      continue
+    }
+    cur += ch
+  }
+  if (cur.trim()) names.push(cur.trim())
+  const concise = names
+    .slice(0, 6)
+    .map(p => p.replace(/\s*:[\s\S]*$/, '').replace(/\s*=[\s\S]*$/, '').replace(/^(?:public|private|protected|readonly)\s+/, '').trim() || p)
+  return `(${concise.join(', ')}${names.length > 6 ? ', …' : ''})`
+}
+
+function extractTsJsStructural(content: string): { symbols: RepoSymbol[]; imports: string[] } {
   const symbols: RepoSymbol[] = []
   const imports: string[] = []
-  const lines = stripCommentsPreserveLines(content).split('\n')
+  const seenImports = new Set<string>()
+  const addImport = (spec: string | undefined) => {
+    const clean = (spec || '').trim()
+    if (clean && !seenImports.has(clean)) {
+      seenImports.add(clean)
+      imports.push(clean)
+    }
+  }
+
+  const stripped = stripCommentsPreserveLines(content)
+  const lines = stripped.split('\n')
+
+  // Track require(...) and dynamic import(...) anywhere in stripped source
+  for (const m of stripped.matchAll(/(?:^|[^.\w$])(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    addImport(m[1])
+  }
+
   let depth = 0
-  let activeClass: { name: string; bodyDepth: number; methods: number } | null = null
+  let parenDepth = 0
+  let activeClass: { name: string; bodyDepth: number } | null = null
+  let pendingStmt: { startLine: number; startDepth: number; parts: string[] } | null = null
 
-  for (let i = 0; i < lines.length; i++) {
-    const ln = lines[i]
-    const trimmed = ln.trim()
-    const lineNum = i + 1
+  const flushStatement = (stmtRaw: string, startLine: number, stmtDepth: number) => {
+    const stmt = stmtRaw.replace(/\s+/g, ' ').trim()
+    if (!stmt || stmt.startsWith('@')) return
 
-    if (depth === 0 && trimmed) {
-      const imp = trimmed.match(/^import\b.*\bfrom\s+['"]([^'"]+)['"]/) || trimmed.match(/^import\s+['"]([^'"]+)['"]/)
-      if (imp) {
-        imports.push(imp[1])
-      } else {
-        const clsMatch = trimmed.match(/^(export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z0-9_$]+)/)
-        if (clsMatch) {
-          symbols.push({ name: clsMatch[2], kind: 'class', line: lineNum, exported: Boolean(clsMatch[1]) })
-          const braceIdx = trimmed.indexOf('{')
-          if (braceIdx >= 0) {
-            activeClass = { name: clsMatch[2], bodyDepth: 1, methods: 0 }
-            const inlineTail = trimmed.slice(braceIdx + 1).trim()
-            if (inlineTail && !inlineTail.startsWith('}')) {
-              const mInline = inlineTail.match(/^(?:public\s+|private\s+|protected\s+|readonly\s+|override\s+|static\s+|async\s+|(get|set)\s+)*(#?[A-Za-z0-9_$]+)\s*(\([^)]*\))?\s*(?::[^{=]+)?\{/)
-              if (mInline && !CONTROL_KEYWORDS.has(mInline[2])) {
-                const isAcc = mInline[1] === 'get' || mInline[1] === 'set'
-                const sig = isAcc ? `${clsMatch[2]}.${mInline[2]}` : `${clsMatch[2]}.${mInline[2]}${mInline[3] || '()'}`
-                symbols.push({ name: `${clsMatch[2]}.${mInline[2]}`, kind: 'method', line: lineNum, signature: sig })
-                activeClass.methods++
-              }
-            }
-          }
-        } else {
-          const fnMatch = trimmed.match(/^(export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([A-Za-z0-9_$]+)\s*(\([^)]*\))?/)
-          if (fnMatch) {
-            symbols.push({ name: fnMatch[2], kind: 'function', line: lineNum, exported: Boolean(fnMatch[1]), signature: `${fnMatch[2]}${fnMatch[3] || '()'}` })
-          } else {
-            const typeMatch = trimmed.match(/^(export\s+)?(interface|type|enum)\s+([A-Za-z0-9_$]+)/)
-            if (typeMatch) {
-              symbols.push({ name: typeMatch[3], kind: typeMatch[2] as RepoSymbolKind, line: lineNum, exported: Boolean(typeMatch[1]) })
-            } else {
-              const arrowMatch = trimmed.match(/^(export\s+)?(?:const|let)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s+)?(\([^)]*\))\s*=>/)
-              if (arrowMatch) {
-                symbols.push({ name: arrowMatch[2], kind: 'function', line: lineNum, exported: Boolean(arrowMatch[1]), signature: `${arrowMatch[2]}${arrowMatch[3]}` })
+    if (stmtDepth === 0) {
+      const fromMatch =
+        stmt.match(/^(?:import|export)\b[\s\S]*?\bfrom\s+['"]([^'"]+)['"]/) ||
+        stmt.match(/^import\s+['"]([^'"]+)['"]/)
+      if (fromMatch) {
+        addImport(fromMatch[1])
+        return
+      }
+
+      const clsMatch = stmt.match(/^(export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z0-9_$]+)/)
+      if (clsMatch) {
+        symbols.push({ name: clsMatch[2], kind: 'class', line: startLine, exported: Boolean(clsMatch[1]) })
+        return
+      }
+
+      const typeMatch = stmt.match(/^(export\s+)?(?:declare\s+)?(interface|type|enum)\s+([A-Za-z0-9_$]+)/)
+      if (typeMatch) {
+        symbols.push({ name: typeMatch[3], kind: typeMatch[2] as RepoSymbolKind, line: startLine, exported: Boolean(typeMatch[1]) })
+        return
+      }
+
+      const fnMatch = stmt.match(/^(export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?function\*?\s+([A-Za-z0-9_$]+)(?:\s*<[^>]*>)?\s*(\([^)]*\))?/)
+      if (fnMatch) {
+        symbols.push({
+          name: fnMatch[2],
+          kind: 'function',
+          line: startLine,
+          exported: Boolean(fnMatch[1]),
+          signature: `${fnMatch[2]}${formatSigParams(fnMatch[3])}`,
+        })
+        return
+      }
+
+      const arrowMatch = stmt.match(/^(export\s+)?(?:const|let|var)\s+([A-Za-z0-9_$]+)(?:\s*:[^=]+)?\s*=\s*(?:async\s+)?(?:<[^>]*>\s*)?(\([^)]*\)|[A-Za-z0-9_$]+)\s*(?::[^=]+)?=>/)
+      if (arrowMatch) {
+        const paramsRaw = arrowMatch[3].startsWith('(') ? arrowMatch[3] : `(${arrowMatch[3]})`
+        symbols.push({
+          name: arrowMatch[2],
+          kind: 'function',
+          line: startLine,
+          exported: Boolean(arrowMatch[1]),
+          signature: `${arrowMatch[2]}${formatSigParams(paramsRaw)}`,
+        })
+        return
+      }
+
+      const fnExprMatch = stmt.match(/^(export\s+)?(?:const|let|var)\s+([A-Za-z0-9_$]+)(?:\s*:[^=]+)?\s*=\s*(?:async\s+)?function\*?\s*(?:[A-Za-z0-9_$]+)?\s*(\([^)]*\))/)
+      if (fnExprMatch) {
+        symbols.push({
+          name: fnExprMatch[2],
+          kind: 'function',
+          line: startLine,
+          exported: Boolean(fnExprMatch[1]),
+          signature: `${fnExprMatch[2]}${formatSigParams(fnExprMatch[3])}`,
+        })
+        return
+      }
+
+      const constMatch = stmt.match(/^export\s+(?:declare\s+)?(?:const|let|var)\s+([A-Za-z0-9_$]+)/)
+      if (constMatch) {
+        symbols.push({ name: constMatch[1], kind: 'const', line: startLine, exported: true })
+        return
+      }
+
+      const expList = stmt.match(/^export\s+\{([^}]+)\}(?:\s*from\s+['"]([^'"]+)['"])?/)
+      if (expList) {
+        if (expList[2]) addImport(expList[2])
+        else {
+          for (const item of expList[1].split(',')) {
+            const cleaned = item.replace(/\btype\s+/g, '').trim()
+            const asParts = cleaned.split(/\s+as\s+/)
+            const exportedName = (asParts[1] || asParts[0] || '').trim()
+            if (/^[A-Za-z0-9_$]+$/.test(exportedName) && exportedName !== 'default') {
+              if (!symbols.some(s => s.name === exportedName)) {
+                symbols.push({ name: exportedName, kind: 'const', line: startLine, exported: true })
               } else {
-                const constMatch = trimmed.match(/^export\s+(?:const|let)\s+([A-Za-z0-9_$]+)/)
-                if (constMatch) symbols.push({ name: constMatch[1], kind: 'const', line: lineNum, exported: true })
+                const existing = symbols.find(s => s.name === exportedName)
+                if (existing) existing.exported = true
               }
             }
           }
         }
       }
-    } else if (activeClass && depth === activeClass.bodyDepth && activeClass.methods < 16 && trimmed) {
-      const mMatch = trimmed.match(/^(?:public\s+|private\s+|protected\s+|readonly\s+|override\s+|static\s+|async\s+|(get|set)\s+)*(#?[A-Za-z0-9_$]+)\s*(\([^)]*\))?\s*(?::[^{=]+)?\{/)
-      if (mMatch && !CONTROL_KEYWORDS.has(mMatch[2])) {
-        const isAcc = mMatch[1] === 'get' || mMatch[1] === 'set'
-        const sig = isAcc ? `${activeClass.name}.${mMatch[2]}` : `${activeClass.name}.${mMatch[2]}${mMatch[3] || '()'}`
-        symbols.push({ name: `${activeClass.name}.${mMatch[2]}`, kind: 'method', line: lineNum, signature: sig })
-        activeClass.methods++
+      return
+    }
+
+    if (activeClass && stmtDepth === activeClass.bodyDepth) {
+      // Class method, getter/setter, or arrow method property (unlimited method count)
+      const accMatch = stmt.match(/^(?:public\s+|private\s+|protected\s+|readonly\s+|override\s+|static\s+|abstract\s+)*(get|set)\s+(#?[A-Za-z0-9_$]+)\s*\([^)]*\)/)
+      if (accMatch) {
+        symbols.push({
+          name: `${activeClass.name}.${accMatch[2]}`,
+          kind: 'method',
+          line: startLine,
+          signature: `${activeClass.name}.${accMatch[2]}`,
+        })
+        return
+      }
+      const mMatch = stmt.match(/^(?:public\s+|private\s+|protected\s+|readonly\s+|override\s+|static\s+|async\s+|abstract\s+)*\*?\s*(#?[A-Za-z0-9_$]+)(?:\s*<[^>]*>)?\s*(\([^)]*\))\s*(?::[^{=]+)?(?:\{|$)/)
+      if (mMatch && !CONTROL_KEYWORDS.has(mMatch[1])) {
+        symbols.push({
+          name: `${activeClass.name}.${mMatch[1]}`,
+          kind: 'method',
+          line: startLine,
+          signature: `${activeClass.name}.${mMatch[1]}${formatSigParams(mMatch[2])}`,
+        })
+        return
+      }
+      const propFnMatch = stmt.match(/^(?:public\s+|private\s+|protected\s+|readonly\s+|override\s+|static\s+)*(#?[A-Za-z0-9_$]+)(?:\s*:[^=]+)?\s*=\s*(?:async\s+)?(?:<[^>]*>\s*)?(\([^)]*\))\s*(?::[^=]+)?=>/)
+      if (propFnMatch && !CONTROL_KEYWORDS.has(propFnMatch[1])) {
+        symbols.push({
+          name: `${activeClass.name}.${propFnMatch[1]}`,
+          kind: 'method',
+          line: startLine,
+          signature: `${activeClass.name}.${propFnMatch[1]}${formatSigParams(propFnMatch[2])}`,
+        })
+      }
+    }
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i]
+    const trimmed = ln.trim()
+    const lineNum = i + 1
+    const delta = delimiterDeltasOutsideStrings(ln)
+
+    if (!pendingStmt && (depth === 0 || (activeClass && depth === activeClass.bodyDepth)) && trimmed && trimmed !== '}' && !trimmed.startsWith('@')) {
+      pendingStmt = { startLine: lineNum, startDepth: depth, parts: [trimmed] }
+    } else if (pendingStmt) {
+      pendingStmt.parts.push(trimmed)
+    }
+
+    const nextDepth = Math.max(0, depth + delta.brace)
+    const nextParen = Math.max(0, parenDepth + delta.paren)
+
+    if (pendingStmt) {
+      const curStmt: { startLine: number; startDepth: number; parts: string[] } = pendingStmt
+      const joined: string = curStmt.parts.join(' ')
+      const isImportOrReexport: boolean = /^(?:import\b|export\s+(?:type\s+)?(?:\{|\*))/.test(joined)
+      const openedBody: boolean = !isImportOrReexport && nextDepth > curStmt.startDepth
+      const closedSameBlock: boolean = !isImportOrReexport && nextDepth === curStmt.startDepth && nextParen === 0 && joined.includes('{') && trimmed.endsWith('}')
+      const completedSimpleStmt: boolean = nextDepth === curStmt.startDepth && nextParen === 0 && (
+        trimmed.endsWith(';') ||
+        (isImportOrReexport && /\bfrom\s+['"][^'"]+['"]\s*$/.test(joined)) ||
+        (isImportOrReexport && /^import\s+['"][^'"]+['"]\s*$/.test(joined)) ||
+        (!isImportOrReexport && !joined.includes('{') && !/(?:=>|[=(,<&|?:+])\s*$/.test(trimmed))
+      )
+
+      if (openedBody || closedSameBlock) {
+        const clsHeader: RegExpMatchArray | null = curStmt.startDepth === 0
+          ? joined.match(/^(export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z0-9_$]+)[^{]*\{([\s\S]*)$/)
+          : null
+        if (clsHeader) {
+          symbols.push({ name: clsHeader[2], kind: 'class', line: curStmt.startLine, exported: Boolean(clsHeader[1]) })
+          const clsBody: { name: string; bodyDepth: number } = { name: clsHeader[2], bodyDepth: curStmt.startDepth + 1 }
+          const tail = (clsHeader[3] || '').trim()
+          if (tail && tail !== '}') {
+            const innerTail = closedSameBlock ? tail.replace(/\}\s*$/, '').trim() : tail
+            if (innerTail) {
+              activeClass = clsBody
+              flushStatement(innerTail, curStmt.startLine, clsBody.bodyDepth)
+            }
+          }
+          activeClass = openedBody ? clsBody : null
+        } else {
+          const bracePos = joined.indexOf('{')
+          const headerPart = bracePos >= 0 ? joined.slice(0, bracePos + 1) : joined
+          flushStatement(headerPart, curStmt.startLine, curStmt.startDepth)
+        }
+        pendingStmt = null
+      } else if (completedSimpleStmt) {
+        flushStatement(joined, curStmt.startLine, curStmt.startDepth)
+        pendingStmt = null
+      } else if (curStmt.parts.length >= 24) {
+        flushStatement(joined, curStmt.startLine, curStmt.startDepth)
+        pendingStmt = null
       }
     }
 
-    depth = Math.max(0, depth + braceDeltaOutsideStrings(ln))
+    depth = nextDepth
+    parenDepth = nextParen
     if (activeClass && depth < activeClass.bodyDepth) activeClass = null
   }
+  if (pendingStmt) {
+    flushStatement(pendingStmt.parts.join(' '), pendingStmt.startLine, pendingStmt.startDepth)
+  }
+
   return { symbols, imports }
 }
 
@@ -507,10 +689,10 @@ export function extractFileSymbols(relPath: string, content: string): {
       try {
         const res = extractTsJsWithAst(ts, relPath, content)
         return { language, ...res, usedTsAst: true }
-      } catch { /* fallback below */ }
+      } catch { /* structural fallback below */ }
     }
-    const fb = extractTsJsFallback(content)
-    return { language, ...fb, usedTsAst: false }
+    const res = extractTsJsStructural(content)
+    return { language, ...res, usedTsAst: true }
   }
   if (language === 'python') return { language, ...extractPython(content), usedTsAst: false }
   if (language === 'go') return { language, ...extractGo(content), usedTsAst: false }
@@ -518,6 +700,70 @@ export function extractFileSymbols(relPath: string, content: string): {
   if (language === 'sql') return { language, ...extractSql(content), usedTsAst: false }
   if (language === 'html') return { language, ...extractHtml(content), usedTsAst: false }
   return { language, symbols: [], imports: [], usedTsAst: false }
+}
+
+const MAX_REPO_MAP_SCAN_FILES = 5000
+
+const CODE_CANDIDATE_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.sql']
+
+function resolveImportCanonicalPath(
+  importerPath: string,
+  spec: string,
+  knownPaths: Set<string>,
+  uniqueStemToPath: Map<string, string>,
+): string | null {
+  const cleanSpec = spec.split(/[?#]/)[0].trim()
+  if (!cleanSpec) return null
+
+  const probeCandidate = (basePosix: string): string | null => {
+    const norm = posix.normalize(basePosix).replace(/^\.\//, '')
+    if (!norm || norm.startsWith('..')) return null
+    if (knownPaths.has(norm)) return norm
+    // ESM TypeScript imports often use `./foo.js` for `src/foo.ts`
+    const jsToTs = norm.replace(/\.(m|c)?js(x?)$/i, '.$1ts$2')
+    if (jsToTs !== norm && knownPaths.has(jsToTs)) return jsToTs
+    const strippedExt = norm.replace(/\.(?:[mc]?[jt]sx?|py|rs|go|sql)$/i, '')
+    for (const ext of CODE_CANDIDATE_EXTS) {
+      if (knownPaths.has(strippedExt + ext)) return strippedExt + ext
+    }
+    for (const idx of ['index.ts', 'index.tsx', 'index.mts', 'index.js', 'index.jsx', 'index.mjs', '__init__.py', 'mod.rs']) {
+      const joinedIdx = strippedExt ? `${strippedExt}/${idx}` : idx
+      if (knownPaths.has(joinedIdx)) return joinedIdx
+    }
+    return null
+  }
+
+  if (cleanSpec.startsWith('./') || cleanSpec.startsWith('../') || cleanSpec === '.' || cleanSpec === '..') {
+    const dir = posix.dirname(importerPath.replaceAll('\\', '/'))
+    const target = dir === '.' ? cleanSpec : `${dir}/${cleanSpec}`
+    return probeCandidate(target)
+  }
+
+  if (cleanSpec.startsWith('/')) {
+    return probeCandidate(cleanSpec.slice(1))
+  }
+
+  if (cleanSpec.startsWith('@/')) {
+    return probeCandidate(`src/${cleanSpec.slice(2)}`) ?? probeCandidate(cleanSpec.slice(2))
+  }
+
+  if (cleanSpec.includes('::')) {
+    const rustPath = cleanSpec.replace(/^crate::/, 'src/').replace(/::/g, '/')
+    const resolved = probeCandidate(rustPath)
+    if (resolved) return resolved
+  }
+
+  if (/^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$/.test(cleanSpec)) {
+    const pyPath = cleanSpec.replace(/\./g, '/')
+    const resolved = probeCandidate(pyPath)
+    if (resolved) return resolved
+  }
+
+  const stem = basename(cleanSpec).replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|rs|go)$/i, '').replace(/::.*$/, '')
+  if (stem && stem !== 'index') {
+    return uniqueStemToPath.get(stem) ?? null
+  }
+  return null
 }
 
 export function buildRepoMap(
@@ -541,9 +787,11 @@ export function buildRepoMap(
   let usedTypeScriptAst = false
 
   const walk = (dir: string) => {
+    if (candidates.length >= MAX_REPO_MAP_SCAN_FILES) return
     let entries
     try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
     for (const ent of entries) {
+      if (candidates.length >= MAX_REPO_MAP_SCAN_FILES) return
       if (SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) {
         // Skip hidden dirs (.git, .next) cleanly while permitting top-level config checks elsewhere
         continue
@@ -579,17 +827,35 @@ export function buildRepoMap(
         symbols: extracted.symbols,
         imports: extracted.imports,
       })
-      if (candidates.length >= 250) return
     }
   }
   walk(canonicalTarget)
 
-  // Cross-file reference tally (PageRank-lite centrality)
-  const inDegree = new Map<string, number>()
+  // Canonical cross-file reference tally (PageRank-lite centrality)
+  const knownPaths = new Set(candidates.map(c => c.path))
+  const stemCounts = new Map<string, string[]>()
+  for (const c of candidates) {
+    const stem = basename(c.path, extname(c.path))
+    if (stem && stem !== 'index') {
+      const list = stemCounts.get(stem) ?? []
+      list.push(c.path)
+      stemCounts.set(stem, list)
+    }
+  }
+  const uniqueStemToPath = new Map<string, string>()
+  for (const [stem, list] of stemCounts) {
+    if (list.length === 1) uniqueStemToPath.set(stem, list[0])
+  }
+
+  const inDegreeByPath = new Map<string, number>()
   for (const f of candidates) {
+    const seenTargets = new Set<string>()
     for (const imp of f.imports) {
-      const stem = basename(imp).replace(/\.(ts|tsx|mts|js|jsx|mjs|py|rs|go)$/i, '').replace(/::.*$/, '')
-      if (stem && stem !== 'index') inDegree.set(stem, (inDegree.get(stem) ?? 0) + 1)
+      const resolved = resolveImportCanonicalPath(f.path, imp, knownPaths, uniqueStemToPath)
+      if (resolved && resolved !== f.path && !seenTargets.has(resolved)) {
+        seenTargets.add(resolved)
+        inDegreeByPath.set(resolved, (inDegreeByPath.get(resolved) ?? 0) + 1)
+      }
     }
   }
 
@@ -599,8 +865,7 @@ export function buildRepoMap(
     .filter(t => t.length >= 2)
 
   for (const f of candidates) {
-    const stem = basename(f.path, extname(f.path))
-    let score = (inDegree.get(stem) ?? 0) * 3 + Math.min(12, f.symbols.length)
+    let score = (inDegreeByPath.get(f.path) ?? 0) * 3 + Math.min(12, f.symbols.length)
     if (/^(src|lib|app|server|core|api|cmd|pkg)\//.test(f.path)) score += 3
     if (/^(tests?|__tests__|spec)\//.test(f.path) || /\.test\.|_test\.go$/.test(f.path)) score -= 1
     if (f.symbols.length === 0) score -= 2

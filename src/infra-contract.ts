@@ -3,7 +3,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createConnection, createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, extname, join } from 'node:path'
+import { dirname, extname, join, relative, resolve } from 'node:path'
 
 export type InfraCategory = 'database' | 'cache' | 'llm' | 'storage' | 'external_api'
 export type InfraProvisionMode = 'real_url' | 'local_docker' | 'adapter_fallback'
@@ -46,6 +46,7 @@ export type InfraContractGateReport = {
   hasDockerCompose: boolean
   hasSqlMigrations: boolean
   prodFailFastVerified: boolean
+  prodFailFastSkipped?: boolean
   missingEnvKeysInExample: string[]
   unreferencedEnvKeysInCode: string[]
   leakedSecretFiles: string[]
@@ -120,10 +121,35 @@ export function deriveInfraRequirementsFromArch(opts: {
   hasAiCapability?: boolean
 }): InfraRequirementSpec[] {
   const answers = opts.archAnswers ?? {}
-  const storageRaw = `${answers.data_storage ?? ''} ${answers.storage ?? ''} ${answers.database ?? ''}`.toLowerCase()
-  const realtimeRaw = `${answers.realtime_channel ?? ''} ${answers.cache ?? ''} ${answers.queue ?? ''}`.toLowerCase()
-  const ragRaw = `${answers.rag_retrieval ?? ''} ${answers.ai_gateway ?? ''} ${answers.llm ?? ''}`.toLowerCase()
-  const objectRaw = `${answers.file_storage ?? ''} ${answers.object_storage ?? ''}`.toLowerCase()
+  // Unified canonical keys (`data_storage`, `realtime_channel`, `ai_provider`, `p13_safety`)
+  // alongside legacy ADR/catalog keys (`data_vector`, `realtime_proto`, `llm_strategy`, etc.).
+  const storageRaw = [
+    answers.data_storage,
+    answers.data_vector,
+    answers.data_layer,
+    answers.storage,
+    answers.database,
+  ].filter(Boolean).join(' ').toLowerCase()
+  const realtimeRaw = [
+    answers.realtime_channel,
+    answers.realtime_proto,
+    answers.realtime_protocol,
+    answers.cache,
+    answers.queue,
+  ].filter(Boolean).join(' ').toLowerCase()
+  const aiRaw = [
+    answers.ai_provider,
+    answers.llm_strategy,
+    answers.llm_gateway,
+    answers.rag_retrieval,
+    answers.ai_gateway,
+    answers.llm,
+  ].filter(Boolean).join(' ').toLowerCase()
+  const objectRaw = [
+    answers.file_storage,
+    answers.object_storage,
+    answers.deploy_mode,
+  ].filter(Boolean).join(' ').toLowerCase()
   const doc = (opts.designMarkdown ?? '').toLowerCase()
 
   const specs: InfraRequirementSpec[] = []
@@ -135,12 +161,17 @@ export function deriveInfraRequirementsFromArch(opts: {
     }
   }
 
-  if (/postgres|pgvector/.test(storageRaw) || /pgvector/.test(ragRaw)) {
+  if (/postgres|pgvector|pg_pgvector|pg_qdrant/.test(storageRaw) || /pgvector/.test(aiRaw)) {
+    const engine = /pg_qdrant/.test(storageRaw)
+      ? 'PostgreSQL 16 (+ Qdrant)'
+      : /pgvector/.test(storageRaw + ' ' + aiRaw)
+      ? 'PostgreSQL 16 + pgvector'
+      : 'PostgreSQL 16'
     push({
       envKey: 'DATABASE_URL',
       category: 'database',
       label: '主关系库与向量存储连接串',
-      targetEngine: /pgvector/.test(storageRaw + ' ' + ragRaw) ? 'PostgreSQL 16 + pgvector' : 'PostgreSQL 16',
+      targetEngine: engine,
       requiredInProd: true,
       exampleValue: 'postgresql://app_user:change_me@127.0.0.1:5432/app_prod',
     })
@@ -149,7 +180,7 @@ export function deriveInfraRequirementsFromArch(opts: {
       envKey: 'DATABASE_URL',
       category: 'database',
       label: '主关系数据库连接串',
-      targetEngine: 'MySQL 8',
+      targetEngine: /_es\b|elastic/.test(storageRaw) ? 'MySQL 8 (+ Elasticsearch 8)' : 'MySQL 8',
       requiredInProd: true,
       exampleValue: 'mysql://app_user:change_me@127.0.0.1:3306/app_prod',
     })
@@ -175,12 +206,17 @@ export function deriveInfraRequirementsFromArch(opts: {
     })
   }
 
-  if (opts.hasAiCapability || Boolean(ragRaw.trim()) || /openai|deepseek|llm_api_key|primary_llm_url/.test(doc)) {
+  const aiExplicitDisabled = /^(?:none|no_ai|disabled|static)$/i.test(aiRaw.trim())
+  if (
+    opts.hasAiCapability ||
+    (Boolean(aiRaw.trim()) && !aiExplicitDisabled) ||
+    /openai|deepseek|llm_api_key|primary_llm_url/.test(doc)
+  ) {
     push({
       envKey: 'PRIMARY_LLM_URL',
       category: 'llm',
       label: '业务大模型网关地址 (OpenAI 兼容)',
-      targetEngine: 'OpenAI-Compatible HTTP Endpoint',
+      targetEngine: /vllm|private|local/.test(aiRaw) ? 'Private vLLM / OpenAI-Compatible Endpoint' : 'OpenAI-Compatible HTTP Endpoint',
       requiredInProd: false,
       exampleValue: 'https://api.openai.com/v1/chat/completions',
     })
@@ -388,15 +424,16 @@ export function formatInfraContractPrompt(bindings: InfraBindingContract[]): str
   return lines.join('\n')
 }
 
-function collectFilesRecursive(dir: string, rootDir = dir, acc: string[] = []): string[] {
-  if (!dir || !existsSync(dir) || acc.length >= 120) return acc
+function collectFilesRecursive(dir: string, rootDir = resolve(dir), acc: string[] = []): string[] {
+  const absDir = resolve(dir)
+  if (!dir || !existsSync(absDir) || acc.length >= 500) return acc
   let entries
-  try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return acc }
+  try { entries = readdirSync(absDir, { withFileTypes: true }) } catch { return acc }
   for (const ent of entries) {
-    if (acc.length >= 120) break
+    if (acc.length >= 500) break
     if (ent.name === '.git' || ent.name === 'node_modules' || ent.name === '_upstream') continue
-    const full = join(dir, ent.name)
-    const rel = full.slice(rootDir.length).replace(/^[/\\]+/, '')
+    const full = join(absDir, ent.name)
+    const rel = relative(rootDir, full).replaceAll('\\', '/')
     if (ent.isDirectory()) collectFilesRecursive(full, rootDir, acc)
     else if (ent.isFile()) acc.push(rel)
   }
@@ -415,12 +452,13 @@ function allocateEphemeralPort(): Promise<number> {
   })
 }
 
-async function verifyProductionFailFast(
+export async function verifyProductionFailFast(
   workspace: string,
   previewCommand: string,
   requiredEnvKeys: string[],
-): Promise<{ ok: boolean; detail: string }> {
-  if (!requiredEnvKeys.length) return { ok: true, detail: '无生产必填 Fail-Fast 变量' }
+  timeoutMs = 3000,
+): Promise<{ ok: boolean; skipped?: boolean; detail: string }> {
+  if (!requiredEnvKeys.length) return { ok: true, skipped: false, detail: '无生产必填 Fail-Fast 变量' }
 
   let cmd = previewCommand.trim()
   if (!cmd) {
@@ -433,7 +471,9 @@ async function verifyProductionFailFast(
       } catch { /* ignore */ }
     }
   }
-  if (!cmd) return { ok: true, detail: '无后端启动命令，跳过生产 Fail-Fast 进程探针' }
+  if (!cmd) {
+    return { ok: true, skipped: true, detail: '无后端启动命令，跳过生产 Fail-Fast 进程探针 (skipped)' }
+  }
 
   const port = await allocateEphemeralPort()
   const probeDataDir = join(tmpdir(), `bench-prod-preflight-${process.pid}-${Date.now()}`)
@@ -518,11 +558,12 @@ async function verifyProductionFailFast(
       } catch {
         // port not bound yet
       }
-      if (Date.now() - started >= 1600) {
+      if (Date.now() - started >= timeoutMs) {
         killChild()
         resolve({
-          ok: true,
-          detail: `NODE_ENV=production 缺失 ${requiredEnvKeys.join('/')} 时服务未监听业务端口（安全阻断）`,
+          ok: false,
+          skipped: false,
+          detail: `NODE_ENV=production 缺失必填变量（${requiredEnvKeys.join('、')}）时服务在 ${timeoutMs}ms 内未执行 Fail-Fast 退出（超时 fail-closed 阻断，stderr=${stderrBuf.trim().slice(-160) || 'empty'}）`,
         })
         return
       }
@@ -545,6 +586,7 @@ export async function runInfraContractGate(
       hasDockerCompose: true,
       hasSqlMigrations: true,
       prodFailFastVerified: true,
+      prodFailFastSkipped: false,
       missingEnvKeysInExample: [],
       unreferencedEnvKeysInCode: [],
       leakedSecretFiles: [],
@@ -627,9 +669,11 @@ export async function runInfraContractGate(
   // 4. Runtime NODE_ENV=production Fail-Fast Preflight Check
   const requiredInProdKeys = bindings.filter(b => b.requiredInProd).map(b => b.envKey)
   let prodFailFastVerified = true
+  let prodFailFastSkipped = false
   if (requiredInProdKeys.length > 0 && unreferencedEnvKeysInCode.length === 0) {
     const probe = await verifyProductionFailFast(workspace, opts.previewCommand ?? '', requiredInProdKeys)
-    prodFailFastVerified = probe.ok
+    prodFailFastSkipped = Boolean(probe.skipped)
+    prodFailFastVerified = !prodFailFastSkipped && probe.ok
     if (!probe.ok) {
       violations.push(probe.detail)
     }
@@ -644,6 +688,7 @@ export async function runInfraContractGate(
     hasDockerCompose,
     hasSqlMigrations,
     prodFailFastVerified,
+    prodFailFastSkipped,
     missingEnvKeysInExample,
     unreferencedEnvKeysInCode,
     leakedSecretFiles,

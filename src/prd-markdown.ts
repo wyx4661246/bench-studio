@@ -381,6 +381,40 @@ export function normalizeCapText(s: string): string {
   return String(s ?? '').toLowerCase().replace(/[\s\-_·•()（）【】[\]「」『』/\\,:;，。：；、|]+/g, '')
 }
 
+function stripNonGoalPrdSections(prdText: string): string {
+  const lines = String(prdText ?? '').split('\n')
+  const kept: string[] = []
+  let skipHeadingLevel = 0
+  const nonGoalHeadingRe = /^(#+)\s*(?:[\d.]+\s*)?(?:non[-_\s]*goals?|out[-_\s]*of[-_\s]*scope|明确不做|非目标|本期不做|暂缓范围)\b/i
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    const headingMatch = trimmed.match(/^(#+)\s+/)
+    if (headingMatch) {
+      const level = headingMatch[1].length
+      if (skipHeadingLevel > 0 && level <= skipHeadingLevel) {
+        skipHeadingLevel = 0
+      }
+      if (nonGoalHeadingRe.test(trimmed)) {
+        skipHeadingLevel = level
+        continue
+      }
+    }
+    if (skipHeadingLevel > 0) continue
+
+    // Drop explicit Non-Goal / Out-of-Scope table rows and bullet lines inside mixed Scope sections
+    if (
+      /^\|\s*(?:🚫|❌|Non-Goal|Out\s+of\s+Scope|明确不做|暂不实现)/i.test(trimmed) ||
+      /^\|\s*[^|]*\|\s*[^|]*\|\s*[^|]*(?:首版暂缓|⬜\s*未纳入)/i.test(trimmed) ||
+      /^[-*]\s*(?:🚫|\[Non-Goal\]|Non-Goal:|Out\s+of\s+Scope:|明确不做[:：])/i.test(trimmed)
+    ) {
+      continue
+    }
+    kept.push(line)
+  }
+  return kept.join('\n')
+}
+
 function extractCapTokens(title: string): string[] {
   const stop = new Set(['功能', '模块', '能力', '支持', '系统', '管理', '页面', '交互', '处理', '闭环', '机制', '流程', '弹窗', '卡片', '展示', '查看'])
   const rawParts = String(title ?? '')
@@ -395,16 +429,12 @@ function extractCapTokens(title: string): string[] {
       if (low.length >= 2) tokens.push(low)
       continue
     }
-    if (part.length <= 4) {
+    if (part.length <= 2) {
       if (part.length >= 2 && !stop.has(part)) tokens.push(part)
     } else {
-      for (let i = 0; i <= part.length - 2; i += 2) {
+      for (let i = 0; i <= part.length - 2; i++) {
         const sub = part.slice(i, i + 2)
         if (sub.length === 2 && !stop.has(sub)) tokens.push(sub)
-      }
-      if (part.length % 2 === 1) {
-        const tail = part.slice(-2)
-        if (!stop.has(tail)) tokens.push(tail)
       }
     }
   }
@@ -413,8 +443,9 @@ function extractCapTokens(title: string): string[] {
 
 export function computePrdCapabilityCoverage(capabilities: CapabilityItem[], prdText: string): CapabilityCoverageReport {
   const v1 = capabilities.filter(c => c.tier === 'v1_must')
-  const hay = String(prdText ?? '').toLowerCase()
-  const hayNorm = normalizeCapText(prdText)
+  const inScopePrd = stripNonGoalPrdSections(prdText)
+  const hay = inScopePrd.toLowerCase()
+  const hayNorm = normalizeCapText(inScopePrd)
   const covered: CapabilityCoverageReport['covered'] = []
   const missing: CapabilityCoverageReport['missing'] = []
 

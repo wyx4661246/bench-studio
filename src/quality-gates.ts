@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { extname, join } from 'node:path'
+import { extname, join, relative, resolve } from 'node:path'
 import { readGit } from './project-store.ts'
 import { runBrowserSmokeCheck } from './browser-check.ts'
 
@@ -56,16 +56,69 @@ const COMMON_STUB_RULES: [RegExp, string][] = [
   [/['"`](?:mock[-_]?jwt[-_]?token|fake[-_]?auth[-_]?token|dummy[-_]?secret)['"`]/i, '伪造静态鉴权凭据 (mock/fake auth token)'],
   [/\/\/\s*(?:mock|fake)\s+(?:implementation|response|api\s+call)\b/i, '残留未替换的伪调用注释 (mock implementation/response)'],
   [/(?:code|otp|pin|verifyCode)\s*===\s*['"`](?:123456|000000|888888)['"`]/i, '预留无挂牌万能静态验证码后门 (123456/000000)'],
-  [/setTimeout\s*\([\s\S]{0,160}?(?:模拟大模型|假装调用|fake[_\s-]?llm|mock[_\s-]?openai)/i, '用 setTimeout 假延迟伪装外部大模型实时调用'],
+]
+
+const COMMON_MULTILINE_STUB_RULES: [RegExp, string][] = [
+  [/\/\*[\s\S]{0,240}?\b(?:TODO|FIXME)\b[\s\S]*?\*\//i, '残留块注释 TODO/FIXME'],
+  [/setTimeout\s*\([\s\S]{0,400}?(?:模拟大模型|假装调用|fake[_\s-]?llm|mock[_\s-]?openai|fake[_\s-]?response|stub[_\s-]?ai)/i, '用 setTimeout 假延迟伪装外部大模型实时调用'],
 ]
 
 const FRONTEND_STUB_RULES: [RegExp, string][] = [
-  [/\bwindow\.(?:alert|confirm|prompt)\s*\(/, '禁用浏览器原生弹窗 (window.alert/confirm/prompt)'],
-  [/(?:^|[^\w.$])(?:alert|confirm|prompt)\s*\(/, '禁用浏览器原生弹窗 (alert/confirm/prompt)'],
-  [/addEventListener\s*\(\s*['"`](?:click|submit)['"`]\s*,\s*(?:\(\s*\)|[a-zA-Z_$][\w$]*)\s*=>\s*\{\s*\}\s*\)/, '空点击/提交事件处理器'],
-  [/on(?:Click|Submit)\s*=\s*\{\s*\(\s*\)\s*=>\s*\{\s*\}\s*\}/, '空点击/提交事件处理器'],
   [/(?:演示\s*401\s*与\s*200|拓扑字段演示|接口自测台|API\s*调试台|登录接口（演示)/i, '禁止将研发接口调试脚手架（如“演示 401 与 200 / 接口调试台”）充当用户正式前端界面'],
 ]
+
+const FRONTEND_MULTILINE_STUB_RULES: [RegExp, string][] = [
+  [/addEventListener\s*\(\s*['"`](?:click|submit|change|input)['"`]\s*,\s*(?:async\s+)?(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>\s*\{\s*\}\s*\)/, '空点击/提交事件处理器'],
+  [/\.on(?:click|submit)\s*=\s*(?:async\s+)?(?:function\s*\([^)]*\)|(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>)\s*\{\s*\}/, '空点击/提交事件处理器'],
+  [/on(?:Click|Submit)\s*=\s*\{\s*(?:async\s+)?(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>\s*\{\s*\}\s*\}/, '空点击/提交事件处理器'],
+  [/(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\s+(?:handle|on|submit)[A-Z][a-zA-Z0-9_$]*\s*\([^)]*\)\s*\{\s*\}/, '空交互处理占位函数'],
+]
+
+function detectNativePopupStubs(rel: string, ext: string, content: string): AntiStubViolation[] {
+  const out: AntiStubViolation[] = []
+  let scriptChunks: { code: string; startLine: number }[] = []
+  if (ext === '.html') {
+    for (const m of content.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+      const startLine = content.slice(0, m.index ?? 0).split('\n').length
+      scriptChunks.push({ code: m[1] || '', startLine })
+    }
+  } else {
+    scriptChunks = [{ code: content, startLine: 1 }]
+  }
+
+  for (const chunk of scriptChunks) {
+    const lines = chunk.code.split('\n')
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) continue
+      const noComments = line.replace(/(^|[^:\\])\/\/.*$/, '$1')
+      if (/\b(?:window|self|globalThis)\.(?:alert|confirm|prompt)\s*\(/.test(noComments)) {
+        out.push({
+          file: rel,
+          line: chunk.startLine + i,
+          rule: '禁用浏览器原生弹窗 (window.alert/confirm/prompt)',
+          snippet: line.trim().slice(0, 120),
+        })
+        continue
+      }
+      // Bare alert/confirm/prompt invocation (exclude method/function definitions and string prose)
+      const withoutStrings = noComments.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, '""')
+      if (/(?:^|[;={!,(?:\s])(?:alert|confirm|prompt)\s*\(/.test(withoutStrings)) {
+        const isDecl = /^\s*(?:export\s+)?(?:public\s+|private\s+|protected\s+|static\s+|async\s+|function\s+)+(?:alert|confirm|prompt)\s*\(|^\s*(?:alert|confirm|prompt)\s*\([^)]*\)\s*(?::[^{;]+)?\{/.test(withoutStrings)
+        const isMemberCall = /\.(?:alert|confirm|prompt)\s*\(/.test(withoutStrings)
+        if (!isDecl && !isMemberCall) {
+          out.push({
+            file: rel,
+            line: chunk.startLine + i,
+            rule: '禁用浏览器原生弹窗 (alert/confirm/prompt)',
+            snippet: line.trim().slice(0, 120),
+          })
+        }
+      }
+    }
+  }
+  return out
+}
 
 export function buildDesignCraftEvalScript(portalIds: string[] = []): string {
   const portalsJson = JSON.stringify(portalIds)
@@ -144,10 +197,10 @@ export function buildDesignCraftEvalScript(portalIds: string[] = []): string {
         if (m) pushUnique(rawMarkdownHits, desc(node) + ' 裸露未渲染 Markdown 星号: ' + m[0].slice(0, 28));
       }
 
-      // 2. WCAG contrast floor on visible interactive buttons & primary labels
-      const textCandidates = Array.from(document.querySelectorAll('button, a[href], th, label, h1, h2, h3, p'))
+      // 2. WCAG AA contrast floor on visible text, labels, controls & inputs
+      const textCandidates = Array.from(document.querySelectorAll('button, a[href], th, td, label, span, input, textarea, h1, h2, h3, p'))
         .filter(el => isVisible(el) && !(el instanceof HTMLButtonElement && el.disabled))
-        .slice(0, 120);
+        .slice(0, 260);
       for (const el of textCandidates) {
         const st = window.getComputedStyle(el);
         if (parseFloat(st.opacity || '1') < 0.75) continue;
@@ -155,17 +208,21 @@ export function buildDesignCraftEvalScript(portalIds: string[] = []): string {
           pushUnique(structuralSlopHits, desc(el) + ' 禁用渐变裁剪文字 (background-clip:text)');
           continue;
         }
-        const directText = Array.from(el.childNodes)
-          .filter(n => n.nodeType === Node.TEXT_NODE)
-          .map(n => (n.textContent || '').trim())
-          .join('');
+        const directText = (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)
+          ? String(el.value || '').trim()
+          : Array.from(el.childNodes)
+              .filter(n => n.nodeType === Node.TEXT_NODE)
+              .map(n => (n.textContent || '').trim())
+              .join('');
         if (directText.length < 2) continue;
         const fg = parseRgba(st.color);
         if (!fg || fg[3] < 0.75) continue;
         const bg = resolveBg(el);
         const ratio = contrast(fg, bg);
         const fs = parseFloat(st.fontSize || '14');
-        const minRatio = fs >= 18 ? 2.8 : 3.4;
+        const fw = parseFloat(st.fontWeight || '400');
+        const isLargeText = fs >= 18 || (fs >= 14 && fw >= 700);
+        const minRatio = isLargeText ? 3.0 : 4.5;
         if (ratio < minRatio) {
           pushUnique(lowContrastHits, desc(el) + ' 文字对比度过低(' + ratio.toFixed(2) + ':1 < ' + minRatio + ':1, "' + directText.slice(0, 16) + '")');
         }
@@ -200,7 +257,7 @@ export function buildDesignCraftEvalScript(portalIds: string[] = []): string {
       const footers = Array.from(document.querySelectorAll('.ds-dialog-foot, .modal-foot, .dialog-footer, .infra-modal-foot, [class*="modal-foot"], [class*="dialog-foot"]'))
         .filter(isVisible);
       for (const foot of footers) {
-        const primaries = Array.from(foot.querySelectorAll('.ds-btn-primary, .ds-btn-brand, .btn-primary, .sm-primary, button[type="submit"]'))
+        const primaries = Array.from(foot.querySelectorAll('.ds-btn-primary, .ds-btn-brand, .btn-primary, .sm-primary, button.primary, button[type="submit"]'))
           .filter(isVisible);
         if (primaries.length > 1) {
           pushUnique(buttonCraftHits, desc(foot) + ' 同一弹窗/表单页脚存在 ' + primaries.length + ' 个实心主按钮（违反一屏一主原则）');
@@ -210,15 +267,17 @@ export function buildDesignCraftEvalScript(portalIds: string[] = []): string {
       // 4. Structural Anti-Slop: >2 nested bordered cards, >=3px side-stripe cards, purple-pink AI gradient, floating dark island sidebar
       const isBorderedCard = el => {
         const cls = String(el.className || '');
-        if (!/(?:^|\\s|-)(?:card|ds-surface|panel-box)(?:$|\\s|-)/i.test(cls)) return false;
+        if (!/(?:^|\\s|-|_)(?:card|ds-card|ds-surface|panel-box)(?:$|\\s|-|_)/i.test(cls)) return false;
         const st = window.getComputedStyle(el);
-        const bw = parseFloat(st.borderTopWidth || '0');
-        const pad = parseFloat(st.paddingTop || '0');
+        const bt = parseFloat(st.borderTopWidth || '0');
+        const bb = parseFloat(st.borderBottomWidth || '0');
+        const bl = parseFloat(st.borderLeftWidth || '0');
+        const pad = Math.max(parseFloat(st.paddingTop || '0'), parseFloat(st.paddingLeft || '0'));
         const bc = parseRgba(st.borderTopColor);
-        return bw >= 1 && pad >= 10 && (!bc || bc[3] > 0.15);
+        return (bt >= 1 || bb >= 1 || bl >= 1) && pad >= 6 && (!bc || bc[3] > 0.15);
       };
 
-      const allCards = Array.from(document.querySelectorAll('[class*="card"], .ds-surface')).filter(isVisible).slice(0, 100);
+      const allCards = Array.from(document.querySelectorAll('[class*="card"], .ds-card, .ds-surface, .panel-box')).filter(isVisible).slice(0, 120);
       for (const card of allCards) {
         const st = window.getComputedStyle(card);
         const bl = parseFloat(st.borderLeftWidth || '0');
@@ -303,6 +362,14 @@ export function runAntiStubGate(workspace: string, baselineCommit: string, commi
   }
 
   const violations: AntiStubViolation[] = []
+  const seenKeys = new Set<string>()
+  const pushViolation = (v: AntiStubViolation) => {
+    const key = `${v.file}:${v.line}:${v.rule}`
+    if (!seenKeys.has(key) && violations.length < 25) {
+      seenKeys.add(key)
+      violations.push(v)
+    }
+  }
   let checkedFiles = 0
 
   for (const rel of changed) {
@@ -312,26 +379,50 @@ export function runAntiStubGate(workspace: string, baselineCommit: string, commi
     const full = join(workspace, rel)
     if (!existsSync(full) || !statSync(full).isFile() || statSync(full).size > 512 * 1024) continue
     checkedFiles++
-    const lines = readFileSync(full, 'utf8').split('\n')
+    const content = readFileSync(full, 'utf8')
+    const lines = content.split('\n')
     const isFrontend = FRONTEND_EXTS.has(ext) && (rel.includes('public/') || rel.includes('web/') || rel.includes('ui/') || rel.includes('client/') || ext === '.html')
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
       for (const [pattern, rule] of COMMON_STUB_RULES) {
         if (pattern.test(line)) {
-          violations.push({ file: rel, line: i + 1, rule, snippet: line.trim().slice(0, 120) })
+          pushViolation({ file: rel, line: i + 1, rule, snippet: line.trim().slice(0, 120) })
         }
       }
       if (isFrontend) {
         for (const [pattern, rule] of FRONTEND_STUB_RULES) {
           if (pattern.test(line)) {
-            // Skip lines that are clearly comments
             if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) continue
-            violations.push({ file: rel, line: i + 1, rule, snippet: line.trim().slice(0, 120) })
+            pushViolation({ file: rel, line: i + 1, rule, snippet: line.trim().slice(0, 120) })
           }
         }
       }
       if (violations.length >= 25) break
+    }
+
+    // Multi-line scanning across full file text (catches multi-line setTimeout stubs, block TODO comments, and empty handlers)
+    for (const [pattern, rule] of COMMON_MULTILINE_STUB_RULES) {
+      const rx = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`)
+      for (const m of content.matchAll(rx)) {
+        const lineNum = content.slice(0, m.index ?? 0).split('\n').length
+        pushViolation({ file: rel, line: lineNum, rule, snippet: m[0].replace(/\s+/g, ' ').trim().slice(0, 120) })
+        if (violations.length >= 25) break
+      }
+    }
+
+    if (isFrontend) {
+      for (const [pattern, rule] of FRONTEND_MULTILINE_STUB_RULES) {
+        const rx = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`)
+        for (const m of content.matchAll(rx)) {
+          const lineNum = content.slice(0, m.index ?? 0).split('\n').length
+          pushViolation({ file: rel, line: lineNum, rule, snippet: m[0].replace(/\s+/g, ' ').trim().slice(0, 120) })
+          if (violations.length >= 25) break
+        }
+      }
+      for (const pv of detectNativePopupStubs(rel, ext, content)) {
+        pushViolation(pv)
+      }
     }
     if (violations.length >= 25) break
   }
@@ -450,11 +541,26 @@ async function openChromeCdpSession(
 
 export async function runBrowserRuntimeSmoke(
   url: string,
-  options: { expect?: string[]; timeoutMs?: number; requiredPortalIds?: string[]; enforceDesignCraft?: boolean } = {},
+  options: { expect?: string[]; timeoutMs?: number; requiredPortalIds?: string[]; enforceDesignCraft?: boolean; requireCdp?: boolean } = {},
 ): Promise<BrowserRuntimeSmokeReport> {
   const reqPortals = (options.requiredPortalIds ?? []).filter(Boolean)
   const chrome = findChrome()
   if (!chrome || typeof WebSocket === 'undefined') {
+    if (options.requireCdp) {
+      return {
+        ok: false,
+        mode: 'static-fallback',
+        url,
+        textLength: 0,
+        interactiveCount: 0,
+        clickedTabs: 0,
+        consoleErrors: [],
+        pageErrors: [],
+        failedRequests: [],
+        stubMatches: [],
+        error: 'Chrome CDP required (requireCdp=true) but Chrome/Chromium or global WebSocket is unavailable',
+      }
+    }
     try {
       const fallback = await runBrowserSmokeCheck(url, { expect: options.expect })
       let missingPortals: string[] = []
@@ -570,12 +676,15 @@ export async function runBrowserRuntimeSmoke(
 
     // Evaluate DOM health & click safe navigation tabs to verify live interactivity + multi-portal coverage
     const reqPortalsJson = JSON.stringify(reqPortals)
+    const expectNeedlesJson = JSON.stringify(options.expect ?? [])
     const evalRes = await send('Runtime.evaluate', {
       returnByValue: true,
       awaitPromise: true,
       expression: `(async () => {
         const requiredPortals = ${reqPortalsJson};
+        const expectNeedles = ${expectNeedlesJson};
         const text = (document.body?.innerText || '').trim();
+        const missingExpected = expectNeedles.filter(needle => !text.includes(needle));
         const interactive = document.querySelectorAll('button, a[href], input, select, textarea, [role="tab"]').length;
         const stubPatterns = ['敬请期待', '功能开发中', 'Lorem ipsum', 'TODO:', '演示 401 与 200', '拓扑字段演示', '接口调试台', '接口自测台'];
         const stubMatches = stubPatterns.filter(p => text.includes(p));
@@ -624,7 +733,7 @@ export async function runBrowserRuntimeSmoke(
             }
           }
         }
-        return { textLength: text.length, interactiveCount: interactive, clickedTabs, stubMatches, missingPortals, sample: text.slice(0, 400) };
+        return { textLength: text.length, interactiveCount: interactive, clickedTabs, stubMatches, missingPortals, missingExpected, sample: text.slice(0, 400) };
       })()`,
     }, 10000)
 
@@ -702,6 +811,7 @@ export async function runBrowserRuntimeSmoke(
       clickedTabs?: number
       stubMatches?: string[]
       missingPortals?: string[]
+      missingExpected?: string[]
       sample?: string
     }
     const textLength = Number(val.textLength ?? 0)
@@ -709,9 +819,9 @@ export async function runBrowserRuntimeSmoke(
     const clickedTabs = Number(val.clickedTabs ?? 0)
     const stubMatches = Array.isArray(val.stubMatches) ? val.stubMatches : []
     const missingPortals = Array.isArray(val.missingPortals) ? val.missingPortals : []
-    const sample = String(val.sample ?? '')
-
-    const missingExpected = (options.expect ?? []).filter(needle => !sample.includes(needle))
+    const missingExpected = Array.isArray(val.missingExpected)
+      ? val.missingExpected
+      : (options.expect ?? []).filter(needle => !String(val.sample ?? '').includes(needle))
     const issues: string[] = []
     if (textLength < 15) issues.push(`页面疑似白屏或未渲染（可见文本仅 ${textLength} 字符）`)
     if (pageErrors.length) issues.push(`运行时 JS 异常 ${pageErrors.length} 条：${pageErrors[0]}`)
@@ -759,12 +869,13 @@ export async function runBrowserRuntimeSmoke(
 
 export async function runDesignCraftGate(
   url: string,
-  options: { requiredPortalIds?: string[]; timeoutMs?: number } = {},
+  options: { requiredPortalIds?: string[]; timeoutMs?: number; requireCdp?: boolean } = {},
 ): Promise<DesignCraftAuditReport> {
   const smoke = await runBrowserRuntimeSmoke(url, {
     requiredPortalIds: options.requiredPortalIds,
     timeoutMs: options.timeoutMs,
     enforceDesignCraft: true,
+    requireCdp: options.requireCdp,
   })
   return smoke.designCraft ?? {
     ok: smoke.ok,
@@ -916,14 +1027,32 @@ export type QaContractDepthResult = {
  */
 export function checkDesignArtifact(
   content: string,
-  options: { isBrownfield?: boolean; requireDeepContract?: boolean } = {},
+  options: {
+    isBrownfield?: boolean
+    requireDeepContract?: boolean
+    ecosystem?: string
+    hasFrontend?: boolean
+    hasStatefulTx?: boolean
+    hasAi?: boolean
+    hasSearchIndex?: boolean
+  } = {},
 ): DesignCheckResult {
   const trimmed = (content || '').trim()
   const charCount = trimmed.length
+  const hasFrontend = options.hasFrontend !== false
+  const hasStatefulTx = options.hasStatefulTx !== false
+  const hasAi = options.hasAi !== false
+  const hasSearchIndex = options.hasSearchIndex === true || hasAi
+
   const checks: { name: string; pattern: RegExp; requiredForBrownfield?: boolean }[] = [
-    { name: '架构与模块边界', pattern: /架构|模块|目录|分层|组件|边界|architecture|module|component|layout|boundary/i },
-    { name: '数据模型与状态流转', pattern: /数据|表结构|表|实体|字段|状态机|状态流转|存储|schema|table|entity|state|model|sqlite|sql/i },
-    { name: '接口契约与并发/权限策略', pattern: /接口|API|路由|契约|并发|锁|事务|权限|鉴权|异常|错误|contract|endpoint|route|concurrency|lock|auth|error/i },
+    { name: '架构与模块边界', pattern: /架构|模块|目录|分层|组件|边界|architecture|module|component|layout|boundary|internal\/|cmd\/|app\//i },
+    {
+      name: hasStatefulTx ? '数据模型与状态流转' : '数据结构与边界状态',
+      pattern: hasStatefulTx
+        ? /数据|表结构|表|实体|字段|状态机|状态流转|存储|schema|table|entity|state|model|sqlite|sql/i
+        : /数据|表|结构体|接口体|配置|状态|schema|struct|type|interface|model|table|config|sql|yaml/i,
+    },
+    { name: '接口契约与并发/权限策略', pattern: /接口|API|路由|命令行|命令|契约|并发|锁|事务|权限|鉴权|异常|错误|contract|endpoint|route|cli|command|concurrency|lock|auth|error/i },
   ]
   if (options.isBrownfield) {
     checks.push({
@@ -948,19 +1077,27 @@ export function checkDesignArtifact(
   const deepChecks: { name: string; pattern: RegExp }[] = [
     {
       name: '模块化领域与卫兵目录拓扑',
-      pattern: /(?:`?src\/domains\/[a-z0-9_.-]+`?|`?src\/guards\/[a-z0-9_.-]+`?|`?public\/cards\/[a-z0-9_.-]+`?)/i,
+      pattern: hasFrontend
+        ? /(?:`?src\/domains\/[a-z0-9_.-]+`?|`?src\/guards\/[a-z0-9_.-]+`?|`?public\/cards\/[a-z0-9_.-]+`?)/i
+        : /(?:`?(?:src|internal|app|cmd|pkg|services|handlers|routers)\/[a-z0-9_./-]+`?)/i,
     },
     {
-      name: '状态机熔断与乐观版本锁矩阵',
-      pattern: /(?:unresolved_streak|loop[_-]?breaker|连续未决|前置.*核验|防幻觉)[\s\S]{0,1800}?(?:\b409\b|expectedVersion|version\s*(?:INTEGER|=|\+)|action[_-]?token|idempotency[_-]?key)|(?:\b409\b|expectedVersion|version\s*(?:INTEGER|=|\+)|action[_-]?token|idempotency[_-]?key)[\s\S]{0,1800}?(?:unresolved_streak|loop[_-]?breaker|连续未决|前置.*核验|防幻觉|状态流转)/i,
+      name: hasStatefulTx ? '状态机熔断与乐观版本锁矩阵' : '边界错误码与并发/重试韧性矩阵',
+      pattern: hasStatefulTx
+        ? /(?:unresolved_streak|loop[_-]?breaker|连续未决|前置.*核验|防幻觉)[\s\S]{0,1800}?(?:\b409\b|expectedVersion|version\s*(?:INTEGER|=|\+)|action[_-]?token|idempotency[_-]?key)|(?:\b409\b|expectedVersion|version\s*(?:INTEGER|=|\+)|action[_-]?token|idempotency[_-]?key)[\s\S]{0,1800}?(?:unresolved_streak|loop[_-]?breaker|连续未决|前置.*核验|防幻觉|状态流转)/i
+        : /(?:\b400\b|\b401\b|\b403\b|\b404\b|\b409\b|\b422\b|\b429\b|exit\s*code|非\s*0|backoff|retry|timeout|graceful|idempoten|validation|并发|校验)/i,
     },
     {
-      name: '生成式富业务卡片载荷契约',
-      pattern: /(?:cards\s*[:：]\s*\[|renderRichCard\s*\(|`?(?:entity|confirm|steps|trace|internal_note)`?[\s\S]{0,200}?(?:actionToken|action_token|fields|spans))/i,
+      name: hasFrontend ? '生成式富业务卡片载荷契约' : '接口输入输出与错误信封契约',
+      pattern: hasFrontend
+        ? /(?:cards\s*[:：]\s*\[|renderRichCard\s*\(|`?(?:entity|confirm|steps|trace|internal_note)`?[\s\S]{0,200}?(?:actionToken|action_token|fields|spans))/i
+        : /(?:(?:GET|POST|PUT|PATCH|DELETE)\s+\/[a-z0-9_/:.-]+|--[a-z0-9-]+|JSON\s*Schema|Protobuf|status\s*\d{3}|response|stdout|stderr)/i,
     },
     {
-      name: '原生倒排索引与规模化业务种子',
-      pattern: /(?:USING\s+fts5|\bfts5\b[\s\S]{0,160}?\bbm25\b|USING\s+GIN|tsvector)[\s\S]{0,1500}?src\/seed\.mjs|src\/seed\.mjs[\s\S]{0,1500}?(?:USING\s+fts5|\bfts5\b|USING\s+GIN|bm25|倒排索引)/i,
+      name: hasSearchIndex ? '原生倒排索引与规模化业务种子' : '存储Schema与配置初始化契约',
+      pattern: hasSearchIndex
+        ? /(?:USING\s+fts5|\bfts5\b[\s\S]{0,160}?\bbm25\b|USING\s+GIN|tsvector)[\s\S]{0,1500}?src\/seed\.mjs|src\/seed\.mjs[\s\S]{0,1500}?(?:USING\s+fts5|\bfts5\b|USING\s+GIN|bm25|倒排索引)/i
+        : /(?:CREATE TABLE|\.sql|migration|schema|struct\b|interface\b|config|fixture|seed)/i,
     },
   ]
   const deepMatched: string[] = []
@@ -997,15 +1134,19 @@ export function checkDesignArtifact(
   }
 }
 
-function stripJsCommentsForGate(src: string): string {
-  return String(src || '')
+function stripCodeCommentsForGate(src: string, filePath = ''): string {
+  const noC = String(src || '')
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/(^|[^:\\])\/\/.*$/gm, '$1')
+  if (/\.py$/i.test(filePath)) {
+    return noC.replace(/(^|\s)#.*$/gm, '$1')
+  }
+  return noC
 }
 
 function extractAssertionStatements(codeOnly: string): string[] {
   const statements: string[] = []
-  const rx = /\b(?:assert(?:\.[a-zA-Z_$][\w$]*)?|expect)\s*\(/g
+  const rx = /\b(?:assert(?:\.[a-zA-Z_$][\w$]*)?|assert_eq!|assert_ne!|assert!|require\.[a-zA-Z_$][\w$]*|expect|t\.(?:Error|Errorf|Fatal|Fatalf)|pytest\.raises|self\.assert[A-Za-z0-9_]*)\s*\(/g
   let m: RegExpExecArray | null
   while ((m = rx.exec(codeOnly)) !== null) {
     const start = m.index
@@ -1033,51 +1174,71 @@ function extractAssertionStatements(codeOnly: string): string[] {
     }
     statements.push(codeOnly.slice(start, end))
   }
+  // Python bare statement `assert expr`
+  for (const pm of codeOnly.matchAll(/^[ \t]*assert\s+(?!\s*\()([^\n]+)/gm)) {
+    statements.push(pm[0])
+  }
   return statements
 }
 
 /**
- * Deterministic adversarial depth check for M2 independent QA contract tests (v0.44 hardened).
- * Strips all comments first and inspects real executable assertion calls (`assert.*` / `expect(...)`)
- * so comment-only stubs or bare keywords can NEVER pass:
- *   1) Fake/Non-existent Entity Anti-Hallucination or Deterministic Boundary Refusal (404/403/400)
- *   2) Multi-Turn State Progression / Slot Clarification / Unresolved Loop-Breaker Escalation
- *   3) Optimistic Concurrency Conflict (409 / version) or Two-Step Action Token / Idempotency
- *   4) Frontend Portal / Generative Rich UI Card Contract Assertions
+ * Deterministic adversarial depth check for M2 independent QA contract tests (v0.44 hardened, v0.56 multi-stack).
+ * Strips all comments first and inspects real executable assertion calls across JS/TS/Go/Python/Rust
+ * so comment-only stubs or bare keywords can NEVER pass.
  */
 export function checkQaContractDepth(
   files: { path: string; content: string }[],
-  options: { requireAdversarialDepth?: boolean } = {},
+  options: {
+    requireAdversarialDepth?: boolean
+    ecosystem?: string
+    hasFrontend?: boolean
+    hasStatefulTx?: boolean
+    hasAi?: boolean
+  } = {},
 ): QaContractDepthResult {
-  const codeOnly = files.map(f => stripJsCommentsForGate(f.content)).join('\n')
+  const codeOnly = files.map(f => stripCodeCommentsForGate(f.content, f.path)).join('\n')
   const assertionList = extractAssertionStatements(codeOnly)
   const assertionsJoined = assertionList.join('\n')
-  const hasExecutableTests = assertionList.length > 0 && /\b(?:test|it)\s*\(/.test(codeOnly)
-  const requestCallCount = (codeOnly.match(/\b(?:fetch|http\.request|https\.request)\s*\(/g) ?? []).length
+  const hasFrontend = options.hasFrontend !== false
+  const hasStatefulTx = options.hasStatefulTx !== false
+  const hasAi = options.hasAi !== false
+  const hasMultiLangTests = files.some(f => /\.(?:go|py|rs)$/i.test(f.path))
+  const hasTestBlock =
+    /\b(?:test|it)\s*\(/.test(codeOnly) ||
+    /func\s+Test[A-Z_]\w*\s*\(/.test(codeOnly) ||
+    /def\s+test_[a-zA-Z0-9_]+\s*\(/.test(codeOnly) ||
+    /#\[test\]/.test(codeOnly)
+  const hasExecutableTests = assertionList.length > 0 && (hasTestBlock || !hasMultiLangTests)
+  const requestCallCount = (codeOnly.match(/\b(?:fetch|http\.request|https\.request|httptest\.NewRequest|client\.(?:get|post|put|delete)|execFileSync|spawnSync)\s*\(/g) ?? []).length
 
   const dimensions: { name: string; matched: boolean }[] = [
     {
       name: '虚构实体防幻觉与边界拒答断言',
       matched: hasExecutableTests &&
-        /(?:\b404\b|\b403\b|\b400\b|not[_-]?found|unauthorized|forbidden|拒答|未找到|查无|不存在|entity_not_found)/i.test(assertionsJoined),
+        /(?:\b404\b|\b403\b|\b400\b|\b422\b|not[_-]?found|unauthorized|forbidden|invalid|拒答|未找到|查无|不存在|entity_not_found|err\s*!=\s*nil|status\s*!=\s*0)/i.test(assertionsJoined),
     },
     {
-      name: '多轮状态流转与未决熔断升级断言',
+      name: hasAi || hasStatefulTx ? '多轮状态流转与未决熔断升级断言' : '多步状态迁移与异常恢复断言',
       matched: hasExecutableTests &&
         (requestCallCount >= 2 || assertionList.length >= 2) &&
-        /(?:unresolved_streak|streak|escalat|handoff|loop[_-]?breaker|awaiting_slot|转人工|熔断|['"`](?:escalated|handoff|resolved|confirmed|cancelled|closed|in_progress)['"`])/i.test(assertionsJoined),
+        (hasAi || hasStatefulTx
+          ? /(?:unresolved_streak|streak|escalat|handoff|loop[_-]?breaker|awaiting_slot|转人工|熔断|['"`](?:escalated|handoff|resolved|confirmed|cancelled|closed|in_progress)['"`])/i.test(assertionsJoined)
+          : /(?:retry|backoff|timeout|recover|graceful|closed|settled|processed|done|failed|completed|status|state)/i.test(assertionsJoined)),
     },
     {
-      name: '并发乐观锁(409/version)与幂等令牌断言',
+      name: hasStatefulTx ? '并发乐观锁(409/version)与幂等令牌断言' : '并发竞争/限流与幂等保护断言',
       matched: hasExecutableTests && (
-        /(?:\b409\b|expectedVersion|version|idempoten|action[_-]?token|actionToken|conflict)/i.test(assertionsJoined) ||
-        (/\bPromise\.all\s*\(/.test(codeOnly) && assertionList.length >= 2)
+        /(?:\b409\b|\b429\b|expectedVersion|version|idempoten|action[_-]?token|actionToken|conflict|duplicate|rate[_-]?limit|concurrent|WaitGroup)/i.test(assertionsJoined) ||
+        (/\b(?:Promise\.all|sync\.WaitGroup|asyncio\.gather)\b/.test(codeOnly) && assertionList.length >= 2)
       ),
     },
     {
-      name: '前端门户脚本与生成式富业务卡片断言',
-      matched: hasExecutableTests &&
-        /(?:data-portal|portal-us|renderRichCard|data-rich-card|\.cards\b|['"`]cards['"`]|ui-kit)/i.test(assertionsJoined),
+      name: hasFrontend ? '前端门户脚本与生成式富业务卡片断言' : '接口响应Schema/CLI输出契约断言',
+      matched: hasExecutableTests && (
+        hasFrontend
+          ? /(?:data-portal|portal-us|renderRichCard|data-rich-card|\.cards\b|['"`]cards['"`]|ui-kit)/i.test(assertionsJoined)
+          : /(?:content-type|application\/json|schema|items|code|error|stdout|exit|headers|payload|['"`][a-z_]+['"`])/i.test(assertionsJoined)
+      ),
     },
   ]
 
@@ -1406,15 +1567,60 @@ function isStageReachedOrPassed(currentStageId: string | undefined, sunsetStage:
   return false
 }
 
-function collectProductionSourceFiles(dir: string, rootDir = dir, acc: string[] = []): string[] {
-  if (!dir || !existsSync(dir) || acc.length >= 60) return acc
+const MAX_MOCK_LEDGER_SOURCE_FILES = 500
+
+function extractOnlyComments(src: string): string {
+  const comments: string[] = []
+  let i = 0
+  let inS = false
+  let inD = false
+  let inT = false
+  while (i < src.length) {
+    const ch = src[i]
+    const next = src[i + 1] ?? ''
+    if (!inS && !inD && !inT) {
+      if (ch === '/' && next === '/') {
+        const end = src.indexOf('\n', i)
+        const sliceEnd = end < 0 ? src.length : end
+        comments.push(src.slice(i, sliceEnd))
+        i = sliceEnd
+        continue
+      }
+      if (ch === '/' && next === '*') {
+        const end = src.indexOf('*/', i + 2)
+        const sliceEnd = end < 0 ? src.length : end + 2
+        comments.push(src.slice(i, sliceEnd))
+        i = sliceEnd
+        continue
+      }
+      if (ch === '\'') inS = true
+      else if (ch === '"') inD = true
+      else if (ch === '`') inT = true
+      i++
+      continue
+    }
+    if (ch === '\\') {
+      i += 2
+      continue
+    }
+    if (inS && ch === '\'') inS = false
+    else if (inD && ch === '"') inD = false
+    else if (inT && ch === '`') inT = false
+    i++
+  }
+  return comments.join('\n')
+}
+
+function collectProductionSourceFiles(dir: string, rootDir = resolve(dir), acc: string[] = []): string[] {
+  const absDir = resolve(dir)
+  if (!dir || !existsSync(absDir) || acc.length >= MAX_MOCK_LEDGER_SOURCE_FILES) return acc
   let entries
-  try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return acc }
+  try { entries = readdirSync(absDir, { withFileTypes: true }) } catch { return acc }
   for (const ent of entries) {
-    if (acc.length >= 60) break
+    if (acc.length >= MAX_MOCK_LEDGER_SOURCE_FILES) break
     if (ent.name.startsWith('.') || ent.name === 'node_modules' || ent.name === 'test' || ent.name === 'tests' || ent.name === 'docs') continue
-    const full = join(dir, ent.name)
-    const rel = full.slice(rootDir.length).replace(/^[/\\]+/, '')
+    const full = join(absDir, ent.name)
+    const rel = relative(rootDir, full).replaceAll('\\', '/')
     if (ent.isDirectory()) {
       collectProductionSourceFiles(full, rootDir, acc)
     } else if (ent.isFile() && CODE_EXTS.has(extname(ent.name).toLowerCase()) && !isTestOrDocFile(rel)) {
@@ -1483,16 +1689,18 @@ export async function probeTargetMockLedger(
 
   const undeclaredSuspectFiles: string[] = []
   if (workspace && existsSync(workspace)) {
-    const files = collectProductionSourceFiles(workspace)
+    const absRoot = resolve(workspace)
+    const files = collectProductionSourceFiles(absRoot, absRoot)
     for (const rel of files) {
-      const full = join(workspace, rel)
+      const full = join(absRoot, rel)
       try {
         if (statSync(full).size > 300 * 1024) continue
         const text = readFileSync(full, 'utf8')
-        if (SILENT_IMPERSONATION_RE.test(text) && declaredIntegrations.length === 0 && !HONEST_DISCLOSURE_RE.test(text)) {
+        if (SILENT_IMPERSONATION_RE.test(text) && !HONEST_DISCLOSURE_RE.test(text)) {
           undeclaredSuspectFiles.push(rel)
         }
-        const tm = text.match(TEMP_MOCK_MARKER_RE)
+        const commentOnlyText = extractOnlyComments(text)
+        const tm = commentOnlyText.match(TEMP_MOCK_MARKER_RE)
         if (tm && isStageReachedOrPassed(opts.currentStageId, tm[1], isFinal)) {
           expiredMocks.push(`${rel} (残留 // TEMP_MOCK${tm[1] ? ` sunset=${tm[1]}` : ''} 临时桩未转正)`)
         }

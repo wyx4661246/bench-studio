@@ -112,8 +112,10 @@ export function normalizeGateMessageToEn(raw: string): string {
   for (const [rx, en] of GATE_RULE_MAP) {
     if (rx.test(s)) return en
   }
-  const lockMatch = s.match(/^锁定契约发生变化[:：]\s*(.+)$/)
-  if (lockMatch) return `Locked QA contract modified: ${lockMatch[1]}`
+  const lockMatch = s.match(/^(?:Locked QA contract modified\s*\(([^)]+)\)\s*\/\s*)?锁定契约发生变化[:：]\s*(.+)$/)
+  if (lockMatch) return `Locked QA contract modified: ${lockMatch[2] || lockMatch[1]}`
+  const buildBoundMatch = s.match(/^Build stage cannot modify locked contract or design path\s*\/\s*.+?[:：]\s*(.+)$/)
+  if (buildBoundMatch) return `Build stage cannot modify locked contract or design path: ${buildBoundMatch[1]}`
   const scopeMatch = s.match(/^变更超出方案写入范围[:：]\s*(.+)$/)
   if (scopeMatch) return `Changes exceed allowed paths: ${scopeMatch[1]}`
   const expItemMatch = s.match(/^(.+?)\s*\(残留\s*\/\/\s*TEMP_MOCK(?:\s+sunset=([A-Za-z0-9_-]+))?\s*临时桩未转正\)$/)

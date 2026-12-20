@@ -52,7 +52,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "test": "node --test test/*.test.ts",
+    "test": "node --test --test-concurrency=6 test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "eval": "node benchmarks/run-eval.mjs",
     "verify": "npm run typecheck && npm test && npm run eval",

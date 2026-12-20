@@ -1,6 +1,6 @@
 {
   "schemaVersion": "bench.eval.v1",
-  "measuredAt": "2026-12-20T11:43:30.954Z",
+  "measuredAt": "2026-12-20T12:27:59.432Z",
   "nodeVersion": "v22.22.2",
   "platform": "darwin/arm64",
   "requireCdp": false,
@@ -10,7 +10,7 @@
     "harnessScore": "10/10",
     "baselineCatchRatePct": 0,
     "harnessCatchRatePct": 100,
-    "parallelReadSpeedup": 5.91,
+    "parallelReadSpeedup": 1.63,
     "cdpExecuted": true
   },
   "scenarios": [
@@ -47,15 +47,15 @@
     {
       "id": "E5",
       "name": "Parallel Read-Only Tool Batching Speedup",
-      "baselineMs": 48.19,
-      "harnessMs": 8.15,
-      "speedup": 5.91,
+      "baselineMs": 25.63,
+      "harnessMs": 15.75,
+      "speedup": 1.63,
       "parallelBatches": 1,
       "parallelCalls": 60,
       "maxConcurrentReads": 60,
       "baselineCaught": false,
       "harnessCaught": true,
-      "detail": "Real 60x128KB disk reads: sequential 48.19ms (maxConcurrent=1) -> Bench parallel batch 8.15ms (5.91x faster, maxConcurrent=60, write barrier preserved)"
+      "detail": "Real 60x128KB disk reads: sequential 25.63ms (maxConcurrent=1) -> Bench parallel batch 15.75ms (1.63x faster, maxConcurrent=60, write barrier preserved)"
     },
     {
       "id": "B1",

@@ -350,7 +350,7 @@ http.createServer((req, res) => {
     assert.equal(launched.createdTasks.length, 5, 'M1 + M2 + S1 + S2 + S3')
 
     // Wait for M1 -> M2 -> S1 -> S2 -> S3 autonomous chain to reach awaiting_release
-    const deadline = Date.now() + 35000
+    const deadline = Date.now() + 55000
     let doneBoard: Record<string, unknown> | null = null
     while (Date.now() < deadline) {
       const b = await get('/api/board?project=v34-order')

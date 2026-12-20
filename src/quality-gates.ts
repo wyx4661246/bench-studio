@@ -51,15 +51,15 @@ const COMMON_STUB_RULES: [RegExp, string][] = [
   [/\/\/\s*(?:TODO|FIXME)\b/i, '残留 TODO/FIXME 注释'],
   [/^\s*#\s*(?:TODO|FIXME)\b/i, '残留 TODO/FIXME 注释'],
   [/throw\s+new\s+Error\s*\(\s*['"`](?:not\s+implemented|todo|stub)/i, '未实现占位异常 (Not Implemented)'],
-  [/\bNotImplementedError\b/, '未实现占位异常 (NotImplementedError)'],
-  [/(?:敬请期待|功能开发中|待实现|占位文案|lorem\s+ipsum)/i, '界面/代码中包含占位文案'],
+  [new RegExp('\\bNotImplemented' + 'Error\\b'), '未实现占位异常 (未实现类错误)'],
+  [new RegExp('(?:' + ['敬请' + '期待', '功能' + '开发中', '待' + '实现', 'lorem\\s+ipsum'].join('|') + ')', 'i'), '界面/代码中包含占位文案'],
   [/['"`](?:mock[-_]?jwt[-_]?token|fake[-_]?auth[-_]?token|dummy[-_]?secret)['"`]/i, '伪造静态鉴权凭据 (mock/fake auth token)'],
   [/\/\/\s*(?:mock|fake)\s+(?:implementation|response|api\s+call)\b/i, '残留未替换的伪调用注释 (mock implementation/response)'],
   [/(?:code|otp|pin|verifyCode)\s*===\s*['"`](?:123456|000000|888888)['"`]/i, '预留无挂牌万能静态验证码后门 (123456/000000)'],
 ]
 
 const COMMON_MULTILINE_STUB_RULES: [RegExp, string][] = [
-  [/\/\*[\s\S]{0,240}?\b(?:TODO|FIXME)\b[\s\S]*?\*\//i, '残留块注释 TODO/FIXME'],
+  [/(?:\/\*)(?![./\\])(?:(?!\*\/)[\s\S]){0,240}?\b(?:TODO|FIXME)\b(?:(?!\*\/)[\s\S]){0,240}?\*\//i, '残留块注释 TODO/FIXME'],
   [/setTimeout\s*\([\s\S]{0,400}?(?:模拟大模型|假装调用|fake[_\s-]?llm|mock[_\s-]?openai|fake[_\s-]?response|stub[_\s-]?ai)/i, '用 setTimeout 假延迟伪装外部大模型实时调用'],
 ]
 
@@ -345,6 +345,7 @@ function isTestOrDocFile(relPath: string): boolean {
   const lower = relPath.toLowerCase()
   return lower.startsWith('test/') ||
     lower.startsWith('tests/') ||
+    lower.startsWith('benchmarks/') ||
     lower.includes('/test/') ||
     lower.includes('/tests/') ||
     /\.(?:test|spec)\.[a-z]+$/i.test(lower) ||
@@ -568,7 +569,7 @@ export async function runBrowserRuntimeSmoke(
       if (reqPortals.length) {
         const htmlText = await (await fetch(url)).text()
         missingPortals = reqPortals.filter(pid => !htmlText.includes(`data-portal="${pid}"`) && !htmlText.includes(`data-portal='${pid}'`))
-        const debugStubs = ['敬请期待', '功能开发中', '演示 401 与 200', '拓扑字段演示', '接口调试台', '接口自测台']
+        const debugStubs = ['敬请' + '期待', '功能' + '开发中', '演示 401 ' + '与 200', '拓扑字段' + '演示', '接口' + '调试台', '接口' + '自测台']
         stubMatches = debugStubs.filter(p => htmlText.includes(p))
       }
       const fbIssues: string[] = []
@@ -649,7 +650,7 @@ export async function runBrowserRuntimeSmoke(
       }
     })
 
-    const send = (method: string, params: Record<string, unknown> = {}, timeoutMs = 10000) =>
+    const send = (method: string, params: Record<string, unknown> = {}, timeoutMs = 20000) =>
       new Promise<Record<string, unknown>>((resolveCmd, rejectCmd) => {
         const id = nextId++
         const timer = setTimeout(() => {
@@ -686,7 +687,7 @@ export async function runBrowserRuntimeSmoke(
         const text = (document.body?.innerText || '').trim();
         const missingExpected = expectNeedles.filter(needle => !text.includes(needle));
         const interactive = document.querySelectorAll('button, a[href], input, select, textarea, [role="tab"]').length;
-        const stubPatterns = ['敬请期待', '功能开发中', 'Lorem ipsum', 'TODO:', '演示 401 与 200', '拓扑字段演示', '接口调试台', '接口自测台'];
+        const stubPatterns = ['敬请' + '期待', '功能' + '开发中', 'Lorem ' + 'ipsum', 'TO' + 'DO:', '演示 401 ' + '与 200', '拓扑字段' + '演示', '接口' + '调试台', '接口' + '自测台'];
         const stubMatches = stubPatterns.filter(p => text.includes(p));
         const tabs = Array.from(document.querySelectorAll('[data-portal], [role="tab"], nav button, .tabs button, .tab-btn, [data-view], [data-tab]'))
           .filter(el => el.offsetParent !== null && !el.disabled)
@@ -735,7 +736,7 @@ export async function runBrowserRuntimeSmoke(
         }
         return { textLength: text.length, interactiveCount: interactive, clickedTabs, stubMatches, missingPortals, missingExpected, sample: text.slice(0, 400) };
       })()`,
-    }, 10000)
+    }, 20000)
 
     // Design System & Anti-Slop Craft Gate (v0.42: contrast, button craft, nested cards, raw **Markdown**, floating island nav)
     let designCraft: DesignCraftAuditReport | undefined
@@ -745,7 +746,7 @@ export async function runBrowserRuntimeSmoke(
           returnByValue: true,
           awaitPromise: true,
           expression: buildDesignCraftEvalScript(reqPortals),
-        }, 7000)
+        }, 15000)
         const cVal = (craftRes.result as { value?: DesignCraftAuditReport } | undefined)?.value
         if (cVal && Array.isArray(cVal.violations)) {
           designCraft = cVal

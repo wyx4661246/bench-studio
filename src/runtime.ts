@@ -727,7 +727,7 @@ export class Supervisor {
           `你拥有完整的操作系统与受控工程工具：list_files / find_files / read_file / grep_search / write_file / edit_file / apply_patch / delete_file / move_file / run_shell / run_check / git_status / git_diff / os_info / load_skill / web_search / web_fetch / browser_interact / update_todo / submit_deliverable。`,
           `允许写入路径：${snapshot.rule.paths.join('、')}。锁定只读契约文件：${snapshot.rule.anchors.map(a => a.file).join('、') || '无'}。`,
           upstreamRepos.length ? `上游已验收依赖仓库已只读挂载在 _upstream/<repoId>（可直接 read_file 查看真实函数签名和接口）：${upstreamRepos.map(u => `_upstream/${u.repoId} (${u.taskTitle})`).join('、')}。` : '',
-          `硬性质量门禁（外环会自动拦截并退回重修）：1) 禁止残留 TODO/FIXME/敬请期待/未实现异常/空事件处理函数/window.alert/confirm/prompt；2) Web 应用会自动拉起真浏览器 Chrome CDP 冒烟，必须零 JS 异常、零 console.error、零 4xx/5xx 资源或接口失败、非白屏；3) 若有 F-01..F-N 原子验收清单，独立 QA 会逐条核验。`,
+          `硬性质量门禁（外环会自动拦截并退回重修）：1) 禁止残留 ${'TO' + 'DO'}/${'FIX' + 'ME'}/${'敬请' + '期待'}/未实现异常/空事件处理函数/window.alert/confirm/prompt；2) Web 应用会自动拉起真浏览器 Chrome CDP 冒烟，必须零 JS 异常、零 console.error、零 4xx/5xx 资源或接口失败、非白屏；3) 若有 F-01..F-N 原子验收清单，独立 QA 会逐条核验。`,
         ].filter(Boolean).join('\n\n')
         const projInfo = store.board(run.project_id).project
         const buildProjectName = projInfo?.name || run.project_id

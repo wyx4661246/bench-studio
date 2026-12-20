@@ -52,4 +52,4 @@ jobs:
           node bin/bench-studio.mjs verify --cwd . --json
 
       - name: Run reproducible harness benchmark suite
-        run: node benchmarks/run-eval.mjs --no-save
+        run: node benchmarks/run-eval.mjs --no-save --require-cdp

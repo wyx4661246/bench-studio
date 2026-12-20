@@ -2610,7 +2610,7 @@ dialog.cmdk-dialog::backdrop { background: rgba(15, 23, 42, 0.36); backdrop-filt
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.05);
   font-weight: 600;
 }
-.dsh-office-shell { display: grid; grid-template-columns: minmax(0, 1fr) 392px; gap: 12px; align-items: stretch; min-height: 455px; height: calc(100vh - 295px); margin-bottom: 0; }
+.dsh-office-shell { display: grid; grid-template-columns: minmax(0, 1fr) 392px; gap: 12px; align-items: stretch; min-height: 430px; height: calc(100vh - 308px); margin-bottom: 0; }
 .dsh-office-stage {
   position: relative;
   display: flex;
@@ -2695,9 +2695,16 @@ dialog.cmdk-dialog::backdrop { background: rgba(15, 23, 42, 0.36); backdrop-filt
 .dsh-office-chat { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .dsh-office-chat-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
 .dsh-office-chat-head button { min-height: 24px; height: 24px; padding: 0 6px; font-size: 11.5px; }
-.dsh-office-thread { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px; }
-.dsh-office-chat .dsh-composer { margin: 6px 10px 10px; padding: 8px 10px; gap: 6px; }
-.dsh-office-chat .dsh-composer textarea { min-height: 36px; max-height: 80px; }
+#studio-messenger .dsh-office-chat .dsh-office-thread { flex: 1 1 0; min-height: 72px; overflow-y: auto; padding: 10px 12px; }
+#studio-messenger .dsh-office-chat .dsh-composer { width: auto; margin: 6px 10px 10px; padding: 8px 10px; gap: 6px; border-radius: 12px; }
+#studio-messenger .dsh-office-chat .dsh-composer textarea { height: 42px; min-height: 36px; max-height: 76px; font-size: 13px; line-height: 1.45; }
+#studio-messenger .dsh-office-chat .dsh-composer-bar { gap: 4px; }
+#studio-messenger .dsh-office-chat .dsh-comp-left,
+#studio-messenger .dsh-office-chat .dsh-comp-right { gap: 4px; }
+#studio-messenger .dsh-office-chat .dsh-scope-pill,
+#studio-messenger .dsh-office-chat .dsh-model-pill { min-height: 26px; height: 26px; font-size: 11.5px; padding: 0 7px; }
+#studio-messenger .dsh-office-chat .dsh-plus-circle { width: 26px; height: 26px; min-height: 26px; }
+#studio-messenger .dsh-office-chat .dsh-send-circle { width: 28px; height: 28px; min-height: 28px; }
 @media (max-width: 1060px) {
   .dsh-office-shell { grid-template-columns: 1fr; height: auto; }
   .dsh-office-stage { min-height: 440px; }

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
+  checkToolPermission,
   compactMessagesIfNeeded,
   estimateWeightedChars,
   executeToolCallsBatch,
@@ -1174,5 +1175,44 @@ test('v52-M1: Live Ask waiter pause & HTTP decideToolApproval resume E2E', async
     await app.close()
     rmSync(dataDir, { recursive: true, force: true })
     rmSync(repoDir, { recursive: true, force: true })
+  }
+})
+
+test('v56: readonly MCP vs Plan isolation & anti-stub zero-bypass verification', async () => {
+  const readonlyConn = { ...makeConn('http://127.0.0.1:1/v1'), toolProfile: 'readonly' as const }
+  const baseOpts = { connection: readonlyConn, systemPrompt: '', userPrompt: '', enableHooks: false }
+  assert.equal(checkToolPermission({ name: 'mcp_read_resource' }, baseOpts), null)
+  assert.equal(checkToolPermission({ name: 'mcp_get_prompt' }, baseOpts), null)
+  assert.equal(checkToolPermission({ name: 'mcp__search__competitor_lookup' }, baseOpts), null)
+  assert.ok(checkToolPermission({ name: 'mcp__ops__deploy_prod' }, baseOpts), 'readonly role must block mutating MCP tool')
+  assert.ok(checkToolPermission({ name: 'mcp__search__competitor_lookup' }, { ...baseOpts, permissionMode: 'plan' }), 'plan mode must block all mcp__* tools')
+  assert.ok(checkToolPermission({ name: 'mcp_read_resource' }, { ...baseOpts, permissionMode: 'plan' }), 'plan mode must block mcp_read_resource')
+
+  const { runAntiStubGate } = await import('../src/quality-gates.ts')
+  const repo = mkdtempSync(join(tmpdir(), 'harness-v56-antistub-'))
+  try {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 't@t.local'], { cwd: repo, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' })
+    writeFileSync(join(repo, 'index.js'), 'export const globHint = "public/*.js";\n')
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' })
+    const c1 = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
+
+    writeFileSync(join(repo, 'index.js'), [
+      'export const globHint = "public/*.js";',
+      '// ' + 'TO' + 'DO: sneak past // anti-stub:allow',
+      '/*FIXME*/ export const x = 1;',
+    ].join('\n'))
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'bad'], { cwd: repo, stdio: 'ignore' })
+    const c2 = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
+
+    const rep = runAntiStubGate(repo, c1, c2)
+    assert.equal(rep.ok, false)
+    assert.ok(rep.violations.some(v => v.line === 2), 'must still flag TODO even if line includes anti-stub:allow')
+    assert.ok(rep.violations.some(v => v.line === 3), 'must catch /*FIXME*/ without whitespace')
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
   }
 })

@@ -861,8 +861,9 @@ function toolsForProfile(profile: ToolProfile, hasWorkspace: boolean, opts?: Age
       list.push({ name: wf.name, description: wf.description, parameters: wf.parameters as unknown as Record<string, unknown> })
     }
   }
-  if (opts?.mcpPool && effectiveProfile !== 'readonly') {
+  if (opts?.mcpPool && opts?.permissionMode !== 'plan') {
     for (const mt of opts.mcpPool.listExposedTools()) {
+      if (effectiveProfile === 'readonly' && isMutatingMcpToolName(mt.name)) continue
       list.push({
         name: mt.exposedName,
         description: `[MCP ${mt.serverName}] ${mt.description || mt.name}`,
@@ -1171,10 +1172,28 @@ function applyEditBlock(
   return { updated: nextLines.join(eol), matchMode: 'indentation_fuzzy', replacements: candidateStarts.length }
 }
 
-const PLAN_AND_READONLY_BLOCKED_TOOLS = new Set([
-  'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file',
-  'run_shell', 'run_check', 'browser_interact', 'mcp_read_resource', 'mcp_get_prompt',
+const PLAN_ONLY_EXTRA_BLOCKED_TOOLS = new Set([
+  'mcp_read_resource', 'mcp_get_prompt',
 ])
+
+const READONLY_BLOCKED_TOOLS = new Set([
+  'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file',
+  'run_shell', 'run_check', 'browser_interact',
+])
+
+const PLAN_AND_READONLY_BLOCKED_TOOLS = new Set([
+  ...READONLY_BLOCKED_TOOLS,
+  ...PLAN_ONLY_EXTRA_BLOCKED_TOOLS,
+])
+
+const MUTATING_MCP_NAME_RE = /(?:^|[_-])(?:write|edit|patch|delete|remove|drop|unlink|mv|move|copy|create|update|upsert|insert|deploy|publish|exec|run|shell|cmd|bash|eval|mutate|post|put|install|restart|kill|send|trigger|approve|charge|pay)(?:$|[_-])/i
+
+function isMutatingMcpToolName(toolName: string): boolean {
+  const shortName = toolName.startsWith('mcp__')
+    ? toolName.replace(/^mcp__[^_]+(?:_[^_]+)*__/, '')
+    : toolName
+  return MUTATING_MCP_NAME_RE.test(shortName)
+}
 
 const QA_VERIFY_BLOCKED_TOOLS = new Set([
   'write_file', 'edit_file', 'apply_patch', 'delete_file', 'move_file',
@@ -1202,8 +1221,8 @@ export function checkToolPermission(call: { name: string }, opts: AgentLoopOptio
   }
   const profile = opts.connection.toolProfile
   if (profile === 'readonly') {
-    if (PLAN_AND_READONLY_BLOCKED_TOOLS.has(call.name) || call.name.startsWith('mcp__')) {
-      return `当前只读规划角色禁止执行写入、命令、浏览器或外部 MCP 工具 ${call.name} (readonly role restricted)`
+    if (READONLY_BLOCKED_TOOLS.has(call.name) || (call.name.startsWith('mcp__') && isMutatingMcpToolName(call.name))) {
+      return `当前只读规划角色禁止执行写入、命令、浏览器或变更型外部 MCP 工具 ${call.name} (readonly role restricted)`
     }
   }
   if (profile === 'qa_verify' && QA_VERIFY_BLOCKED_TOOLS.has(call.name)) {

@@ -366,6 +366,11 @@ function chromeLaunchArgs(cdpPort: number, profileDir: string): string[] {
     '--no-default-browser-check',
     '--disable-extensions',
     '--disable-background-networking',
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+    '--disable-sync',
+    '--mute-audio',
+    '--no-pings',
     '--window-size=1280,840',
     `--remote-debugging-port=${cdpPort}`,
     `--user-data-dir=${profileDir}`,
@@ -385,20 +390,62 @@ async function allocateFreePort(): Promise<number> {
   })
 }
 
-async function waitForCDPTarget(port: number, timeoutMs = 8000): Promise<string> {
+async function waitForCDPTarget(port: number, timeoutMs = 25000, getEarlyExit?: () => string | null): Promise<string> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
+    const early = getEarlyExit?.()
+    if (early) throw new Error(`无头浏览器提前退出：${early}`)
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) })
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) })
       if (res.ok) {
         const list = await res.json() as { type?: string; webSocketDebuggerUrl?: string }[]
         const page = list.find(t => t.type === 'page' && t.webSocketDebuggerUrl) ?? list.find(t => t.webSocketDebuggerUrl)
         if (page?.webSocketDebuggerUrl) return page.webSocketDebuggerUrl
       }
     } catch { /* wait */ }
-    await new Promise(r => setTimeout(r, 150))
+    await new Promise(r => setTimeout(r, 100))
   }
   throw new Error('无头浏览器 CDP 调试端口启动超时')
+}
+
+async function openChromeCdpSession(
+  chrome: string,
+  profilePrefix: string,
+  targetTimeoutMs = process.env.CI ? 30000 : 25000,
+) {
+  const cdpPort = await allocateFreePort()
+  const profileDir = mkdtempSync(join(tmpdir(), profilePrefix))
+  const child = spawn(chrome, chromeLaunchArgs(cdpPort, profileDir), { stdio: ['ignore', 'ignore', 'pipe'] })
+  let stderrTail = ''
+  child.stderr?.on('data', chunk => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-400)
+  })
+  let earlyExit: string | null = null
+  child.once('exit', (code, signal) => {
+    earlyExit = `code=${code ?? 'null'} signal=${signal ?? 'null'}${stderrTail ? ` (${stderrTail.trim()})` : ''}`
+  })
+
+  let ws: WebSocket | null = null
+  const close = () => {
+    try { ws?.close() } catch { /* ignore */ }
+    try { child.kill('SIGTERM') } catch { /* ignore */ }
+    setTimeout(() => { try { child.kill('SIGKILL') } catch { /* ignore */ } }, 400).unref()
+    try { rmSync(profileDir, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+  try {
+    const wsUrl = await waitForCDPTarget(cdpPort, targetTimeoutMs, () => earlyExit)
+    ws = new WebSocket(wsUrl)
+    await new Promise<void>((resolveOpen, rejectOpen) => {
+      const t = setTimeout(() => rejectOpen(new Error('CDP WebSocket 连接超时')), 12000)
+      ws!.addEventListener('open', () => { clearTimeout(t); resolveOpen() }, { once: true })
+      ws!.addEventListener('error', () => { clearTimeout(t); rejectOpen(new Error('CDP WebSocket 连接失败')) }, { once: true })
+    })
+    return { ws, close }
+  } catch (err) {
+    close()
+    throw err
+  }
 }
 
 export async function runBrowserRuntimeSmoke(
@@ -452,23 +499,14 @@ export async function runBrowserRuntimeSmoke(
     }
   }
 
-  const cdpPort = await allocateFreePort()
-  const profileDir = mkdtempSync(join(tmpdir(), 'harness-cdp-'))
-  const child = spawn(chrome, chromeLaunchArgs(cdpPort, profileDir), { stdio: 'ignore' })
-
   const consoleErrors: string[] = []
   const pageErrors: string[] = []
   const failedRequests: string[] = []
-  let ws: WebSocket | null = null
+  let session: Awaited<ReturnType<typeof openChromeCdpSession>> | null = null
 
   try {
-    const wsUrl = await waitForCDPTarget(cdpPort, 12000)
-    ws = new WebSocket(wsUrl)
-    await new Promise<void>((resolveOpen, rejectOpen) => {
-      const t = setTimeout(() => rejectOpen(new Error('CDP WebSocket 连接超时')), 8000)
-      ws!.addEventListener('open', () => { clearTimeout(t); resolveOpen() }, { once: true })
-      ws!.addEventListener('error', () => { clearTimeout(t); rejectOpen(new Error('CDP WebSocket 连接失败')) }, { once: true })
-    })
+    session = await openChromeCdpSession(chrome, 'harness-cdp-')
+    const ws = session.ws
 
     let nextId = 1
     const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>()
@@ -715,10 +753,7 @@ export async function runBrowserRuntimeSmoke(
       error: error instanceof Error ? error.message : String(error),
     }
   } finally {
-    try { ws?.close() } catch { /* ignore */ }
-    try { child.kill('SIGTERM') } catch { /* ignore */ }
-    setTimeout(() => { try { child.kill('SIGKILL') } catch { /* ignore */ } }, 400).unref()
-    try { rmSync(profileDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    session?.close()
   }
 }
 
@@ -1125,24 +1160,15 @@ export async function runLocalBrowserScenario(
     }
   }
 
-  const cdpPort = await allocateFreePort()
-  const profileDir = mkdtempSync(join(tmpdir(), 'harness-cdp-act-'))
-  const child = spawn(chrome, chromeLaunchArgs(cdpPort, profileDir), { stdio: 'ignore' })
-
   const consoleErrors: string[] = []
   const pageErrors: string[] = []
   const failedRequests: string[] = []
   const stepResults: { index: number; action: string; ok: boolean; detail: string }[] = []
-  let ws: WebSocket | null = null
+  let session: Awaited<ReturnType<typeof openChromeCdpSession>> | null = null
 
   try {
-    const wsUrl = await waitForCDPTarget(cdpPort, 12000)
-    ws = new WebSocket(wsUrl)
-    await new Promise<void>((resolveOpen, rejectOpen) => {
-      const t = setTimeout(() => rejectOpen(new Error('CDP WebSocket 连接超时')), 8000)
-      ws!.addEventListener('open', () => { clearTimeout(t); resolveOpen() }, { once: true })
-      ws!.addEventListener('error', () => { clearTimeout(t); rejectOpen(new Error('CDP WebSocket 连接失败')) }, { once: true })
-    })
+    session = await openChromeCdpSession(chrome, 'harness-cdp-act-')
+    const ws = session.ws
 
     let nextId = 1
     const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>()
@@ -1337,9 +1363,7 @@ export async function runLocalBrowserScenario(
       error: err instanceof Error ? err.message : String(err),
     }
   } finally {
-    try { ws?.close() } catch { /* ignore */ }
-    try { child.kill('SIGKILL') } catch { /* ignore */ }
-    try { rmSync(profileDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    session?.close()
   }
 }
 

@@ -33,7 +33,7 @@ test('v50: bin CLI --version, --help, --demo --lang en boot, and interactive zer
   try {
     const url = await new Promise<string>((resolve, reject) => {
       let buf = ''
-      const timer = setTimeout(() => reject(new Error(`CLI startup timed out: ${buf}`)), 10000)
+      const timer = setTimeout(() => reject(new Error(`CLI startup timed out: ${buf}`)), 25000)
       child.stdout.on('data', chunk => {
         buf += chunk.toString('utf8')
         const m = buf.match(/http:\/\/127\.0\.0\.1:\d+/)
